@@ -69,7 +69,9 @@ def test_a_missing_reading_is_an_error_not_a_healthy_machine():
     model.calibrate([_run(rng) for _ in range(40)])
     faulty = _run(rng, fault_from=60)
     assert model.first_alarm(faulty) is not None
-    for bad in (float("nan"), None, float("inf"), "high", True):
+    from decimal import Decimal
+
+    for bad in (float("nan"), None, float("inf"), "high", True, "3.2", b"3.2", Decimal("3.2"), 1 + 2j):   # text is not a number, even "3.2"
         broken = {"drive": list(faulty["drive"]), "reading": list(faulty["reading"])}
         broken["reading"][70] = bad
         with pytest.raises(ValueError, match="'reading' has no usable reading at step 70"):
@@ -110,12 +112,69 @@ def test_it_does_not_judge_a_machine_driven_outside_what_it_was_fitted_on():
     wide = _run(rng)                                                                   # perfectly healthy, but driven from 0.1 to 0.9
     report = model.scan(wide)
     assert report["first_alarm"] is None and len(report["not_assessed_steps"]) > 80 and "were not judged" in report["note"]
+    assert report["conclusive"] is False and "does not mean healthy" in report["note"]
+    with pytest.raises(ValueError, match="No alarm, but the run was not fully judged"):   # None would read as a clean bill of health
+        model.first_alarm(wide)
     inside = model.scan(narrow())
     assert inside["not_assessed_steps"] == [] and inside["note"] == "" and inside["steps"] == 120
+    assert inside["conclusive"] is True and inside["judged_steps"] == 115 and model.first_alarm(narrow()) is None
     short = {"drive": [0.5] * 3, "reading": [3.0] * 3}
     assert model.scores(short) == [None] * 3                                           # as many answers as readings, and none of them a judgement
     with pytest.raises(ValueError, match="long enough"):
         model.calibrate([short])
+
+
+def test_no_alarm_is_never_reported_for_a_run_that_could_not_have_raised_one():
+    """Found in review: a run one step too short to alarm, with every reading far above healthy, came back as
+    no alarm, nothing unjudged and no note. And a real fault hidden behind unjudged steps came back as None."""
+    rng = random.Random(11)
+    model = ContextModel(driver="drive", targets=("reading",), window=6, consecutive=3)
+    model.fit([_run(rng) for _ in range(12)], [_run(rng) for _ in range(6)]).calibrate([_run(rng) for _ in range(40)])
+    sick = _run(rng, fault_from=0)
+    for length in (0, 3, 6, 7):                                                        # window + consecutive - 1 = 8 is the least that can alarm
+        cut = {name: values[:length] for name, values in sick.items()}
+        report = model.scan(cut)
+        assert report["first_alarm"] is None and report["conclusive"] is False and "could not have raised an alarm" in report["note"], length
+        assert "at least 8 readings" in report["note"]
+        with pytest.raises(ValueError, match="not fully judged"):
+            model.first_alarm(cut)
+    assert model.first_alarm({name: values[:8] for name, values in sick.items()}) == 7
+    # A fault that starts just as the machine is driven out of the fitted range.
+    hidden = _run(rng, fault_from=60)
+    hidden["drive"] = [d if t < 58 else d + 5.0 for t, d in enumerate(hidden["drive"])]
+    report = model.scan(hidden)
+    assert report["first_alarm"] is None and report["conclusive"] is False and len(report["not_assessed_steps"]) >= 60
+    with pytest.raises(ValueError, match="not fully judged"):
+        model.first_alarm(hidden)
+    # An alarm is still an alarm even if other parts of the run were unjudged.
+    late = _run(rng, fault_from=30)
+    late["drive"] = [d if t < 90 else d + 5.0 for t, d in enumerate(late["drive"])]
+    assert model.first_alarm(late) is not None and model.scan(late)["conclusive"] is True
+    for bad in ({"window": 0}, {"consecutive": 0}, {"targets": ()}):
+        with pytest.raises(ValueError, match="at least 1"):
+            ContextModel(**{"driver": "drive", "targets": ("reading",), **bad})
+
+
+def test_a_sensor_error_code_in_the_training_data_is_refused():
+    """Found in review: one 9999 among the healthy readings is a finite number, passed every check, inflated
+    the model's error five-hundredfold and left it detecting 2 of 20 faults with no warning."""
+    rng = random.Random(13)
+    healthy, held_out = [_run(rng) for _ in range(12)], [_run(rng) for _ in range(6)]
+    for code in (9999.0, 65535.0, -999.0):
+        poisoned = [dict(run, reading=list(run["reading"])) for run in healthy]
+        poisoned[4]["reading"][77] = code
+        with pytest.raises(ValueError, match=r"training run 4 'reading' reads .* at step 77.*error code"):
+            ContextModel(driver="drive", targets=("reading",), window=6).fit(poisoned, held_out)
+        check = [dict(run, reading=list(run["reading"])) for run in held_out]
+        check[2]["reading"][5] = code
+        with pytest.raises(ValueError, match="held-out run 2"):
+            ContextModel(driver="drive", targets=("reading",), window=6).fit(healthy, check)
+    model = ContextModel(driver="drive", targets=("reading",), window=6).fit(healthy, held_out).calibrate([_run(rng) for _ in range(40)])
+    assert model.calibrated_on == 40 and sum(model.first_alarm(_run(rng, fault_from=60)) is not None for _ in range(20)) == 20
+    # A perfectly steady signal gets a floor on its error, not zero, so the first blip is not an infinite score.
+    steady = [{"drive": r["drive"], "reading": [3.0] * 120} for r in healthy + held_out]
+    flat = ContextModel(driver="drive", targets=("reading",), window=6).fit(steady[:12], steady[12:])
+    assert 1e-7 < flat.sigma["reading"] < 1e-4
 
 
 def test_the_fit_is_the_least_squares_fit():
@@ -144,3 +203,13 @@ def test_the_detector_and_its_comparison_run_without_pytorch(monkeypatch):
     for row in report["results"]:
         if row["detector"] == "linear fit on speed history":
             assert row["detected"] >= 18 and row["false_alarms"] <= 1, row
+
+
+def test_the_published_comparison_counts_no_unjudged_step_as_quiet():
+    """In the comparison a step the detector declines to judge is scored as zero. That is only fair if there
+    are none beyond the warm-up, so this checks there are none in the runs the README numbers come from."""
+    train, validation = tm.generate(60, fault=None, seed="train"), tm.generate(40, fault=None, seed="validation")
+    detector = tm.LaggedLinearDetector().fit(train, validation)
+    runs = validation + tm.generate(100, fault=None, seed="test-healthy") + [r for kind in tm.FAULT_KINDS for r in tm.generate(100, fault=kind, seed=f"test-{kind}")]
+    unjudged = sum(score is None for run in runs for score in detector.model.scores(detector._series(run))[tm.WINDOW - 1:])
+    assert len(runs) == 340 and unjudged == 0

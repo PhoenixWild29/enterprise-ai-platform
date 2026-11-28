@@ -66,6 +66,12 @@ def test_one_way_to_name_a_model_everywhere(monkeypatch, scripted_provider):
     monkeypatch.setenv("AGENT_MODEL", "ollama:llama3")
     with pytest.raises(RuntimeError, match="AGENT_MODEL names the 'ollama' provider but MODEL_PROVIDER is bedrock"):
         runtime.model_completions(config)
+    for prefixed in ("bedrock:us.anthropic.claude-x-v1:0", "anthropic:", " Anthropic :claude"):   # including its own name, and an empty id
+        monkeypatch.setenv("AGENT_MODEL", prefixed)
+        with pytest.raises(RuntimeError, match="a bare Bedrock model id"):
+            runtime.model_completions(config)
+    monkeypatch.setenv("AGENT_MODEL", "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-x-v1:0")
+    assert set(runtime.model_completions(config)) >= {"router", "sql"}                    # an ARN is not a provider prefix
     monkeypatch.setenv("AGENT_MODEL", "us.anthropic.claude-sonnet-4-5-20250929-v1:0")
     assert set(runtime.model_completions(config)) >= {"router", "sql", "synth", "verifier"}
     monkeypatch.setenv("MODEL_SQL", "scripted:good")

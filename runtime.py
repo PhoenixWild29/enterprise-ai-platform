@@ -85,10 +85,10 @@ def model_completions(config: "RuntimeConfig") -> dict[str, object]:
         # On Bedrock a model setting is a Bedrock model id and nothing else. A provider prefix here would be sent
         # to Bedrock as part of the id and fail on the first request, so it is refused at startup instead.
         for name in ("AGENT_MODEL", "MODEL_ROUTER", "MODEL_SQL", "MODEL_SYNTH", "MODEL_VERIFIER"):
-            prefix, _, rest = os.environ.get(name, "").partition(":")
-            if rest and prefix.strip().lower() in providers() and prefix.strip().lower() != "bedrock":
-                raise RuntimeError(f"{name} names the '{prefix.strip()}' provider but MODEL_PROVIDER is bedrock. "
-                                   f"Set MODEL_PROVIDER={prefix.strip().lower()}, or give a Bedrock model id.")
+            prefix, colon, _ = os.environ.get(name, "").partition(":")
+            if colon and prefix.strip().lower() in providers():
+                raise RuntimeError(f"{name} names the '{prefix.strip()}' provider but MODEL_PROVIDER is bedrock, where a model "
+                                   "setting is a bare Bedrock model id. Remove the prefix, or set MODEL_PROVIDER to that provider.")
 
         return portfolio_completions(ModelPortfolio.from_env())
     if config.model_provider in providers():

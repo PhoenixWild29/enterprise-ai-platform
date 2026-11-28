@@ -182,8 +182,8 @@ class LaggedLinearDetector:
 
     def scores(self, run: Run) -> list[float]:
         # For the like-for-like comparison every detector must give a number at every step, so a step the
-        # model declines to judge counts as "nothing seen". On these runs that is only the first WINDOW - 1 steps
-        # and any step driven outside the training range.
+        # model declines to judge counts as "nothing seen". On these runs that is only the first WINDOW - 1 steps:
+        # no run here is driven outside the training range (checked in the tests).
         return [0.0 if score is None else score for score in self.model.scores(self._series(run))]
 
 
