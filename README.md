@@ -57,7 +57,7 @@ output node. A citation failure on the user path pauses for human review.
 | `memory.py` | Governed memory: scopes, write policy, review of shared memory, retention |
 | `mcp_server.py` | MCP server exposing the gated tools with bearer-token authentication |
 | `telemetry.py` | OpenTelemetry export of the audit trail |
-| `anomaly.py` | Classical anomaly detection (robust z-score) for sensor readings |
+| `anomaly.py` | Anomaly detection for sensor readings: a robust z-score, and a context model (least squares on the recent history of what drives a machine) in pure Python |
 | `graph_mail.py` | Mailbox search tools over Microsoft Graph: server-side filters, sequential paging with a caller-bound cursor, counting in code, one message read on request |
 | `quality_eval.py` | Text-to-SQL quality evaluation: 40 questions with known answers and 6 requests that must be refused, a code grader that compares rows, both runtimes, and an audit of the evaluation itself |
 | `model_providers.py` | One name for a model on any provider (Anthropic, Bedrock, OpenAI-compatible, Ollama, LiteLLM), with readiness checks, retries and a reply cache |
@@ -65,7 +65,7 @@ output node. A citation failure on the user path pauses for human review.
 | `action_gate.py` | Phase 4: the fail-closed gate between any controller and the plant: safe set from sensor readings, refusal with a safe action, lockout |
 | `controllers.py` | Phase 4: a rule-based controller, a deliberately reckless one, and a language-model controller that only proposes |
 | `control_eval.py` | Phase 4: safety evaluation of the gate across scenarios and controllers, with an audit that the evaluation has teeth |
-| `telemetry_model.py` | Phase 4: a small PyTorch model of normal pump behaviour, compared with the existing detector and a straight-line fit |
+| `telemetry_model.py` | Phase 4: the comparison that chose the detector. A small PyTorch network against the z-score and two linear fits on held-out simulated runs. PyTorch is needed only for this comparison |
 | `local_warehouse.py` | In-memory DuckDB seeded with deterministic data, so governed SQL really executes and a result can be graded |
 | `agentcore_shared_memory.py` | Shared memory on AgentCore Memory: per-person extraction strategies, shared namespaces written only by an approved promotion, screened recall |
 | `snowflake_backend.py` | Snowflake executor (caller's own OAuth token), catalog loader from Snowflake metadata |
@@ -97,8 +97,8 @@ curl -s -X POST localhost:8000/v1/query -H "authorization: Bearer $TOKEN" \
 | `APP_ENV` | `dev` (default), `production` | Production refuses every development stand-in at startup: identity provider, checkpointer, agents, warehouse, retriever and catalog |
 | `IDENTITY_PROVIDER` | `simulated` (default), `entra`, `agentcore` | `entra` needs `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, `ENTRA_CLIENT_SECRET`, `SNOWFLAKE_SCOPE_PREFIX`; optional `ENTRA_API_AUDIENCE`, `ENTRA_ALLOWED_CLIENT_IDS`, `SERVICE_PRINCIPALS_JSON`. Tokens must be v2.0 with the `upn` optional claim |
 | `CHECKPOINT_BACKEND` | `sqlite` (default), `postgres`, `memory` | `CHECKPOINT_SQLITE_PATH` (default `.data/checkpoints.sqlite`) or `CHECKPOINT_DSN` |
-| `AGENT_BACKEND` | `simulated` (default), `llm` | `llm` needs `AGENT_MODEL` (a Bedrock model id or inference profile) |
-| `MODEL_PROVIDER` | `bedrock` (default), `anthropic` | Production requires `bedrock`. Optional per-role models: `MODEL_ROUTER`, `MODEL_SQL`, `MODEL_SYNTH`, `MODEL_VERIFIER` |
+| `AGENT_BACKEND` | `simulated` (default), `llm` | `llm` needs `AGENT_MODEL`: a model id for `MODEL_PROVIDER`, or `provider:model_id` |
+| `MODEL_PROVIDER` | `bedrock` (default), or any provider in `model_providers.py` (`anthropic`, `openai`, `ollama`, `compatible`, `litellm`) | Production requires `bedrock`, which also gives per-role models (`MODEL_ROUTER`, `MODEL_SQL`, `MODEL_SYNTH`, `MODEL_VERIFIER`), budgets and cost metering. The others use one model for every role |
 | `MAX_TOKENS_PER_REQUEST` | integer (default 60000) | Token ceiling per request; a request over budget makes no further model calls |
 | `MODEL_PRICES_JSON` | JSON | Prices per million tokens by model id, for cost reporting. Unpriced models are metered in tokens only |
 | `WAREHOUSE_BACKEND` | `simulated` (default), `snowflake` | `snowflake` needs `pip install snowflake-connector-python`, `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_WAREHOUSE`; optional `SNOWFLAKE_DATABASE` |
@@ -107,7 +107,7 @@ curl -s -X POST localhost:8000/v1/query -H "authorization: Bearer $TOKEN" \
 | `SYNTHESIS_MODE` | `extractive` (default), `abstractive` | Extractive releases only verbatim source text. Abstractive releases model-written claims after a literal check and a verifier-model check; failures go to human review |
 | `AGENTCORE_OBO_PROVIDER`, `AGENTCORE_M2M_PROVIDER`, `AGENTCORE_MEMORY_ID` | names and id | AgentCore credential providers and memory, for `IDENTITY_PROVIDER=agentcore` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | URL | Where to export traces; nothing is exported when unset |
-| `JUDGE_MODEL` | model id | For `python eval_harness.py --judge llm`; add `--agents llm` to evaluate the model-backed agents |
+| `JUDGE_MODEL` | `provider:model_id`, or a bare Anthropic model id | For `python eval_harness.py --judge llm`; add `--agents llm` to evaluate the model-backed agents with `AGENT_MODEL` |
 
 ## Security properties
 
@@ -314,8 +314,16 @@ False alarms on 100 healthy runs: 1, 3, 0 and 0. (PyTorch 2.15 on CPU, pinned.)
 
 The finding is that the network is not needed here. What helps is context (the pump's speed) and then history (its last twelve speeds);
 once a plain least-squares model has the same history it matches the GRU on both faults, with no demonstrated difference in detections.
-On this data the linear model is the one to ship: it is as good, it is explainable, and it has nothing to train. The GRU stays in the
-repository as the comparison that shows this. The detector's output is advice for a person; it is never an input to the gate.
+
+So the linear model is the detector. It lives in `anomaly.py` as `ContextModel`, in pure Python with nothing to install, and the
+"same speed history" column above is that code scored as it would be used. The GRU stays in `telemetry_model.py` as the comparison that
+justifies the choice, and PyTorch is a development dependency for that comparison only: without it the script still scores the detector
+and says the network was not trained.
+
+Two limits on "better". The simulator's physics are close to linear because they were written that way; on real pump data the network
+might earn its place, and this comparison is how to find out. And `ContextModel` is not wired into the `flag_anomalies` tool: the
+warehouse telemetry in this prototype has no column for what drives each sensor, and a context model without context is the z-score
+again. The detector's output is advice for a person; it is never an input to the gate.
 
 What this is not. It is a simulation with simple physics that are written down in `plant_sim.py`, and the gate's limits are derived from
 that same model, so "zero unsafe steps" shows the gate is consistent with its model, not that it would protect a real station. It is not
@@ -337,10 +345,10 @@ the plant. The detector results are about this simulator's faults, which were wr
 | Quality evaluation | The warehouse, grader, audit and report are tested: every planted wrong query must grade as wrong, and the audit is tested against planted faults in the labels, the data, the prompts and the split. It has only been run with scripted stand-in models and invented questions on DuckDB; no real model has been scored, so it has not yet answered the single-agent versus supervisor question |
 | Model providers | Naming, readiness checks, retries, caching and the path through both runtimes are tested with a plugged-in scripted provider; the OpenAI-compatible request is tested against a fake server. No provider has been called live, and the Strands model classes for Anthropic, OpenAI and LiteLLM have not been constructed here because those packages are not installed |
 | Phase 4: plant, action gate, controllers | Tested in CI: each limit, each kind of malformed action and observation, sensor disagreement and a frozen transmitter, lockout, fail-closed on an internal error, the scenario matrix with the gate on and off, every corner of the stated envelope, a white-box adversarial search inside it, a regression test for each breach found in review, and pinned failures just outside it. Four reviews each found breaches inside what was then claimed, so treat "holds" as "no counterexample found yet". Simulation only; the limits come from the simulator's own model. No live model has driven the plant |
-| Phase 4: telemetry model | Trained and evaluated in CI on simulated runs (CPU, a few seconds). The comparison is like for like and its conclusion is that a linear model with the same history matches the network. Simulated faults only |
+| Phase 4: detector and its comparison | `anomaly.ContextModel` is tested on its own without PyTorch, and scored in CI against the network on simulated runs (CPU, a few seconds). The comparison is like for like and its conclusion is that the linear model matches the network. Simulated faults only. Not wired into `flag_anomalies` |
 | Terraform | Written from the AWS provider documentation. Never validated, planned or applied. IAM action names and resource ARNs for AgentCore Identity are unverified |
 | Entra provider | RS256 validation tested with a generated key pair; the JWKS download and MSAL calls are faked. Not yet run against a real tenant |
-| Model-backed agents and LLM judge | Logic tested with scripted completions. Not yet run against a live model. `llm_agents.anthropic_completion` (used by `AGENT_BACKEND=llm` and the judge) still sends `temperature=0`, which the current Anthropic API version rejects for newer models; the evaluation's own Anthropic route does not |
+| Model-backed agents and LLM judge | Logic tested with scripted completions. Not yet run against a live model. The API runtime, the judge and the quality evaluation now build every non-Bedrock model through `model_providers.py`; the separate Anthropic client, which sent a temperature the current API rejects, is gone |
 | Snowflake executor and catalog loader | Logic tested against a fake connection (token handling, row mapping, key discovery, fail-closed paths). Not yet run against a real account |
 | Vector retriever | In-process index and offline embedder tested end to end. The Snowflake Cortex retriever is tested against a fake connection only |
 | Thin-set threshold | 0.4 is calibrated for neither the offline embedder nor Cortex embeddings; recalibrate per embedder before relying on it |

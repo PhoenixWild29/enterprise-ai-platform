@@ -27,6 +27,37 @@ def test_a_model_is_named_provider_and_id():
     assert {"anthropic", "bedrock", "openai", "ollama", "compatible", "litellm"} <= set(mp.providers())
 
 
+def test_one_way_to_name_a_model_everywhere(monkeypatch, scripted_provider):
+    """The API runtime, the regression harness's judge and the quality evaluation all go through the same registry."""
+    import eval_harness
+    import runtime
+
+    assert str(mp.spec_from_setting("claude-x", "anthropic")) == "anthropic:claude-x"
+    assert str(mp.spec_from_setting("ollama:llama3.1", "anthropic")) == "ollama:llama3.1"
+    bedrock_id = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"                         # a colon in a bare id is not a provider
+    assert mp.spec_from_setting(bedrock_id, "bedrock") == ModelSpec("bedrock", bedrock_id)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    lazy = mp.lazy_completion(ModelSpec.parse("anthropic:claude-x"))                     # nothing is needed until it is called
+    with pytest.raises(ModelNotReady, match="ANTHROPIC_API_KEY"):
+        lazy("hello")
+    monkeypatch.setenv("AGENT_MODEL", "good")
+    monkeypatch.setenv("JUDGE_MODEL", "scripted:good")
+    config = runtime.RuntimeConfig.from_env()
+    object.__setattr__(config, "model_provider", "scripted")
+    models = runtime.model_completions(config)
+    question = "<question>How many readings did well pad 001 record in the last 7 days?</question>"
+    assert set(models) == {"router", "sql", "synth", "verifier", "judge"} and "SELECT COUNT(*)" in models["sql"](question)
+    assert "SELECT COUNT(*)" in eval_harness._configured_model("JUDGE_MODEL")(question)
+    monkeypatch.delenv("JUDGE_MODEL")
+    with pytest.raises(RuntimeError, match="Set JUDGE_MODEL"):
+        eval_harness._configured_model("JUDGE_MODEL")
+    object.__setattr__(config, "model_provider", "nonesuch")
+    with pytest.raises(RuntimeError, match="Unknown MODEL_PROVIDER 'nonesuch'"):
+        runtime.model_completions(config)
+    import llm_agents
+    assert not hasattr(llm_agents, "anthropic_completion")                               # the separate Anthropic client is gone
+
+
 def test_readiness_says_what_is_missing_without_calling_anything(monkeypatch):
     monkeypatch.setattr(mp.importlib.util, "find_spec", lambda name: None if name in ("anthropic", "openai", "litellm") else object())
     assert mp.readiness(ModelSpec.parse("anthropic:m"), env={}) == ["install the `anthropic` package", "set ANTHROPIC_API_KEY"]

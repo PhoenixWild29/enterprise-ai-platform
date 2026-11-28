@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Any
 
 from action_gate import ActionGate
-from anomaly import ROBUST_Z_THRESHOLD
+from anomaly import ROBUST_Z_THRESHOLD, ContextModel
 from controllers import BaselineController
 from plant_sim import Plant, Scenario
 
@@ -166,32 +166,22 @@ class LinearDetector:
 
 
 class LaggedLinearDetector:
-    """Least squares on the last WINDOW speeds and their squares: everything the network sees, with no network."""
+    """The platform's own context detector (anomaly.ContextModel), scored here exactly as it would be used:
+    least squares on the last WINDOW speeds and their squares, everything the network sees, with no network."""
 
     def __init__(self) -> None:
-        import torch
+        self.model = ContextModel(driver="speed", targets=("vibration", "temperature"), window=WINDOW, consecutive=CONSECUTIVE)
 
-        self._torch = torch
-        self.weights = torch.zeros(2 * WINDOW + 1, 2)
-        self.sigma = torch.ones(2)
-
-    def _features(self, runs: list[Run]) -> tuple[Any, Any]:
-        torch = self._torch
-        xs = [r.speeds[t - WINDOW + 1:t + 1] for r in runs for t in range(WINDOW - 1, len(r.speeds))]
-        ys = [(r.vibration[t], r.temperature[t]) for r in runs for t in range(WINDOW - 1, len(r.speeds))]
-        x = torch.tensor(xs, dtype=torch.float64)
-        return torch.cat([x, x**2, torch.ones(len(x), 1, dtype=torch.float64)], dim=1), torch.tensor(ys, dtype=torch.float64)
+    @staticmethod
+    def _series(run: Run) -> dict[str, list[float]]:
+        return {"speed": run.speeds, "vibration": run.vibration, "temperature": run.temperature}
 
     def fit(self, train: list[Run], validation: list[Run]) -> "LaggedLinearDetector":
-        x, y = self._features(train)
-        self.weights = self._torch.linalg.lstsq(x, y).solution
-        vx, vy = self._features(validation)
-        self.sigma = (vy - vx @ self.weights).std(0)
+        self.model.fit([self._series(r) for r in train], [self._series(r) for r in validation])
         return self
 
     def scores(self, run: Run) -> list[float]:
-        x, y = self._features([run])
-        return [0.0] * (WINDOW - 1) + ((y - x @ self.weights) / self.sigma).max(dim=1).values.tolist()
+        return self.model.scores(self._series(run))
 
 
 class GRUDetector:
@@ -309,7 +299,10 @@ def run(sizes: dict[str, int] | None = None, *, epochs: int = 12) -> dict[str, A
     faulty = {kind: generate(sizes["test_fault"], fault=kind, seed=f"test-{kind}") for kind in FAULT_KINDS}
     linear = LinearDetector().fit(train)
     lagged = LaggedLinearDetector().fit(train, validation)
-    gru = GRUDetector(epochs=epochs).fit(train, validation)
+    try:
+        gru: GRUDetector | None = GRUDetector(epochs=epochs).fit(train, validation)
+    except ImportError:                              # PyTorch is only needed for the comparison, never for the detector
+        gru = None
     # Every threshold is set the same way, on healthy validation runs, so the comparison is like for like.
     # The z-score is also shown at its usual fixed cut-off, because that is how the platform runs it today.
     detectors = [
@@ -317,13 +310,17 @@ def run(sizes: dict[str, int] | None = None, *, epochs: int = 12) -> dict[str, A
         ("robust z-score", robust_z_scores, threshold_for([robust_z_scores(r) for r in validation])),
         ("linear fit on speed", linear.scores, threshold_for([linear.scores(r) for r in validation])),
         ("linear fit on speed history", lagged.scores, threshold_for([lagged.scores(r) for r in validation])),
-        ("GRU on speed history", gru.scores, threshold_for([gru.scores(r) for r in validation])),
     ]
+    if gru is not None:
+        detectors.append(("GRU on speed history", gru.scores, threshold_for([gru.scores(r) for r in validation])))
     rows = [{"fault": kind, **score_detector(name, scorer, threshold, healthy, runs)}
             for kind, runs in faulty.items() for name, scorer, threshold in detectors]
     verdicts = {}
     for kind in FAULT_KINDS:
         by = {r["detector"]: r for r in rows if r["fault"] == kind}
+        if gru is None:
+            verdicts[kind] = "not compared: PyTorch is not installed, so the network was not trained"
+            continue
         g, l = by["GRU on speed history"], by["linear fit on speed history"]
         only_g = sum(a and not b for a, b in zip(g["_hits"], l["_hits"]))
         only_l = sum(b and not a for a, b in zip(g["_hits"], l["_hits"]))
@@ -340,7 +337,7 @@ def run(sizes: dict[str, int] | None = None, *, epochs: int = 12) -> dict[str, A
     for row in rows:
         row.pop("_hits")
     return {"note": "Simulated data. A comparison of detectors on one simulator, not evidence about real bearings.",
-            "sizes": sizes, "training_loss": [round(v, 4) for v in gru.losses], "results": rows, "network_against_linear_fit_on_the_same_history": verdicts}
+            "sizes": sizes, "training_loss": [round(v, 4) for v in gru.losses] if gru else None, "results": rows, "network_against_linear_fit_on_the_same_history": verdicts}
 
 
 def main(argv: list[str] | None = None) -> int:
