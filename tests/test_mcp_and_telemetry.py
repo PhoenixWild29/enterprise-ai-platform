@@ -115,7 +115,9 @@ def test_gate_messages_that_quote_callers_or_models_are_never_exported():
         {"tool": ("search_manuals", {"query": "bearing temperature alarm limit pump P-101"})},
         {"tool": ("EvidenceAnswer", {"evidence": [{"passage_id": "sop-pump-014", "quote": "MODEL-WRITTEN claim: limit is 185 C"}]})}, {"text": "x"}]))
     dumped = _exported_text(out)
-    assert out["gate_status"] == "HITL_REVIEW" and "185" not in dumped and "MODEL-WRITTEN" not in dumped and "dana.ops" not in dumped
+    # "185 C", not "185": the export carries a random hexadecimal trace id, which contains any three digits about once in 140 runs.
+    assert out["gate_status"] == "HITL_REVIEW" and "185 C" not in dumped and "limit is" not in dumped
+    assert "MODEL-WRITTEN" not in dumped and "dana.ops" not in dumped
 
 
 def test_both_runtimes_export_their_runs(monkeypatch):

@@ -50,27 +50,6 @@ _DOMAIN_HINTS: dict[DataDomain, frozenset[str]] = {
 }
 
 
-def anthropic_completion(model: str | None = None, model_env: str = "AGENT_MODEL") -> Completion:
-    """Completion function backed by the Anthropic API. Requires the
-    `anthropic` package, ANTHROPIC_API_KEY, and a model id (argument or the
-    environment variable named by `model_env`)."""
-    import anthropic  # imported lazily so the platform runs without it
-
-    model_id = model or os.environ.get(model_env)
-    if not model_id:
-        raise RuntimeError(f"Set {model_env} to the model id to use.")
-    client = anthropic.Anthropic()
-
-    def complete(prompt: str) -> str:
-        message = client.messages.create(
-            model=model_id, max_tokens=1024, temperature=0,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        return "".join(block.text for block in message.content if block.type == "text")
-
-    return complete
-
-
 def extract_json(raw: str) -> dict[str, Any] | None:
     """First JSON object in the text, or None."""
     match = re.search(r"\{.*\}", raw, flags=re.DOTALL)

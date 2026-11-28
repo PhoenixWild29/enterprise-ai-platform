@@ -1,13 +1,34 @@
 """anomaly.py - Classical anomaly detection for sensor readings.
 
 High-frequency telemetry is a statistics problem, not a language problem.
-This is a deterministic robust z-score (median and MAD) per sensor: cheap,
-explainable, and insensitive to the outliers it is looking for. The language
-model never judges whether a reading is abnormal; it only cites the result.
+The language model never judges whether a reading is abnormal; it only cites
+the result. Two detectors live here, both deterministic and explainable:
+
+    robust_z_anomalies   a robust z-score (median and MAD) per sensor. It needs
+                         nothing but the readings, and it knows nothing about
+                         context: a pump that speeds up vibrates more, and this
+                         cannot tell that from a failing bearing.
+    ContextModel         what a healthy machine's readings should be, given the
+                         recent history of what is driving it (a pump's last
+                         few speeds), fitted by least squares. An alarm is
+                         readings running above that for several steps.
+
+ContextModel is the detector to use where a driving signal is recorded. On
+the simulated pump station it finds 99 and 100 of 100 faults with no false
+alarms, where the z-score finds 6 and 0, with no demonstrated difference
+from a neural network given the same history (telemetry_model.py runs that
+comparison). It is pure
+Python: nothing to install and nothing to train beyond one least-squares fit.
+
+It is not wired into the flag_anomalies tool. The warehouse telemetry in
+this prototype has no column for what drives each sensor, and a context
+model without context is the z-score again.
 """
 
+import numbers
 import statistics
 from collections import defaultdict
+from dataclasses import dataclass, field
 from typing import Any
 
 ROBUST_Z_THRESHOLD = 3.5  # Iglewicz and Hoaglin's recommended cut-off for the modified z-score
@@ -20,7 +41,7 @@ def _number(value: Any) -> float | None:
         return None
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return number if number == number and abs(number) != float("inf") else None
 
@@ -64,3 +85,263 @@ def robust_z_anomalies(
         "sensors_not_assessed": not_assessed,
         "anomalies": sorted(anomalies, key=lambda a: -abs(a["robust_z"])),
     }
+
+
+# ---------------------------------------------------------------------------
+# Readings in context
+# ---------------------------------------------------------------------------
+
+type Series = dict[str, list[float]]   # one run of one machine: equal-length lists by signal name
+
+
+def _solve(matrix: list[list[float]], columns: list[list[float]]) -> list[list[float]]:
+    """Solve `matrix x = column` for each column, by Gaussian elimination with partial pivoting."""
+    n = len(matrix)
+    rows = [list(matrix[i]) + [column[i] for column in columns] for i in range(n)]
+    for i in range(n):
+        pivot = max(range(i, n), key=lambda r: abs(rows[r][i]))
+        rows[i], rows[pivot] = rows[pivot], rows[i]
+        if abs(rows[i][i]) < 1e-300:
+            raise ValueError("The readings do not determine a model: the driving signal never varies.")
+        for r in range(i + 1, n):
+            factor = rows[r][i] / rows[i][i]
+            if factor:
+                rows[r] = [a - factor * b for a, b in zip(rows[r], rows[i])]
+    solutions = []
+    for k in range(len(columns)):
+        x = [0.0] * n
+        for i in range(n - 1, -1, -1):
+            x[i] = (rows[i][n + k] - sum(rows[i][j] * x[j] for j in range(i + 1, n))) / rows[i][i]
+        solutions.append(x)
+    return solutions
+
+
+@dataclass
+class ContextModel:
+    """Healthy readings as a function of the last `window` values of a driving signal and their squares.
+
+    fit        least squares on healthy runs, then the spread of its own error on healthy runs it did not see
+    scores     per step, how far the worst reading runs ABOVE what a healthy machine would show, in those spreads
+    calibrate  the threshold no healthy run reaches for `consecutive` steps in a row
+    scan       where a run first stays over the threshold for `consecutive` steps, how much of the run was
+               judged, and whether an alarm was possible at all
+    first_alarm   the step of the first alarm, or None for a run that was judged throughout and stayed quiet
+
+    "No alarm" must never be mistaken for "healthy", so it will not do these quietly:
+      - Score a reading that is missing or not a number. A dead sensor would otherwise look exactly like a
+        healthy one, so it raises and names the signal and the step. Text is not a number, even "3.2".
+      - Judge a machine driven outside the range it was fitted on. The fit says nothing there, so those steps
+        are reported as not assessed instead of being scored.
+      - Report a run too short to raise an alarm, or with stretches it could not judge, as quiet. `scan` says
+        so in its result, and `first_alarm` raises instead of returning None.
+      - Be fitted on a driving signal that never varies. That determines no model.
+      - Take a value outside the range a signal can physically take as a reading. Every signal's range is
+        declared in `limits`, and a value outside it (a sensor's 9999 or 65535, once or stuck for an hour)
+        is refused wherever it appears: fitting, calibrating or scoring.
+
+    The declared range is the whole defence against bad sensor values, on purpose. Earlier versions tried to
+    guess error codes from the data, and every rule either missed a stuck code or refused ordinary data: a
+    pump that idles, a sensor that spikes, a machine with fixed settings. A range is a fact about the sensor
+    that somebody knows; a guess is not.
+
+    What it cannot catch, and so still relies on the healthy data being what it is said to be:
+      - A wrong value INSIDE the declared range, such as a sensor stuck at a plausible reading. The weak point
+        is calibration: the threshold is the highest score any calibration run sustained, so one run with
+        such a value for `consecutive` steps in a row sets a threshold above every fault, and the detector
+        then misses them all without a word. Checking the healthy data, the calibration runs above all, is
+        still somebody's job, and declaring tight ranges is the cheapest part of it.
+      - A fault confined to the first `window - 1` readings of a run.
+      - A reading that runs low.
+
+    Only "higher than healthy" counts. Lower readings are not treated as faults; a detector for those would
+    score the other tail.
+    """
+
+    driver: str
+    targets: tuple[str, ...]
+    window: int = 12
+    consecutive: int = 3
+    weights: dict[str, list[float]] = field(default_factory=dict)
+    sigma: dict[str, float] = field(default_factory=dict)
+    limits: dict[str, tuple[float, float]] = field(default_factory=dict)
+    threshold: float | None = None
+    driver_range: tuple[float, float] | None = None
+    calibrated_on: int = 0   # healthy runs that could be scored and so contributed to the threshold
+
+    def __post_init__(self) -> None:
+        whole = all(isinstance(v, int) and not isinstance(v, bool) and v >= 1 for v in (self.window, self.consecutive))
+        named = isinstance(self.targets, (tuple, list)) and self.targets and all(isinstance(t, str) for t in self.targets)
+        if not whole or not named or self.driver in self.targets:
+            raise ValueError("A context model needs a whole-number window and streak of at least 1, and at least one target signal, "
+                             "given as a tuple of names, that is not the driving signal itself.")
+        for name in (self.driver, *self.targets):
+            bounds = self.limits.get(name) if isinstance(self.limits, dict) else None
+            ok = (isinstance(bounds, (tuple, list)) and len(bounds) == 2
+                  and all(isinstance(b, numbers.Real) and not isinstance(b, bool) and _number(b) is not None for b in bounds) and bounds[0] < bounds[1])
+            if not ok:
+                raise ValueError(f"Give the range '{name}' can physically take, as limits={{'{name}': (low, high)}}. Without it an error "
+                                 "code such as 9999 cannot be told from a reading.")
+
+    # -- input checking ----------------------------------------------------------------
+
+    def _checked(self, run: Series, what: str) -> Series:
+        """The run, or a ValueError saying exactly what is wrong with it."""
+        names = (self.driver, *self.targets)
+        missing = [name for name in names if not isinstance(run, dict) or name not in run]
+        if missing:
+            raise ValueError(f"A {what} run has no '{missing[0]}' signal.")
+        length, clean = len(run[self.driver]), {}
+        for name in names:
+            if len(run[name]) != length:
+                raise ValueError(f"In a {what} run '{name}' has {len(run[name])} readings and '{self.driver}' has {length}.")
+            values = []
+            for step, value in enumerate(run[name]):
+                # A number, and nothing that merely converts to one: text, bytes and true/false are refused.
+                real = isinstance(value, numbers.Real) and not isinstance(value, bool) and type(value).__name__ != "bool_"
+                if not real or _number(value) is None:
+                    raise ValueError(f"In a {what} run '{name}' has no usable reading at step {step}. A missing reading cannot be scored as healthy.")
+                low, high = self.limits[name]
+                if not low <= value <= high:
+                    raise ValueError(f"In a {what} run '{name}' reads {float(value):g} at step {step}, outside the range it can take "
+                                     f"({low:g} to {high:g}). That is an error code or a failed sensor, not a reading.")
+                values.append(float(value))
+            clean[name] = values
+        return clean
+
+    def _features(self, history: list[float]) -> list[float]:
+        return [*history, *(v * v for v in history), 1.0]
+
+    def _rows(self, runs: list[Series]) -> tuple[list[list[float]], dict[str, list[float]]]:
+        features: list[list[float]] = []
+        readings: dict[str, list[float]] = {name: [] for name in self.targets}
+        for run in runs:
+            drive = run[self.driver]
+            for t in range(self.window - 1, len(drive)):
+                features.append(self._features(drive[t - self.window + 1:t + 1]))
+                for name in self.targets:
+                    readings[name].append(run[name][t])
+        return features, readings
+
+    # -- fitting -----------------------------------------------------------------------
+
+    def fit(self, healthy: list[Series], held_out: list[Series]) -> "ContextModel":
+        healthy = [self._checked(run, "training") for run in healthy]
+        held_out = [self._checked(run, "held-out") for run in held_out]
+        features, readings = self._rows(healthy)
+        if len(features) < 10 * (2 * self.window + 1):
+            raise ValueError("Too few healthy readings to fit a model.")
+        check_features, check_readings = self._rows(held_out)
+        if len(check_features) < 30:
+            raise ValueError("Too few held-out healthy readings to measure the model's error.")
+        drive = [value for run in healthy for value in run[self.driver]]
+        low, high = min(drive), max(drive)
+        if high - low < 1e-3 * max(1.0, abs(high)):
+            raise ValueError("The driving signal never varies in the training runs, so they determine no model.")
+        self.driver_range = (low, high)
+        size = len(features[0])
+        gram = [[0.0] * size for _ in range(size)]
+        moments = {name: [0.0] * size for name in self.targets}
+        for index, row in enumerate(features):
+            for i, a in enumerate(row):
+                if a:
+                    line = gram[i]
+                    for j in range(i, size):
+                        line[j] += a * row[j]
+                    for name in self.targets:
+                        moments[name][i] += a * readings[name][index]
+        for i in range(size):
+            for j in range(i):
+                gram[i][j] = gram[j][i]
+        # A machine held at one speed for a while makes its lagged speeds nearly identical, so the fit is steadied
+        # with a very small penalty on the size of the coefficients. It changes predictions by far less than sensor noise.
+        ridge = 1e-8 * sum(gram[i][i] for i in range(size)) / size
+        for i in range(size - 1):
+            gram[i][i] += ridge
+        solved = _solve(gram, [moments[name] for name in self.targets])
+        self.weights = dict(zip(self.targets, solved))
+
+        for name in self.targets:
+            errors = [value - sum(w * f for w, f in zip(self.weights[name], row)) for row, value in zip(check_features, check_readings[name])]
+            scale = max(1.0, max(abs(v) for v in check_readings[name]))
+            self.sigma[name] = max(statistics.pstdev(errors), 1e-6 * scale)   # a floor, so a perfectly steady signal cannot make every blip infinite
+        return self
+
+    # -- scoring -----------------------------------------------------------------------
+
+    def _assessable(self, history: list[float]) -> bool:
+        low, high = self.driver_range or (float("-inf"), float("inf"))
+        margin = 0.1 * (high - low)
+        return low - margin <= min(history) and max(history) <= high + margin
+
+    def scores(self, run: Series) -> list[float | None]:
+        """One score per reading. None where the machine cannot be judged: before a full window of history,
+        or while it is being driven outside the range the model was fitted on."""
+        if not self.weights:
+            raise ValueError("Fit the model first.")
+        run = self._checked(run, "scored")
+        drive = run[self.driver]
+        out: list[float | None] = [None] * min(self.window - 1, len(drive))
+        for t in range(self.window - 1, len(drive)):
+            history = drive[t - self.window + 1:t + 1]
+            if not self._assessable(history):
+                out.append(None)
+                continue
+            row = self._features(history)
+            out.append(max((run[name][t] - sum(w * f for w, f in zip(self.weights[name], row))) / self.sigma[name] for name in self.targets))
+        return out
+
+    def _sustained_peak(self, scores: list[float | None]) -> float | None:
+        k, best = self.consecutive, None
+        for t in range(k - 1, len(scores)):
+            span = scores[t - k + 1:t + 1]
+            if all(v is not None for v in span):
+                low = min(span)  # type: ignore[type-var]
+                best = low if best is None or low > best else best
+        return best
+
+    def calibrate(self, healthy: list[Series]) -> "ContextModel":
+        """Set the threshold just above the highest score any of these healthy runs sustained. The false-alarm
+        rate this buys is only as good as the number of runs: a handful gives a threshold that healthy runs
+        will cross. Use dozens, and check the rate on healthy runs that were not used here."""
+        peaks = [peak for run in healthy if (peak := self._sustained_peak(self.scores(run))) is not None]
+        if not peaks:
+            raise ValueError("Calibration needs healthy runs long enough, and inside the fitted range, to be scored.")
+        self.threshold = max(peaks) + 1e-9 * max(1.0, abs(max(peaks)))
+        self.calibrated_on = len(peaks)   # runs that could not be scored at all are not counted; compare with len(healthy)
+        return self
+
+    def scan(self, run: Series) -> dict[str, Any]:
+        """Where the run first stays over the threshold, how much of it could be judged, and whether an alarm
+        was possible at all. `conclusive` is False whenever "no alarm" would not mean "looked healthy after
+        warm-up". The first `window - 1` readings of any run can never be judged, because the model needs that
+        much history; they are counted in `warm_up_steps`, and a fault confined to them is not seen."""
+        if self.threshold is None:
+            raise ValueError("Calibrate the model first.")
+        scores, streak, judged_run, could_alarm, alarm = self.scores(run), 0, 0, False, None
+        for step, score in enumerate(scores):
+            judged_run = judged_run + 1 if score is not None else 0
+            could_alarm = could_alarm or judged_run >= self.consecutive
+            streak = streak + 1 if score is not None and score > self.threshold else 0
+            if streak >= self.consecutive and alarm is None:
+                alarm = step
+        judged = sum(score is not None for score in scores)
+        unjudged = [step for step, score in enumerate(scores) if score is None and step >= self.window - 1]
+        notes = []
+        if not could_alarm:
+            notes.append(f"No stretch of {self.consecutive} judged steps in a row: this run could not have raised an alarm. It needs at least "
+                         f"{self.window + self.consecutive - 1} readings inside the fitted range.")
+        if unjudged:
+            notes.append(f"{len(unjudged)} step(s) were outside the range of the driving signal the model was fitted on and were not judged. "
+                         "No alarm there does not mean healthy.")
+        return {"first_alarm": alarm, "steps": len(scores), "judged_steps": judged, "not_assessed_steps": unjudged,
+                "warm_up_steps": min(self.window - 1, len(scores)),
+                "conclusive": alarm is not None or (could_alarm and not unjudged), "note": " ".join(notes)}
+
+    def first_alarm(self, run: Series) -> int | None:
+        """The step of the first alarm, or None for a run that was judged throughout after warm-up and stayed quiet. If there
+        was no alarm and part of the run could not be judged, that is not a clean bill of health, so this
+        raises instead of returning None. Use `scan` to see what was and was not judged."""
+        report = self.scan(run)
+        if not report["conclusive"]:
+            raise ValueError(f"No alarm, but the run was not fully judged. {report['note']}")
+        return report["first_alarm"]

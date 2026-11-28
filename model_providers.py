@@ -115,6 +115,32 @@ def _require_ready(spec: ModelSpec, *, strands: bool) -> Provider:
     return _PROVIDERS[spec.provider]
 
 
+def spec_from_setting(value: str, default_provider: str) -> ModelSpec:
+    """A model named in configuration: `provider:model_id`, or a bare model id for `default_provider`. A bare
+    id may itself contain a colon (Bedrock ids do), so only a registered provider name before the first colon
+    counts as a provider."""
+    prefix, _, rest = value.strip().partition(":")
+    if not prefix.strip() or (prefix.strip().lower() in _PROVIDERS and not rest.strip()):
+        raise ValueError(f"Write a model as a model id or provider:model_id (got {value!r}).")
+    if rest and prefix.strip().lower() in _PROVIDERS:
+        return ModelSpec.parse(value)
+    return ModelSpec.parse(f"{default_provider}:{value.strip()}")
+
+
+def lazy_completion(spec: ModelSpec, *, retries: int = 1) -> Completion:
+    """`prompt -> text` that builds the client on first use, so a process can start, and report a missing key
+    or package clearly, before any model is called. One retry by default: this is for serving requests, where
+    a person is waiting and several seconds of backoff per model call is worse than a prompt refusal."""
+    built: list[MeteredCompletion] = []
+
+    def complete(prompt: str) -> str:
+        if not built:
+            built.append(completion_for(spec, retries=retries))
+        return built[0](prompt)
+
+    return complete
+
+
 def unchecked(spec: ModelSpec) -> str:
     """What `readiness` cannot check for this provider, in the provider's own words."""
     return _PROVIDERS[spec.provider].note if spec.provider in _PROVIDERS else ""
@@ -378,5 +404,5 @@ register(Provider("compatible", _compatible_completion, _compatible_strands, pac
 register(Provider("litellm", _litellm_completion, _litellm_strands, packages=("litellm",),
                   note="LiteLLM reads each provider's own key from the environment; that is not checked here."))
 
-__all__ = ["Completion", "MeteredCompletion", "ModelNotReady", "ModelSpec", "Provider", "completion_for", "openai_compatible_completion",
-           "providers", "readiness", "register", "strands_model_for", "unchecked"]
+__all__ = ["Completion", "MeteredCompletion", "ModelNotReady", "ModelSpec", "Provider", "completion_for", "lazy_completion",
+           "openai_compatible_completion", "providers", "readiness", "register", "spec_from_setting", "strands_model_for", "unchecked"]

@@ -11,6 +11,7 @@ Run:  python eval_harness.py [--tier 1|2|all] [--judge heuristic|llm] [--agents 
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -44,7 +45,8 @@ from gates import (
 )
 from graph import AgentDeps, build_graph, extractive_synthesizer, run_query
 from langgraph.graph.state import CompiledStateGraph
-from llm_agents import anthropic_completion, build_llm_deps
+from llm_agents import build_llm_deps
+from model_providers import completion_for, spec_from_setting
 from schemas import Citation, GateResult, GateStatus, Passage, Route
 from sqlglot import exp
 
@@ -828,6 +830,14 @@ def _print_tier2(report: Tier2Report) -> None:
               f"score={r.weighted_score:.3f}{note}" + (f"  [{', '.join(sorted(set(flags)))}]" if flags else ""))
 
 
+def _configured_model(env_name: str):
+    """The model named by an environment variable: `provider:model_id`, or a bare id for Anthropic."""
+    value = os.environ.get(env_name)
+    if not value:
+        raise RuntimeError(f"Set {env_name} to the model to use, as provider:model_id or a bare Anthropic model id.")
+    return completion_for(spec_from_setting(value, "anthropic"))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Enterprise AI Platform evaluation harness")
     parser.add_argument("--tier", choices=("1", "2", "all"), default="all")
@@ -845,8 +855,12 @@ def main(argv: list[str] | None = None) -> int:
         report["tier1"] = tier1.model_dump(mode="json")
         ok &= tier1.ok
     if args.tier in ("2", "all"):
-        judge = make_llm_judge(anthropic_completion(model_env="JUDGE_MODEL")) if args.judge == "llm" else heuristic_judge
-        graph = build_graph(build_llm_deps(anthropic_completion())) if args.agents == "llm" else None
+        try:
+            judge = make_llm_judge(_configured_model("JUDGE_MODEL")) if args.judge == "llm" else heuristic_judge
+            graph = build_graph(build_llm_deps(_configured_model("AGENT_MODEL"))) if args.agents == "llm" else None
+        except (RuntimeError, ValueError) as err:
+            print(f"Not started: {err}", file=sys.stderr)
+            return 2
         tier2 = run_tier2(judge, judge_name=args.judge, default_graph=graph)
         _print_tier2(tier2)
         report["tier2"] = tier2.model_dump(mode="json")

@@ -2,7 +2,9 @@
 
   CATALOG_PATH        JSON catalog exported by snowflake_backend.py (default: demo catalog)
   AGENT_BACKEND       simulated (default) | llm            needs AGENT_MODEL
-  MODEL_PROVIDER      bedrock (default) | anthropic        see bedrock_models.py for per-role models and budgets
+  MODEL_PROVIDER      bedrock (default) | any provider in model_providers.py
+                      bedrock uses bedrock_models.py for per-role models and budgets, and AGENT_MODEL must be a
+                      Bedrock model id; the others use one model for every role, with no budget
   SYNTHESIS_MODE      extractive (default) | abstractive   see llm_agents.LLMSynthesizer
   WAREHOUSE_BACKEND   simulated (default) | snowflake      needs SNOWFLAKE_ACCOUNT, SNOWFLAKE_WAREHOUSE
   RETRIEVER_BACKEND   keyword (default) | vector | hybrid | snowflake
@@ -62,33 +64,37 @@ class RuntimeConfig:
         return problems
 
 
-def _lazy_anthropic_completion():
+def _single_model_completion(provider: str):
+    """One model for every role, from any provider model_providers.py knows other than Bedrock. AGENT_MODEL
+    is a model id for MODEL_PROVIDER; written as `provider:model_id` it names its provider itself."""
+    from model_providers import lazy_completion, spec_from_setting
+
     model = os.environ.get("AGENT_MODEL")
     if not model:
         raise RuntimeError("AGENT_BACKEND=llm requires AGENT_MODEL.")
-    client = None
-
-    def complete(prompt: str) -> str:
-        nonlocal client
-        if client is None:
-            from llm_agents import anthropic_completion
-
-            client = anthropic_completion(model)
-        return client(prompt)
-
-    return complete
+    return lazy_completion(spec_from_setting(model, provider))
 
 
 def model_completions(config: "RuntimeConfig") -> dict[str, object]:
     """Completion functions by role for the configured model provider."""
+    from model_providers import providers
+
     if config.model_provider == "bedrock":
         from bedrock_models import ModelPortfolio, portfolio_completions
 
+        # On Bedrock a model setting is a Bedrock model id and nothing else. A provider prefix here would be sent
+        # to Bedrock as part of the id and fail on the first request, so it is refused at startup instead.
+        for name in ("AGENT_MODEL", "MODEL_ROUTER", "MODEL_SQL", "MODEL_SYNTH", "MODEL_VERIFIER"):
+            prefix, colon, _ = os.environ.get(name, "").partition(":")
+            if colon and prefix.strip().lower() in providers():
+                raise RuntimeError(f"{name} names the '{prefix.strip()}' provider but MODEL_PROVIDER is bedrock, where a model "
+                                   "setting is a bare Bedrock model id. Remove the prefix, or set MODEL_PROVIDER to that provider.")
+
         return portfolio_completions(ModelPortfolio.from_env())
-    if config.model_provider == "anthropic":
-        single = _lazy_anthropic_completion()
+    if config.model_provider in providers():
+        single = _single_model_completion(config.model_provider)
         return {role: single for role in ("router", "sql", "synth", "verifier", "judge")}
-    raise RuntimeError(f"Unknown MODEL_PROVIDER '{config.model_provider}' (use bedrock or anthropic).")
+    raise RuntimeError(f"Unknown MODEL_PROVIDER '{config.model_provider}' (use one of: {', '.join(providers())}).")
 
 
 def load_catalog(config: RuntimeConfig) -> Catalog:
