@@ -120,19 +120,22 @@ def spec_from_setting(value: str, default_provider: str) -> ModelSpec:
     id may itself contain a colon (Bedrock ids do), so only a registered provider name before the first colon
     counts as a provider."""
     prefix, _, rest = value.strip().partition(":")
+    if not prefix.strip() or (prefix.strip().lower() in _PROVIDERS and not rest.strip()):
+        raise ValueError(f"Write a model as a model id or provider:model_id (got {value!r}).")
     if rest and prefix.strip().lower() in _PROVIDERS:
         return ModelSpec.parse(value)
     return ModelSpec.parse(f"{default_provider}:{value.strip()}")
 
 
-def lazy_completion(spec: ModelSpec) -> Completion:
+def lazy_completion(spec: ModelSpec, *, retries: int = 1) -> Completion:
     """`prompt -> text` that builds the client on first use, so a process can start, and report a missing key
-    or package clearly, before any model is called."""
+    or package clearly, before any model is called. One retry by default: this is for serving requests, where
+    a person is waiting and several seconds of backoff per model call is worse than a prompt refusal."""
     built: list[MeteredCompletion] = []
 
     def complete(prompt: str) -> str:
         if not built:
-            built.append(completion_for(spec))
+            built.append(completion_for(spec, retries=retries))
         return built[0](prompt)
 
     return complete

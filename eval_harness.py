@@ -855,8 +855,12 @@ def main(argv: list[str] | None = None) -> int:
         report["tier1"] = tier1.model_dump(mode="json")
         ok &= tier1.ok
     if args.tier in ("2", "all"):
-        judge = make_llm_judge(_configured_model("JUDGE_MODEL")) if args.judge == "llm" else heuristic_judge
-        graph = build_graph(build_llm_deps(_configured_model("AGENT_MODEL"))) if args.agents == "llm" else None
+        try:
+            judge = make_llm_judge(_configured_model("JUDGE_MODEL")) if args.judge == "llm" else heuristic_judge
+            graph = build_graph(build_llm_deps(_configured_model("AGENT_MODEL"))) if args.agents == "llm" else None
+        except (RuntimeError, ValueError) as err:
+            print(f"Not started: {err}", file=sys.stderr)
+            return 2
         tier2 = run_tier2(judge, judge_name=args.judge, default_graph=graph)
         _print_tier2(tier2)
         report["tier2"] = tier2.model_dump(mode="json")

@@ -97,8 +97,8 @@ curl -s -X POST localhost:8000/v1/query -H "authorization: Bearer $TOKEN" \
 | `APP_ENV` | `dev` (default), `production` | Production refuses every development stand-in at startup: identity provider, checkpointer, agents, warehouse, retriever and catalog |
 | `IDENTITY_PROVIDER` | `simulated` (default), `entra`, `agentcore` | `entra` needs `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, `ENTRA_CLIENT_SECRET`, `SNOWFLAKE_SCOPE_PREFIX`; optional `ENTRA_API_AUDIENCE`, `ENTRA_ALLOWED_CLIENT_IDS`, `SERVICE_PRINCIPALS_JSON`. Tokens must be v2.0 with the `upn` optional claim |
 | `CHECKPOINT_BACKEND` | `sqlite` (default), `postgres`, `memory` | `CHECKPOINT_SQLITE_PATH` (default `.data/checkpoints.sqlite`) or `CHECKPOINT_DSN` |
-| `AGENT_BACKEND` | `simulated` (default), `llm` | `llm` needs `AGENT_MODEL`: a model id for `MODEL_PROVIDER`, or `provider:model_id` |
-| `MODEL_PROVIDER` | `bedrock` (default), or any provider in `model_providers.py` (`anthropic`, `openai`, `ollama`, `compatible`, `litellm`) | Production requires `bedrock`, which also gives per-role models (`MODEL_ROUTER`, `MODEL_SQL`, `MODEL_SYNTH`, `MODEL_VERIFIER`), budgets and cost metering. The others use one model for every role |
+| `AGENT_BACKEND` | `simulated` (default), `llm` | `llm` needs `AGENT_MODEL`. With `MODEL_PROVIDER=bedrock` it must be a Bedrock model id (a provider prefix is refused at startup). With any other provider it is a model id for that provider, or `provider:model_id` |
+| `MODEL_PROVIDER` | `bedrock` (default), or any provider in `model_providers.py` (`anthropic`, `openai`, `ollama`, `compatible`, `litellm`) | Production requires `bedrock`, which also gives per-role models (`MODEL_ROUTER`, `MODEL_SQL`, `MODEL_SYNTH`, `MODEL_VERIFIER`), budgets and cost metering. The others use one model for every role, with one retry and no budget |
 | `MAX_TOKENS_PER_REQUEST` | integer (default 60000) | Token ceiling per request; a request over budget makes no further model calls |
 | `MODEL_PRICES_JSON` | JSON | Prices per million tokens by model id, for cost reporting. Unpriced models are metered in tokens only |
 | `WAREHOUSE_BACKEND` | `simulated` (default), `snowflake` | `snowflake` needs `pip install snowflake-connector-python`, `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_WAREHOUSE`; optional `SNOWFLAKE_DATABASE` |
@@ -319,6 +319,10 @@ So the linear model is the detector. It lives in `anomaly.py` as `ContextModel`,
 "same speed history" column above is that code scored as it would be used. The GRU stays in `telemetry_model.py` as the comparison that
 justifies the choice, and PyTorch is a development dependency for that comparison only: without it the script still scores the detector
 and says the network was not trained.
+
+It refuses to stay quiet about what it cannot judge: a missing or non-numeric reading is an error naming the signal and the step (a
+dead sensor would otherwise score as healthy), and steps where the machine is driven outside the range the model was fitted on are
+reported as not assessed.
 
 Two limits on "better". The simulator's physics are close to linear because they were written that way; on real pump data the network
 might earn its place, and this comparison is how to find out. And `ContextModel` is not wired into the `flag_anomalies` tool: the

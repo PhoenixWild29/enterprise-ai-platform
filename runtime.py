@@ -3,7 +3,8 @@
   CATALOG_PATH        JSON catalog exported by snowflake_backend.py (default: demo catalog)
   AGENT_BACKEND       simulated (default) | llm            needs AGENT_MODEL
   MODEL_PROVIDER      bedrock (default) | any provider in model_providers.py
-                      bedrock uses bedrock_models.py for per-role models and budgets; the others use one model for every role
+                      bedrock uses bedrock_models.py for per-role models and budgets, and AGENT_MODEL must be a
+                      Bedrock model id; the others use one model for every role, with no budget
   SYNTHESIS_MODE      extractive (default) | abstractive   see llm_agents.LLMSynthesizer
   WAREHOUSE_BACKEND   simulated (default) | snowflake      needs SNOWFLAKE_ACCOUNT, SNOWFLAKE_WAREHOUSE
   RETRIEVER_BACKEND   keyword (default) | vector | hybrid | snowflake
@@ -64,8 +65,8 @@ class RuntimeConfig:
 
 
 def _single_model_completion(provider: str):
-    """One model for every role, from any provider model_providers.py knows. AGENT_MODEL is a model id for
-    that provider, or `provider:model_id` to name another one."""
+    """One model for every role, from any provider model_providers.py knows other than Bedrock. AGENT_MODEL
+    is a model id for MODEL_PROVIDER; written as `provider:model_id` it names its provider itself."""
     from model_providers import lazy_completion, spec_from_setting
 
     model = os.environ.get("AGENT_MODEL")
@@ -76,12 +77,20 @@ def _single_model_completion(provider: str):
 
 def model_completions(config: "RuntimeConfig") -> dict[str, object]:
     """Completion functions by role for the configured model provider."""
+    from model_providers import providers
+
     if config.model_provider == "bedrock":
         from bedrock_models import ModelPortfolio, portfolio_completions
 
-        return portfolio_completions(ModelPortfolio.from_env())
-    from model_providers import providers
+        # On Bedrock a model setting is a Bedrock model id and nothing else. A provider prefix here would be sent
+        # to Bedrock as part of the id and fail on the first request, so it is refused at startup instead.
+        for name in ("AGENT_MODEL", "MODEL_ROUTER", "MODEL_SQL", "MODEL_SYNTH", "MODEL_VERIFIER"):
+            prefix, _, rest = os.environ.get(name, "").partition(":")
+            if rest and prefix.strip().lower() in providers() and prefix.strip().lower() != "bedrock":
+                raise RuntimeError(f"{name} names the '{prefix.strip()}' provider but MODEL_PROVIDER is bedrock. "
+                                   f"Set MODEL_PROVIDER={prefix.strip().lower()}, or give a Bedrock model id.")
 
+        return portfolio_completions(ModelPortfolio.from_env())
     if config.model_provider in providers():
         single = _single_model_completion(config.model_provider)
         return {role: single for role in ("router", "sql", "synth", "verifier", "judge")}
