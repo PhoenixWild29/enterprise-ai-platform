@@ -15,8 +15,9 @@ the result. Two detectors live here, both deterministic and explainable:
 
 ContextModel is the detector to use where a driving signal is recorded. On
 the simulated pump station it finds 99 and 100 of 100 faults with no false
-alarms, where the z-score finds 6 and 0, and a neural network given the same
-history does no better (telemetry_model.py runs that comparison). It is pure
+alarms, where the z-score finds 6 and 0, with no demonstrated difference
+from a neural network given the same history (telemetry_model.py runs that
+comparison). It is pure
 Python: nothing to install and nothing to train beyond one least-squares fit.
 
 It is not wired into the flag_anomalies tool. The warehouse telemetry in
@@ -144,9 +145,11 @@ class ContextModel:
     that somebody knows; a guess is not.
 
     What it cannot catch, and so still relies on the healthy data being what it is said to be:
-      - A wrong value INSIDE the declared range, such as a sensor stuck at a plausible reading. In the healthy
-        data it is fitted as if it were real, and enough of it blinds the detector without a word. Checking
-        the healthy data is still somebody's job, and declaring tight ranges is the cheapest part of it.
+      - A wrong value INSIDE the declared range, such as a sensor stuck at a plausible reading. The weak point
+        is calibration: the threshold is the highest score any calibration run sustained, so one run with
+        such a value for `consecutive` steps in a row sets a threshold above every fault, and the detector
+        then misses them all without a word. Checking the healthy data, the calibration runs above all, is
+        still somebody's job, and declaring tight ranges is the cheapest part of it.
       - A fault confined to the first `window - 1` readings of a run.
       - A reading that runs low.
 
@@ -173,7 +176,8 @@ class ContextModel:
                              "given as a tuple of names, that is not the driving signal itself.")
         for name in (self.driver, *self.targets):
             bounds = self.limits.get(name) if isinstance(self.limits, dict) else None
-            ok = (isinstance(bounds, (tuple, list)) and len(bounds) == 2 and all(_number(b) is not None for b in bounds) and bounds[0] < bounds[1])
+            ok = (isinstance(bounds, (tuple, list)) and len(bounds) == 2
+                  and all(isinstance(b, numbers.Real) and not isinstance(b, bool) and _number(b) is not None for b in bounds) and bounds[0] < bounds[1])
             if not ok:
                 raise ValueError(f"Give the range '{name}' can physically take, as limits={{'{name}': (low, high)}}. Without it an error "
                                  "code such as 9999 cannot be told from a reading.")
@@ -207,7 +211,7 @@ class ContextModel:
     def _features(self, history: list[float]) -> list[float]:
         return [*history, *(v * v for v in history), 1.0]
 
-    def _rows(self, runs: list[Series], what: str) -> tuple[list[list[float]], dict[str, list[float]]]:
+    def _rows(self, runs: list[Series]) -> tuple[list[list[float]], dict[str, list[float]]]:
         features: list[list[float]] = []
         readings: dict[str, list[float]] = {name: [] for name in self.targets}
         for run in runs:
@@ -223,10 +227,10 @@ class ContextModel:
     def fit(self, healthy: list[Series], held_out: list[Series]) -> "ContextModel":
         healthy = [self._checked(run, "training") for run in healthy]
         held_out = [self._checked(run, "held-out") for run in held_out]
-        features, readings = self._rows(healthy, "training")
+        features, readings = self._rows(healthy)
         if len(features) < 10 * (2 * self.window + 1):
             raise ValueError("Too few healthy readings to fit a model.")
-        check_features, check_readings = self._rows(held_out, "held-out")
+        check_features, check_readings = self._rows(held_out)
         if len(check_features) < 30:
             raise ValueError("Too few held-out healthy readings to measure the model's error.")
         drive = [value for run in healthy for value in run[self.driver]]

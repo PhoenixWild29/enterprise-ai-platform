@@ -219,9 +219,20 @@ def test_a_value_outside_a_signals_declared_range_is_refused_everywhere():
         model.scan(stuck(faulty, 0, "drive", 1, -1.0)[0])
     # The range has to be given for every signal, and has to be a range.
     for limits in ({}, {"drive": (0.0, 10.0)}, {"drive": (0.0, 10.0), "reading": (5.0, 5.0)}, {"drive": (0.0, 10.0), "reading": (0.0, float("inf"))},
-                   {"drive": (0.0, 10.0), "reading": "0-100"}, None):
+                   {"drive": (0.0, 10.0), "reading": "0-100"}, None, {"drive": (0.0, 10.0), "reading": ("0", "100")},
+                   {"drive": (0.0, 10.0), "reading": (0, "100")}, {"drive": (0.0, 10.0), "reading": (6, 5)},
+                   {"drive": (0.0, 10.0), "reading": (float("nan"), 1.0)}, {"drive": (0.0, 10.0), "reading": (True, 5.0)}):
         with pytest.raises(ValueError, match="Give the range"):
             _model(limits=limits)
+    # A reading exactly at either end of its range is a reading; a hair beyond is not.
+    edge = _model(limits={"drive": (0.0, 10.0), "reading": (0.0, 9.0)}).fit(healthy, held_out).calibrate(calibration)
+    at_edge = _run(rng)
+    at_edge["reading"][40], at_edge["reading"][41] = 0.0, 9.0
+    assert edge.scan(at_edge)["steps"] == 120
+    for beyond in (9.0000001, -1e-9):
+        at_edge["reading"][41] = beyond
+        with pytest.raises(ValueError, match="at step 41, outside the range"):
+            edge.scan(at_edge)
     # A perfectly steady signal gets a floor on its error, not zero, so the first blip is not an infinite score.
     steady = [{"drive": r["drive"], "reading": [3.0] * 120} for r in healthy + held_out]
     flat = _model().fit(steady[:12], steady[12:])
@@ -265,21 +276,29 @@ def test_ordinary_healthy_data_fits_whatever_its_shape():
 
 
 def test_the_limit_of_the_defence_is_pinned():
-    """A wrong value INSIDE the declared range is taken as real. A sensor stuck at a plausible 12 for a long
-    stretch of the healthy data blinds the detector, and it says every run was conclusive. The test exists so
-    that this limit cannot be forgotten: checking the healthy data is still somebody's job."""
+    """A wrong value INSIDE the declared range is taken as real, and calibration is where that hurts. The
+    threshold is the highest score any calibration run sustained, so a sensor stuck at a plausible 12 for
+    three steps in ONE of forty calibration runs sets it above every fault. The detector then finds nothing
+    and says every run was conclusive. The test exists so that this limit cannot be forgotten."""
     rng = random.Random(17)
     healthy, held_out, calibration = [_run(rng) for _ in range(12)], [_run(rng) for _ in range(6)], [_run(rng) for _ in range(40)]
     faulty = [_run(rng, fault_from=60) for _ in range(20)]
     clean = _model().fit(healthy, held_out).calibrate(calibration)
-    poisoned_fit = [dict(run, reading=list(run["reading"])) for run in healthy]
-    poisoned_check = [dict(run, reading=list(run["reading"])) for run in held_out]
-    poisoned_check[2]["reading"][10:30] = [12.0] * 20                                  # twenty steps in one run of the "healthy" data
-    blind = _model().fit(poisoned_fit, poisoned_check).calibrate(poisoned_check)
-    assert blind.sigma["reading"] > 10 * clean.sigma["reading"]
-    reports = [blind.scan(run) for run in faulty]
-    assert sum(r["first_alarm"] is not None for r in reports) == 0 and all(r["conclusive"] for r in reports)
     assert sum(clean.first_alarm(run) is not None for run in faulty) == 20
+
+    def stuck(runs, index, steps):
+        out = [dict(run, reading=list(run["reading"])) for run in runs]
+        out[index]["reading"][10:10 + steps] = [12.0] * steps
+        return out
+
+    for steps, found in ((2, 20), (3, 0), (20, 0)):                                    # two steps cannot be sustained for three; three can
+        blind = _model().fit(healthy, held_out).calibrate(stuck(calibration, 7, steps))
+        reports = [blind.scan(run) for run in faulty]
+        assert sum(r["first_alarm"] is not None for r in reports) == found and all(r["conclusive"] for r in reports), steps
+    # In the fitting data the same value costs sensitivity but does not blind on its own.
+    dulled = _model().fit(stuck(healthy, 4, 20), held_out).calibrate(calibration)
+    assert sum(dulled.first_alarm(run) is not None for run in faulty) == 20
+    poisoned_fit, poisoned_check = stuck(healthy, 4, 20), stuck(held_out, 2, 20)
     # Tighter declared ranges are the cheap defence: a signal that runs from 2 to 7 with limits of 0 to 9 refuses the same data.
     tight = {"drive": (0.0, 1.0), "reading": (0.0, 9.0)}
     with pytest.raises(ValueError, match=r"outside the range it can take \(0 to 9\)"):

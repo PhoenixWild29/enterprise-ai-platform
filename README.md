@@ -333,9 +333,9 @@ so the guessing was removed. A range is a fact about the sensor that somebody kn
 
 It still relies on the healthy data being what it is said to be, and checking that data is still somebody's job:
 
-- A wrong value inside the declared range, such as a sensor stuck at a plausible reading, is fitted as if it were real. Twenty such
-  steps in the healthy data are enough for the detector to miss every fault while reporting every run as conclusive. A test pins this.
-  Declaring tight ranges is the cheapest defence.
+- A wrong value inside the declared range, such as a sensor stuck at a plausible reading, is taken as real. Calibration is the weak
+  point: three such steps in a row in one calibration run set the alarm threshold above every fault, and the detector then misses them
+  all while reporting every run as conclusive. A test pins this. Check the calibration runs above all, and declare tight ranges.
 - The first eleven readings of a run can never be judged, because the model needs that much history.
 - A reading that runs low is not treated as a fault.
 
