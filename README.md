@@ -323,20 +323,21 @@ and says the network was not trained.
 It is built so that "no alarm" cannot be mistaken for "healthy". A missing or non-numeric reading is an error naming the signal and the
 step, because a dead sensor would otherwise score as healthy. Steps where the machine is driven outside the range the model was fitted
 on are reported as not assessed. A run too short to raise an alarm, or one with stretches that could not be judged, is reported as
-inconclusive, and asking it for a plain yes or no raises instead of answering "no". Healthy readings that include a sensor's error
-code (a 9999 among values near 3, once or stuck for a while) are refused when fitting and when calibrating, because that is enough to
-blind the detector.
+inconclusive, and asking it for a plain yes or no raises instead of answering "no".
+
+Its defence against bad sensor values is a declared range for every signal, and nothing cleverer. You tell it what each signal can
+physically read, and a value outside that (a sensor's 9999, once or stuck for an hour) is refused wherever it appears: fitting,
+calibrating or scoring. Earlier versions tried to guess error codes from the data instead. Five reviews in a row found either a stuck
+code that slipped through or ordinary data that was refused (a pump that idles, a sensor that spikes, a machine with fixed settings),
+so the guessing was removed. A range is a fact about the sensor that somebody knows; a guess is not.
 
 It still relies on the healthy data being what it is said to be, and checking that data is still somebody's job:
 
-- An error code repeated on more than about one reading in twenty of the healthy data is not recognised as one. It is fitted as if it
-  were real, and the detector can then miss every fault without saying so. A test pins this.
-- A wrong value within about a hundred times the usual noise of what the model expects is not noticed.
+- A wrong value inside the declared range, such as a sensor stuck at a plausible reading, is fitted as if it were real. Twenty such
+  steps in the healthy data are enough for the detector to miss every fault while reporting every run as conclusive. A test pins this.
+  Declaring tight ranges is the cheapest defence.
 - The first eleven readings of a run can never be judged, because the model needs that much history.
 - A reading that runs low is not treated as a fault.
-
-In the other direction, a genuine reading that is both rare (under one in twenty) and more than about a hundred times the usual noise
-from the model is refused as an error code. Ordinary rare spikes, a few dozen times the noise, are not.
 
 Two limits on "better". The simulator's physics are close to linear because they were written that way; on real pump data the network
 might earn its place, and this comparison is how to find out. And `ContextModel` is not wired into the `flag_anomalies` tool: the

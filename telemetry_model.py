@@ -170,7 +170,9 @@ class LaggedLinearDetector:
     least squares on the last WINDOW speeds and their squares, everything the network sees, with no network."""
 
     def __init__(self) -> None:
-        self.model = ContextModel(driver="speed", targets=("vibration", "temperature"), window=WINDOW, consecutive=CONSECUTIVE)
+        # What each signal can physically read. A value outside these is a failed sensor, not a reading.
+        limits = {"speed": (0.0, 1.0), "vibration": (0.0, 25.0), "temperature": (-40.0, 250.0)}
+        self.model = ContextModel(driver="speed", targets=("vibration", "temperature"), limits=limits, window=WINDOW, consecutive=CONSECUTIVE)
 
     @staticmethod
     def _series(run: Run) -> dict[str, list[float]]:
