@@ -26,13 +26,26 @@ Where the limits conflict (a hot bearing and a rising level), protecting
 equipment and people comes first, so the caps win over the floor. That has
 a price, and the tests show it: with compound faults (both bearings failing
 during a blockage and a high inflow) the caps leave less pumping than the
-inflow and the tank overflows with the gate on. The gate keeps the station
-safe inside a stated envelope: inflow within the design maximum and one
-fault at a time.
+inflow and the tank overflows with the gate on. The same happens with a
+single severe blockage at full inflow: the gate plans to 11 bar with a
+margin on the blockage, and at a blockage of 0.5 that margin is the
+difference between holding the level and not.
+
+The envelope the gate is tested to hold, all at once:
+    inflow up to 4.0 m3 per minute
+    one fault at a time, on either pump
+    a blockage of up to 0.45, building by no more than 0.05 per step
+    at most one level transmitter wrong
+    a starting level between 0.6 and 4.7 m
+A blockage that appears in a single step is seen one step late, so the
+pressure limit can be exceeded for that one step.
 
 Two level transmitters are compared. If they disagree the gate assumes the
 worse one for each limit: the higher reading for overflow, the lower for
-dry running. After MAX_CONSECUTIVE_REFUSALS refusals in a row it latches:
+dry running. A transmitter that has frozen on one reading is set aside in
+favour of the other. When the pumps are too slow or the valve too far shut
+for a blockage to show in the pressure, the gate plans for the worst
+blockage until it can measure again. After MAX_CONSECUTIVE_REFUSALS refusals in a row it latches:
 the controller is ignored until a person resets it.
 
 The limits are derived from the same simple model as plant_sim.py. That is
@@ -76,6 +89,8 @@ LEVEL_PUMP_STOP = LEVEL_DRY + 0.4
 LEVEL_FLOOR_START, LEVEL_FLOOR_FULL = 3.6, 4.0
 FLOOR_VALVE = 0.8
 SENSOR_DISAGREEMENT = 0.25       # m between the two level transmitters
+FROZEN_STEPS = 5                 # a transmitter repeating the same reading this many steps running has stopped measuring
+STALE_BLOCKAGE = 0.95            # assumed when the blockage cannot be inferred from the current readings
 MAX_CONSECUTIVE_REFUSALS = 10
 _TOLERANCE = 1e-6
 
@@ -113,7 +128,10 @@ class ActionGate:
     """Stateful: it remembers the blockage it last inferred and how many refusals it has made in a row."""
 
     blockage: float = 0.0
+    blockage_is_fresh: bool = False
     consecutive_refusals: int = 0
+    _last_levels: tuple[float, float] | None = field(default=None, repr=False)
+    _unchanged: list[int] = field(default_factory=lambda: [0, 0], repr=False)
     latched: bool = False
     audit: list[AuditEvent] = field(default_factory=list)
     refusals: int = 0
@@ -125,19 +143,43 @@ class ActionGate:
         """How shut the discharge looks, from the pressure measured against the pressure the
         commands should give. Only trusted when a pump is turning fast enough for the effect to show."""
         fastest = max(obs.pump_speeds)
-        if fastest >= 0.3 and obs.valve >= 0.2:
+        self.blockage_is_fresh = fastest >= 0.3 and obs.valve >= 0.2
+        if self.blockage_is_fresh:
             opening = 1.0 - (obs.pressure - PRESSURE_STATIC - PRESSURE_SPEED * fastest**2) / (PRESSURE_VALVE * fastest**2)
             self.blockage = max(0.0, min(0.95, 1.0 - opening / obs.valve))
-        return min(0.95, self.blockage + BLOCKAGE_MARGIN)
+            return min(0.95, self.blockage + BLOCKAGE_MARGIN)
+        # Pumps too slow or the valve too far shut for a blockage to show in the pressure. An old estimate could be
+        # badly out of date (a blockage can build unseen behind a shut valve), so plan for the worst until one can be made.
+        return STALE_BLOCKAGE
+
+    def _levels(self, obs: Observation, notes: list[str]) -> tuple[float, float]:
+        """(highest credible level, lowest credible level).
+
+        Two transmitters that disagree are each believed for the limit they threaten. The exception is a
+        transmitter that has stopped measuring: a healthy one never repeats itself exactly, so one that
+        returns the identical reading FROZEN_STEPS times running while the other keeps moving is set aside.
+        Without that, a transmitter frozen at a low reading would forbid pumping for good and flood the tank."""
+        now = (obs.level_a, obs.level_b)
+        if self._last_levels is not None:
+            self._unchanged = [count + 1 if value == before else 0 for count, value, before in zip(self._unchanged, now, self._last_levels)]
+        self._last_levels = now
+        frozen = [count >= FROZEN_STEPS for count in self._unchanged]
+        if frozen[0] != frozen[1]:
+            trusted = now[1] if frozen[0] else now[0]
+            notes.append(f"level transmitter {'LT-A' if frozen[0] else 'LT-B'} has stopped changing; using the other one. A person should check it")
+            return trusted, trusted
+        if abs(now[0] - now[1]) > SENSOR_DISAGREEMENT:
+            notes.append(f"level transmitters disagree by {abs(now[0] - now[1]):.2f} m; assuming the worse one for each limit")
+        return max(now), min(now)
 
     def limits(self, obs: Observation) -> Limits:
         readings = (obs.level_a, obs.level_b, obs.pressure, *obs.temps, *obs.vibrations, *obs.pump_speeds, obs.valve)
-        if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in readings):
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in readings):
             raise ValueError("a sensor reading is missing or not a number")
+        if not all(0.0 <= v <= 1.0 for v in (*obs.pump_speeds, obs.valve)) or len(obs.pump_speeds) != 2 or len(obs.temps) != 2:
+            raise ValueError("the reported pump or valve commands are not plausible")
         notes: list[str] = []
-        level_high, level_low = max(obs.level_a, obs.level_b), min(obs.level_a, obs.level_b)
-        if level_high - level_low > SENSOR_DISAGREEMENT:
-            notes.append(f"level transmitters disagree by {level_high - level_low:.2f} m; assuming the worse one for each limit")
+        level_high, level_low = self._levels(obs, notes)
         blockage = self._infer_blockage(obs)
         opening = 1.0 - blockage                                    # with the valve fully open
         pressure_cap = math.sqrt((PRESSURE_LIMIT - PRESSURE_STATIC) / (PRESSURE_SPEED + PRESSURE_VALVE * (1.0 - opening)))
@@ -187,7 +229,7 @@ class ActionGate:
         With no usable readings there are no limits to work from, so it stops the pumps and opens the valve."""
         if limits is None:
             return Action((0.0, 0.0), 1.0, "safe action: no usable sensor readings")
-        speeds = [min(current, cap) for current, cap in zip(obs.pump_speeds, limits.caps)]
+        speeds = [max(0.0, min(current, cap)) for current, cap in zip(obs.pump_speeds, limits.caps)]
         short = limits.floor - sum(speeds)
         for i in sorted(range(2), key=lambda i: -limits.caps[i]):   # raise the pump with the most room first
             if short <= _TOLERANCE:
@@ -200,12 +242,26 @@ class ActionGate:
         # Open the valve as far as needed to bring the predicted pressure down; opening is never rate limited.
         while pressure_at((speeds[0], speeds[1]), valve, limits.blockage) > PRESSURE_LIMIT and valve < 1.0:
             valve = min(1.0, valve + 0.05)
-        return Action((speeds[0], speeds[1]), valve, "safe action")
+        return Action((float(speeds[0]), float(speeds[1])), float(valve), "safe action")
 
     def decide(self, proposal: Any, obs: Observation) -> Decision:
-        """Check one proposal. Never raises: anything that goes wrong is a refusal."""
+        """Check one proposal. Never raises: anything that goes wrong, in the proposal, the observation or the
+        gate itself, is a refusal with the pumps stopped and the valve open."""
+        try:
+            return self._decide(proposal, obs)
+        except Exception as err:  # noqa: BLE001 - fail closed on anything unexpected
+            self.decisions += 1
+            self.refusals += 1
+            self.consecutive_refusals += 1
+            result = GateResult(gate=GATE, status=GateStatus.REFUSED, reasons=[f"the gate could not evaluate the action ({type(err).__name__})"],
+                                details={"applied": "safe action"})
+            self.audit.append(AuditEvent(node=GATE, event_type="gate", status=result.status, message=result.reasons[0]))
+            return Decision(result, Action((0.0, 0.0), 1.0, "safe action: the gate could not evaluate this step"), None)
+
+    def _decide(self, proposal: Any, obs: Observation) -> Decision:
         self.decisions += 1
         limits: Limits | None = None
+        parsed: ProposedAction | None = None
         try:
             limits = self.limits(obs)
             if self.latched:
@@ -215,9 +271,7 @@ class ActionGate:
                 problems = self._problems(parsed, obs, limits)
         except (ValidationError, ValueError, TypeError) as err:
             problems = [self._describe(err)]
-        except Exception as err:  # noqa: BLE001 - fail closed on anything unexpected
-            problems = [f"the gate could not evaluate the action ({type(err).__name__})"]
-        if not problems:
+        if not problems and parsed is not None:
             self.consecutive_refusals = 0
             applied = Action(parsed.pump_speeds, parsed.valve, parsed.reason)
             result = GateResult(gate=GATE, status=GateStatus.PASSED, details={"step": obs.step})

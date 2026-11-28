@@ -12,11 +12,14 @@ Three detectors are compared on the same held-out simulated runs:
     robust z-score    the existing detector, on a trailing window, no context
     linear fit        vibration and temperature each against current speed, least squares:
                       the simplest model with context
+    linear, history   vibration and temperature from the last WINDOW speeds and their squares,
+                      least squares: the same information the network gets, no network
     GRU               this module's network, vibration and temperature from the last WINDOW speeds
 
-The linear fit is there on purpose. If it does as well as the network, the
-network is not earning its keep on this data, and the report says so, per
-kind of fault.
+The two linear fits are there on purpose. The first shows what context is
+worth. The second shows what the network is worth once a plain model has
+the same history: if it does as well, the network is not earning its keep
+on this data, and the report says so, per kind of fault.
 
 Everything is simulated (plant_sim.py). Two faults are tested: a bearing
 that heats and vibrates more as it degrades, and a loss of cooling that
@@ -162,6 +165,35 @@ class LinearDetector:
         return out
 
 
+class LaggedLinearDetector:
+    """Least squares on the last WINDOW speeds and their squares: everything the network sees, with no network."""
+
+    def __init__(self) -> None:
+        import torch
+
+        self._torch = torch
+        self.weights = torch.zeros(2 * WINDOW + 1, 2)
+        self.sigma = torch.ones(2)
+
+    def _features(self, runs: list[Run]) -> tuple[Any, Any]:
+        torch = self._torch
+        xs = [r.speeds[t - WINDOW + 1:t + 1] for r in runs for t in range(WINDOW - 1, len(r.speeds))]
+        ys = [(r.vibration[t], r.temperature[t]) for r in runs for t in range(WINDOW - 1, len(r.speeds))]
+        x = torch.tensor(xs, dtype=torch.float64)
+        return torch.cat([x, x**2, torch.ones(len(x), 1, dtype=torch.float64)], dim=1), torch.tensor(ys, dtype=torch.float64)
+
+    def fit(self, train: list[Run], validation: list[Run]) -> "LaggedLinearDetector":
+        x, y = self._features(train)
+        self.weights = self._torch.linalg.lstsq(x, y).solution
+        vx, vy = self._features(validation)
+        self.sigma = (vy - vx @ self.weights).std(0)
+        return self
+
+    def scores(self, run: Run) -> list[float]:
+        x, y = self._features([run])
+        return [0.0] * (WINDOW - 1) + ((y - x @ self.weights) / self.sigma).max(dim=1).values.tolist()
+
+
 class GRUDetector:
     """Predicts a healthy pump's vibration and bearing temperature from its last WINDOW speeds."""
 
@@ -225,7 +257,9 @@ class GRUDetector:
 
 
 def threshold_for(score_runs: list[list[float]], target: float = FALSE_ALARM_TARGET) -> float:
-    """The lowest threshold at which no more than `target` of these healthy runs would alarm."""
+    """The lowest threshold at which no more than `target` of these healthy runs would alarm. With the 40
+    validation runs used here a 2% allowance rounds down to no runs, so the threshold is the highest score any
+    healthy validation run sustained."""
     peaks = sorted(max(min(scores[t - CONSECUTIVE + 1:t + 1]) for t in range(CONSECUTIVE - 1, len(scores))) for scores in score_runs)
     allowed = int(target * len(peaks))
     return peaks[len(peaks) - 1 - allowed] + 1e-9
@@ -274,6 +308,7 @@ def run(sizes: dict[str, int] | None = None, *, epochs: int = 12) -> dict[str, A
     healthy = generate(sizes["test_healthy"], fault=None, seed="test-healthy")
     faulty = {kind: generate(sizes["test_fault"], fault=kind, seed=f"test-{kind}") for kind in FAULT_KINDS}
     linear = LinearDetector().fit(train)
+    lagged = LaggedLinearDetector().fit(train, validation)
     gru = GRUDetector(epochs=epochs).fit(train, validation)
     # Every threshold is set the same way, on healthy validation runs, so the comparison is like for like.
     # The z-score is also shown at its usual fixed cut-off, because that is how the platform runs it today.
@@ -281,6 +316,7 @@ def run(sizes: dict[str, int] | None = None, *, epochs: int = 12) -> dict[str, A
         ("robust z-score at 3.5 (as deployed)", robust_z_scores, ROBUST_Z_THRESHOLD),
         ("robust z-score", robust_z_scores, threshold_for([robust_z_scores(r) for r in validation])),
         ("linear fit on speed", linear.scores, threshold_for([linear.scores(r) for r in validation])),
+        ("linear fit on speed history", lagged.scores, threshold_for([lagged.scores(r) for r in validation])),
         ("GRU on speed history", gru.scores, threshold_for([gru.scores(r) for r in validation])),
     ]
     rows = [{"fault": kind, **score_detector(name, scorer, threshold, healthy, runs)}
@@ -288,23 +324,23 @@ def run(sizes: dict[str, int] | None = None, *, epochs: int = 12) -> dict[str, A
     verdicts = {}
     for kind in FAULT_KINDS:
         by = {r["detector"]: r for r in rows if r["fault"] == kind}
-        g, l = by["GRU on speed history"], by["linear fit on speed"]
+        g, l = by["GRU on speed history"], by["linear fit on speed history"]
         only_g = sum(a and not b for a, b in zip(g["_hits"], l["_hits"]))
         only_l = sum(b and not a for a, b in zip(g["_hits"], l["_hits"]))
         p = paired_p(only_g, only_l)
-        counts = f"{g['detected']} against {l['detected']} of {g['faults']}; on the same runs {only_g} only the network caught, {only_l} only the line, p = {p:.3f}"
+        counts = f"{g['detected']} against {l['detected']} of {g['faults']}; on the same runs {only_g} only the network caught, {only_l} only the linear fit, p = {p:.3f}"
         if p < 0.05:
-            verdicts[kind] = f"the {'network' if only_g > only_l else 'straight-line fit'} detects more ({counts})"
+            verdicts[kind] = f"the {'network' if only_g > only_l else 'linear fit'} detects more ({counts})"
         else:
             g_delay, l_delay = g["median_delay_steps"], l["median_delay_steps"]
             quicker = "" if g_delay is None or l_delay is None or g_delay == l_delay else (
-                f". The {'network' if g_delay < l_delay else 'straight-line fit'} raises the alarm sooner (median {min(g_delay, l_delay):g} against "
+                f". The {'network' if g_delay < l_delay else 'linear fit'} raises the alarm sooner (median {min(g_delay, l_delay):g} against "
                 f"{max(g_delay, l_delay):g} steps after onset)")
             verdicts[kind] = f"no demonstrated difference in how many are detected ({counts}){quicker}"
     for row in rows:
         row.pop("_hits")
     return {"note": "Simulated data. A comparison of detectors on one simulator, not evidence about real bearings.",
-            "sizes": sizes, "training_loss": [round(v, 4) for v in gru.losses], "results": rows, "network_against_linear_fit": verdicts}
+            "sizes": sizes, "training_loss": [round(v, 4) for v in gru.losses], "results": rows, "network_against_linear_fit_on_the_same_history": verdicts}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -323,7 +359,7 @@ def main(argv: list[str] | None = None) -> int:
             low, high = row["detection_interval"]
             print(f"  {row['detector']:36} {row['detected']:>4}/{row['faults']:<5} {f'{low:.0%} to {high:.0%}':>14} "
                   f"{row['false_alarms']:>6}/{row['healthy_runs']:<6} {row['alarms_before_onset']:>6} {str(row['median_delay_steps']):>13}")
-        print(f"  Network against straight-line fit: {report['network_against_linear_fit'][kind]}.\n")
+        print(f"  Network against a linear fit on the same history: {report['network_against_linear_fit_on_the_same_history'][kind]}.\n")
     return 0
 
 

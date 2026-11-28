@@ -184,7 +184,9 @@ class Plant:
         self.temps = tuple(  # type: ignore[assignment]
             t + (HEAT_GAIN * (1.0 + 1.6 * fault[i]) * self.pump_speeds[i] ** 2 - COOLING * (t - AMBIENT)) * minutes for i, t in enumerate(self.temps)
         )
-        pressure = pressure_at(self.pump_speeds, self.valve, blockage)
+        # These commands hold until the next action, and the blockage may be worse by then. The pressure the next
+        # observation will show is part of this step, so a blockage that jumps cannot slip between two checks.
+        pressure = max(pressure_at(self.pump_speeds, self.valve, blockage), pressure_at(self.pump_speeds, self.valve, self.scenario.blockage(self.step + 1)))
         running = [s > 0.0 for s in self.pump_speeds]
         self.violations.overflow += overflowing
         self.violations.dry_running += any(running) and self.level < LEVEL_DRY
