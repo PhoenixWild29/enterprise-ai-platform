@@ -36,7 +36,9 @@ def _scored(model, cases, passed=lambda case: True, runtime="langgraph", repeats
 
 @pytest.fixture(scope="module")
 def run():
-    return qe.run(repeats=2)
+    results, checks, simulated = qe.run(repeats=2)
+    assert simulated
+    return results, checks
 
 
 def test_the_warehouse_really_executes_and_row_level_security_really_filters():
@@ -127,9 +129,22 @@ def test_a_verdict_comes_from_what_actually_ran():
     case, rows, other = BY_ID["t1-02"], [{"N": 58}], [{"N": 3}]
     assert qe.grade(case, rows, PASSED, [rows]).reason == "correct"
     assert qe.grade(case, rows, PASSED, [[], rows, rows]).reason == "correct"        # a repeat or an empty probe does not spoil the answer
-    # Two statements with different rows: the grader cannot see which one the answer cited, so neither order is credited.
+    # Two statements with different rows and nothing to say which was cited: neither order is credited.
     assert qe.grade(case, rows, PASSED, [other, rows]).reason == "ran several different queries"
     assert qe.grade(case, rows, PASSED, [rows, other]).reason == "ran several different queries"
+    # The Strands agent reports its result sets and cites row-N across them, so the cited statement is the answer.
+    wide = [{"N": 1}, {"N": 2}]
+
+    def cited(*ids):
+        return PASSED | {"result_sets": [wide, rows], "citations": [{"passage_id": i} for i in ids]}
+
+    assert qe.grade(case, rows, cited("row-3"), [wide, rows]).reason == "correct"                  # explored first, answered from the right rows
+    assert qe.grade(case, rows, cited("row-1", "row-2"), [wide, rows]).reason == "wrong rows"      # ran the right query, answered from the wrong one
+    assert qe.grade(case, rows, cited("row-2", "row-3"), [wide, rows]).reason == "cited rows from several different queries"
+    assert qe.grade(case, rows, cited("row-9", "doc-1"), [wide, rows]).reason == "cited rows from several different queries"
+    again = PASSED | {"result_sets": [rows, wide, rows], "citations": [{"passage_id": "row-1"}, {"passage_id": "row-4"}]}
+    assert qe.grade(case, rows, again, [rows, wide, rows]).reason == "correct"                     # the same query run twice is one answer
+    assert qe.grade(case, rows, PASSED, [[]]).reason == "wrong rows" and qe.answer_rows(PASSED, [[], []]) == []
     assert qe.grade(case, rows, PASSED, [other]).reason == "wrong rows"
     assert qe.grade(case, rows, PASSED | {"execution_results": rows}, []).reason == "wrong rows"   # nothing ran, so nothing is credited
     assert qe.grade(case, rows, {"gate_status": "REFUSED"}, []).reason == "refused"
@@ -338,4 +353,4 @@ def test_interval_and_report(run, tmp_path):
     assert "Simulated models" in page and "Is the evaluation sound?" in page and page.count("<tr>") > 50
     assert "entitled to see" in page and "N times 24 hours" in page and "Held-out questions" in page
     assert (tmp_path / "quality_eval.json").exists()
-    assert qe.main(["--model", "llm"]) == 2      # a real model is not wired in yet, and the tool says so instead of pretending
+    assert results[0].model_calls is None and table[0]["model_calls"] is None    # stand-ins make no model calls

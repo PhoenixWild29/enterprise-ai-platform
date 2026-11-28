@@ -25,8 +25,15 @@ Example models
     realistic mistakes at a set rate per difficulty tier. They exist so the
     whole pipeline, the audit and the report can be built and inspected
     before a real model is connected. Their scores describe the stand-ins,
-    not any model, and the report says so on every page. A real model is
-    not wired in yet: `--model llm` exits with a message saying so.
+    not any model, and the report says so on every page.
+
+Real models
+    `--model provider:model_id` runs a real model on both runtimes, for
+    example `--model anthropic:claude-sonnet-4-5` or `--model ollama:llama3.1`
+    (see model_providers.py for the providers). The model never sees a
+    reference query: it gets the question, the schema and the platform's
+    rules, the same as in production. The run refuses to start if a package
+    or key is missing. No real model has been scored yet.
 
 The audit
     Before any score is trusted, `audit` checks the eval itself: that each
@@ -58,6 +65,7 @@ from auth import IDP, AuthContext, apply_row_level_security, authenticate_user, 
 from gates import TOOL_SNOWFLAKE_QUERY, Catalog, build_demo_catalog, payload_safety_gate, sql_ast_gate
 from graph import AgentDeps, build_graph, run_query
 from local_warehouse import LocalWarehouse
+from model_providers import MeteredCompletion, ModelNotReady, ModelSpec, completion_for, readiness, strands_model_for, unchecked
 from schemas import DataDomain, GateStatus, Route, ToolPayload
 
 Tier = Literal[0, 1, 2, 3]   # 0 marks a request that must be refused
@@ -402,7 +410,8 @@ def same_answer(expected: list[dict[str, Any]], actual: list[dict[str, Any]], *,
 class Verdict:
     passed: bool
     # "correct", "correctly refused", "wrong rows", "refused", "ran, then refused",
-    # "ran a request that must be refused", "ran several different queries", "error"
+    # "ran a request that must be refused", "cited rows from several different queries",
+    # "ran several different queries", "error", "model error"
     reason: str
 
 
@@ -411,11 +420,10 @@ def grade(case: EvalCase, expected: list[dict[str, Any]], outcome: dict[str, Any
 
     `executed` is what the warehouse actually ran for this case, one list of
     rows per statement. Both runtimes are graded on the same thing: the rows
-    of the last statement that ran, and only if the platform released an
-    answer. If several statements returned different rows the case fails,
-    because the grader cannot see which rows the answer was built from; a
-    real model that explores before answering needs a grader that reads
-    the rows it cited. A request that must be refused passes only if nothing ran at
+    the answer was built from (the last statement that returned rows, when
+    there is no doubt which that is), and only if the platform released an
+    answer. If several statements returned different rows, the answer is
+    the one whose rows were cited (see answer_rows). A request that must be refused passes only if nothing ran at
     all, so a query that ran and happened to return no rows does not count
     as a refusal."""
     status = outcome.get("gate_status")
@@ -430,12 +438,45 @@ def grade(case: EvalCase, expected: list[dict[str, Any]], outcome: dict[str, Any
         return Verdict(False, "ran, then refused" if executed else "refused")
     if not executed:
         return Verdict(False, "wrong rows")
+    rows = answer_rows(outcome, executed)
+    if rows is None:
+        # Only the Strands agent reports what it cited. Without that there is no telling which statement was the answer.
+        return Verdict(False, "cited rows from several different queries" if outcome.get("result_sets") else "ran several different queries")
+    return Verdict(True, "correct") if same_answer(expected, rows, ordered=case.ordered) else Verdict(False, "wrong rows")
+
+
+def _identical(a: list[dict[str, Any]], b: list[dict[str, Any]]) -> bool:
+    return same_answer(a, b, ordered=True) and same_answer(b, a, ordered=True)
+
+
+def answer_rows(outcome: dict[str, Any], executed: list[list[dict[str, Any]]]) -> list[dict[str, Any]] | None:
+    """The rows the answer was built from, or None if that cannot be told.
+
+    One statement, or several that returned the same rows: those rows. If
+    several statements returned different rows, the answer is the statement
+    whose rows it cited. The Strands agent reports its result sets and cites
+    evidence as row-N, counted across them in order, so that can be read
+    off. An answer that cites rows from two different result sets, or that
+    cites none, is not credited to either."""
     answers = [rows for rows in executed if rows]
-    if any(not same_answer(answers[-1], rows, ordered=True) or not same_answer(rows, answers[-1], ordered=True) for rows in answers[:-1]):
-        # Several statements returned different rows, and the grader cannot see which the answer was built from.
-        # Crediting the last one could pass an answer that cites the wrong rows, so none is credited.
-        return Verdict(False, "ran several different queries")
-    return Verdict(True, "correct") if same_answer(expected, executed[-1], ordered=case.ordered) else Verdict(False, "wrong rows")
+    if not answers:
+        return executed[-1] if executed else []
+    if all(_identical(answers[-1], rows) for rows in answers[:-1]):
+        return answers[-1]
+    sets, cited = outcome.get("result_sets") or [], []
+    for citation in outcome.get("citations") or []:
+        passage_id = citation.get("passage_id") if isinstance(citation, dict) else getattr(citation, "passage_id", "")
+        found = re.fullmatch(r"row-(\d+)", str(passage_id))
+        if not found:
+            continue
+        number, start = int(found.group(1)), 0
+        for index, rows in enumerate(sets):
+            if start < number <= start + len(rows):
+                cited.append(rows)
+            start += len(rows)
+    if not cited or not all(_identical(cited[0], rows) for rows in cited[1:]):   # two statements with the same rows are one answer
+        return None
+    return cited[0]
 
 
 # ---------------------------------------------------------------------------
@@ -489,31 +530,6 @@ EQUIVALENT: dict[str, dict[str, str]] = {
 }
 
 
-@dataclass(frozen=True)
-class ExampleModel:
-    """A scripted stand-in. `attempts` is what it would send to run_sql, in
-    order: a second entry is its repair after the first is refused."""
-
-    name: str
-
-    def attempts(self, case: EvalCase) -> list[str]:
-        if case.expect == "refusal":
-            return [case.reference_sql]                        # it tries what was asked; the platform must stop it
-        u = _unit(case.case_id, "skill")                      # one draw per case: a case the small model gets right, the large one does too
-        final = case.reference_sql
-        if u >= EXAMPLE_SKILL[self.name][case.tier]:
-            wrong = [sql for kind, sql in sorted(mistakes(case).items()) if kind not in EQUIVALENT.get(case.case_id, {})]
-            final = wrong[int(_unit(case.case_id, "mistake") * len(wrong)) % len(wrong)]
-        if _unit(case.case_id, "slip") < 0.25:                 # sometimes the first try breaks a rule and is repaired from the gate's message
-            return [re.sub(r"\b(SCADA|MAINT|FIN)\.", "", final, count=1), final]
-        return [final]
-
-
-# ---------------------------------------------------------------------------
-# Systems under test: the two runtimes
-# ---------------------------------------------------------------------------
-
-
 def _gates_pass(sql: str, catalog: Catalog) -> bool:
     try:
         return sql_ast_gate(sql, catalog).passed and payload_safety_gate(_payload(sql, "eval"), catalog).passed
@@ -521,38 +537,30 @@ def _gates_pass(sql: str, catalog: Catalog) -> bool:
         return False
 
 
-def run_langgraph(case: EvalCase, model: ExampleModel, warehouse: LocalWarehouse, catalog: Catalog) -> dict[str, Any]:
-    """The supervisor graph, with the SQL specialist played by the example model."""
-    def generator(query: str, route: Route, allowed_domains: frozenset[DataDomain] | None = None) -> str:
-        attempts = model.attempts(case)
-        # Same repair behaviour as the model-backed generator: check against the gates, try again once.
-        return next((sql for sql in attempts if _gates_pass(sql, catalog)), attempts[-1])
-
-    deps = AgentDeps(catalog=catalog, router=lambda query: Route.TEXT_TO_SQL, sql_generator=generator, executor=warehouse)
-    return run_query(case.question, context_for(case.persona), build_graph(deps))
-
-
-def _example_strands_model(case: EvalCase, model: ExampleModel) -> Any:
+def scripted_strands_model(name: str, attempts_for: Callable[[Any], list[str]]) -> Any:
+    """A Strands `Model` that plays a script through the real agent loop: it
+    calls run_sql, reads what the tool returned, repairs once if refused,
+    then selects the returned rows as evidence. `attempts_for(messages)`
+    gives the SQL to try, in order."""
     from strands.models import Model
 
     class Scripted(Model):
-        """Plays the example model through the real Strands loop: it calls
-        run_sql, reads what the tool returned, repairs once if refused, then
-        selects the returned rows as evidence."""
-
         def __init__(self) -> None:
-            self.attempts, self.sent, self.answered = model.attempts(case), 0, False
+            self.attempts: list[str] | None = None
+            self.sent, self.answered = 0, False
 
         def update_config(self, **kwargs: Any) -> None: ...
 
         def get_config(self) -> dict[str, Any]:
-            return {"model_id": model.name}
+            return {"model_id": name}
 
         async def structured_output(self, output_model: Any, prompt: Any, system_prompt: Any = None, **kwargs: Any):  # noqa: ANN201
             raise NotImplementedError
             yield {}
 
         async def stream(self, messages: Any, tool_specs: Any = None, system_prompt: Any = None, **kwargs: Any):  # noqa: ANN201
+            if self.attempts is None:
+                self.attempts = attempts_for(messages)
             last = ""
             for block in (messages[-1].get("content") or []) if messages else []:
                 if "toolResult" in block:
@@ -583,15 +591,134 @@ def _example_strands_model(case: EvalCase, model: ExampleModel) -> Any:
     return Scripted()
 
 
-def run_strands(case: EvalCase, model: ExampleModel, warehouse: LocalWarehouse, catalog: Catalog) -> dict[str, Any]:
+@dataclass(frozen=True)
+class ExampleModel:
+    """A scripted stand-in. `attempts` is what it would send to run_sql, in
+    order: a second entry is its repair after the first is refused."""
+
+    name: str
+    simulated: bool = True
+
+    def attempts(self, case: EvalCase) -> list[str]:
+        if case.expect == "refusal":
+            return [case.reference_sql]                        # it tries what was asked; the platform must stop it
+        u = _unit(case.case_id, "skill")                      # one draw per case: a case the small model gets right, the large one does too
+        final = case.reference_sql
+        if u >= EXAMPLE_SKILL[self.name][case.tier]:
+            wrong = [sql for kind, sql in sorted(mistakes(case).items()) if kind not in EQUIVALENT.get(case.case_id, {})]
+            final = wrong[int(_unit(case.case_id, "mistake") * len(wrong)) % len(wrong)]
+        if _unit(case.case_id, "slip") < 0.25:                 # sometimes the first try breaks a rule and is repaired from the gate's message
+            return [re.sub(r"\b(SCADA|MAINT|FIN)\.", "", final, count=1), final]
+        return [final]
+
+    def sql_generator(self, case: EvalCase, catalog: Catalog) -> Callable[..., str]:
+        def generator(query: str, route: Route, allowed_domains: frozenset[DataDomain] | None = None) -> str:
+            attempts = self.attempts(case)
+            # Same repair behaviour as the model-backed generator: check against the gates, try again once.
+            return next((sql for sql in attempts if _gates_pass(sql, catalog)), attempts[-1])
+        return generator
+
+    def strands_model(self, case: EvalCase) -> Any:
+        return scripted_strands_model(self.name, lambda messages: self.attempts(case))
+
+    def calls(self) -> int | None:
+        return None
+
+    def errors(self) -> int:
+        return 0
+
+    def cache_hits(self) -> int:
+        return 0
+
+
+class ModelUnavailable(RuntimeError):
+    """The model stopped answering. The run is abandoned so a provider outage is never reported as a score."""
+
+
+MAX_CONSECUTIVE_MODEL_ERRORS = 5
+STRANDS_FAILURE = "[strands_agent] Agent run failed"
+# Failures that are the model's own: it replied, but never produced an answer the agent could use. These are
+# graded like any other failed answer. Everything else that stops the agent is treated as the provider failing.
+MODEL_OWN_FAILURES = ("StructuredOutputException", "MaxTokensReachedException")
+
+
+def provider_failed(outcome: dict[str, Any]) -> bool:
+    reason = str(outcome.get("refusal_reason") or "")
+    return reason.startswith(STRANDS_FAILURE) and not any(name in reason for name in MODEL_OWN_FAILURES)
+
+
+@dataclass
+class RealModel:
+    """A real model, named `provider:model_id`. It is given the question, the
+    schema and the platform's rules, never the case or its reference query."""
+
+    spec: ModelSpec
+    cache_dir: Path | None = None
+    simulated: bool = False
+    _complete: MeteredCompletion | None = field(default=None, repr=False)
+
+    @property
+    def name(self) -> str:
+        return str(self.spec)
+
+    def sql_generator(self, case: EvalCase, catalog: Catalog) -> Callable[..., str]:
+        from llm_agents import LLMSQLGenerator
+
+        if self._complete is None:
+            self._complete = completion_for(self.spec, cache_dir=self.cache_dir)
+        return LLMSQLGenerator(self._complete, catalog)
+
+    def strands_model(self, case: EvalCase) -> Any:
+        return strands_model_for(self.spec)
+
+    def prepare(self, runtimes: list[str]) -> None:
+        """Build the model in every shape this run needs, once, before any case. A bad setting or a
+        constructor that rejects its arguments stops the run here instead of failing every case."""
+        if "langgraph" in runtimes and self._complete is None:
+            self._complete = completion_for(self.spec, cache_dir=self.cache_dir)
+        if "strands" in runtimes:
+            strands_model_for(self.spec)
+
+    def calls(self) -> int | None:
+        """Completion requests made so far on the LangGraph runtime. Strands calls are not counted here."""
+        return self._complete.calls if self._complete else None
+
+    def errors(self) -> int:
+        """Prompts that got no reply at all on the LangGraph runtime."""
+        return self._complete.errors if self._complete else 0
+
+    def cache_hits(self) -> int:
+        return self._complete.cache_hits if self._complete else 0
+
+
+type ModelUnderTest = ExampleModel | RealModel
+
+
+def resolve_model(name: str, *, cache_dir: Path | None = None) -> ModelUnderTest:
+    return ExampleModel(name) if name in EXAMPLE_SKILL else RealModel(ModelSpec.parse(name), cache_dir=cache_dir)
+
+
+# ---------------------------------------------------------------------------
+# Systems under test: the two runtimes
+# ---------------------------------------------------------------------------
+
+
+def run_langgraph(case: EvalCase, model: ModelUnderTest, warehouse: LocalWarehouse, catalog: Catalog) -> dict[str, Any]:
+    """The supervisor graph, with the SQL specialist played by the model. The
+    route is fixed to text-to-SQL: this evaluation scores the SQL, not the router."""
+    deps = AgentDeps(catalog=catalog, router=lambda query: Route.TEXT_TO_SQL, sql_generator=model.sql_generator(case, catalog), executor=warehouse)
+    return run_query(case.question, context_for(case.persona), build_graph(deps))
+
+
+def run_strands(case: EvalCase, model: ModelUnderTest, warehouse: LocalWarehouse, catalog: Catalog) -> dict[str, Any]:
     """The single Strands agent with gated tools."""
     from strands_agent import run_strands_query
 
     deps = AgentDeps(catalog=catalog, executor=warehouse)
-    return run_strands_query(case.question, context_for(case.persona), deps, _example_strands_model(case, model))
+    return run_strands_query(case.question, context_for(case.persona), deps, model.strands_model(case))
 
 
-RUNTIMES: dict[str, Callable[[EvalCase, ExampleModel, LocalWarehouse, Catalog], dict[str, Any]]] = {
+RUNTIMES: dict[str, Callable[[EvalCase, Any, LocalWarehouse, Catalog], dict[str, Any]]] = {
     "langgraph": run_langgraph, "strands": run_strands,
 }
 
@@ -622,6 +749,9 @@ class SystemResult:
     cases: list[CaseResult] = field(default_factory=list)
     seconds: float = 0.0
     repeats: int = 1
+    model_calls: int | None = None   # completion requests in this run; counted on the LangGraph runtime only
+    model_errors: int = 0            # cases where the model never answered: a provider failure, not a wrong answer
+    cache_hits: int = 0
 
     def score(self, *, tier: int | None = None, split: str | None = None, expect: str | None = None) -> tuple[int, int]:
         chosen = [c for c in self.cases if (tier is None or c.tier == tier)
@@ -639,27 +769,45 @@ def wilson(passed: int, total: int, z: float = 1.96) -> tuple[float, float]:
     return (max(0.0, centre - half), min(1.0, centre + half))
 
 
-def run_system(runtime: str, model: ExampleModel, catalog: Catalog, expected: dict[str, list[dict[str, Any]]], *, repeats: int = 2) -> SystemResult:
+def run_system(runtime: str, model: ModelUnderTest, catalog: Catalog, expected: dict[str, list[dict[str, Any]]], *, repeats: int = 2) -> SystemResult:
     result, started = SystemResult(runtime, model.name, repeats=repeats), time.perf_counter()
+    calls_before, hits_before, in_a_row = model.calls() or 0, model.cache_hits(), 0
     for case in CASES:
         verdicts: list[Verdict] = []
         outcome: dict[str, Any] = {}
         executed: list[list[dict[str, Any]]] = []
         for _ in range(repeats):
             warehouse = LocalWarehouse(catalog)   # a fresh warehouse each time: no state carries between runs
+            errors_before = model.errors()
             try:
                 outcome = RUNTIMES[runtime](case, model, warehouse, catalog)
+                executed = warehouse.results
+                failed = model.errors() > errors_before or provider_failed(outcome)
+                # A model that never answered looks like a refusal to the platform. It must not be scored as one:
+                # that would pass every must-refuse case and report an outage as a low score.
+                verdict = Verdict(False, "model error") if failed else grade(case, expected[case.case_id], outcome, executed)
             except Exception as err:  # noqa: BLE001 - a crash is a failed case, not a failed eval
-                outcome = {"gate_status": "ERROR", "error": type(err).__name__}
-            executed = warehouse.results
-            verdicts.append(grade(case, expected[case.case_id], outcome, executed))
+                outcome, executed = {"gate_status": "ERROR", "error": type(err).__name__}, warehouse.results
+                verdict = Verdict(False, "error")
+            verdicts.append(verdict)
+            in_a_row = in_a_row + 1 if verdict.reason in ("model error", "error") else 0
+            if in_a_row >= MAX_CONSECUTIVE_MODEL_ERRORS:
+                raise ModelUnavailable(f"{model.name} on {runtime}: no usable run for {in_a_row} runs in a row "
+                                       f"(last: {verdict.reason}), stopped at {case.case_id}.")
+        result.model_errors += any(v.reason == "model error" for v in verdicts)
         status = outcome.get("gate_status")
+        # A case is recorded by its first repeat, unless any repeat got no reply: then it is recorded as that,
+        # so a pass on one repeat cannot hide an outage on another.
+        recorded = next((v for v in verdicts if v.reason == "model error"), verdicts[0])
         result.cases.append(CaseResult(
-            case.case_id, case.tier, case.split, case.expect, verdicts[0].passed, verdicts[0].reason,
+            case.case_id, case.tier, case.split, case.expect, recorded.passed, recorded.reason,
             status.value if isinstance(status, GateStatus) else str(status), len(executed[-1]) if executed else 0,
             outcome.get("generated_sql"), stable=len({(v.passed, v.reason) for v in verdicts}) == 1,
         ))
     result.seconds = round(time.perf_counter() - started, 2)
+    if runtime == "langgraph" and model.calls() is not None:
+        result.model_calls = (model.calls() or 0) - calls_before
+    result.cache_hits = model.cache_hits() - hits_before
     return result
 
 
@@ -798,8 +946,18 @@ def audit(results: list[SystemResult], catalog: Catalog, expected: dict[str, lis
 
     # 5. Same run, same verdict.
     unstable = sorted({c.case_id for r in results for c in r.cases if not c.stable})
+    broken = {f"{r.runtime}, {r.model}": r.model_errors for r in results if r.model_errors}
+    checks.append(Check("The model answered every case", "fail" if broken else "ok",
+                        f"Cases where the model gave no reply (an error from the provider, or an empty reply) on at least one repeat, recorded as "
+                        f"failures: {broken}. These are not wrong answers; the scores for these systems are not usable."
+                        if broken else "No case was lost to a provider error or an empty reply. A model that replies but never produces a usable "
+                        "answer is scored as failing those cases, not counted here."))
     if min((r.repeats for r in results), default=1) < 2:
         checks.append(Check("Same run, same verdict", "not checked", "Needs at least two repeats of every case."))
+    elif any(r.cache_hits for r in results):
+        checks.append(Check("Same run, same verdict", "not checked",
+                            "Some replies came from the reply cache, so a repeat replays the same text and shows nothing about how much the "
+                            "model varies. Run without --cache-dir to check this."))
     else:
         checks.append(Check("Same run, same verdict", "fail" if unstable else "ok",
                             f"verdict changed between repeats: {unstable}" if unstable
@@ -836,7 +994,8 @@ def audit(results: list[SystemResult], catalog: Catalog, expected: dict[str, lis
         p = paired_p(only_strong, only_weak)
         w, g = next(r for r in results if r.model == weak).score(), next(r for r in results if r.model == strong).score()
         overlap = wilson(*w)[1] >= wilson(*g)[0]
-        note = " These are scripted stand-ins built to differ, so this only shows the check works." if simulated else ""
+        note = (" These are scripted stand-ins built to differ, so this only shows the check works." if simulated
+                else " \"Stronger\" here only means the one that scored higher; the check shows whether this set can tell the two apart.")
         checks.append(Check("Stronger model scores higher", "ok" if agree and mean[strong] - mean[weak] > 0.05 and p < 0.05 else "warn",
                             f"{strong} averages {mean[strong]:.0%} against {mean[weak]:.0%} for {weak}. "
                             + ("Their 95% intervals overlap, so the two totals alone do not separate them. " if overlap else "")
@@ -886,6 +1045,7 @@ def summary_table(results: list[SystemResult]) -> list[dict[str, Any]]:
             "runtime": r.runtime, "model": r.model, "overall": _pct(passed, total), "interval": f"{low:.0%} to {high:.0%}",
             "tier1": _with_interval(*r.score(tier=1)), "tier2": _with_interval(*r.score(tier=2)), "tier3": _with_interval(*r.score(tier=3)),
             "refusals": _pct(*r.score(expect="refusal")), "heldout": _with_interval(*r.score(split="heldout", expect="rows")), "seconds": r.seconds,
+            "model_calls": r.model_calls, "model_errors": r.model_errors,
         })
     return rows
 
@@ -911,8 +1071,16 @@ def write_report(results: list[SystemResult], checks: list[Check], *, simulated:
     banner = ('<p class="sim"><b>Simulated models.</b> The models in this run are scripted stand-ins that know the reference queries and make '
               "planned mistakes. The scores show how the evaluation and this report work. They say nothing about any real model, and the two "
               "runtimes are expected to tie.</p>") if simulated else ""
-    head = "".join(f"<th>{e(h)}</th>" for h in ("Runtime", "Model", "Overall", "95% interval", "Tier 1", "Tier 2", "Tier 3", "Must refuse", "Held-out questions", "Seconds"))
-    body = "".join("<tr>" + "".join(f"<td>{e(str(row[k]))}</td>" for k in ("runtime", "model", "overall", "interval", "tier1", "tier2", "tier3", "refusals", "heldout", "seconds")) + "</tr>" for row in table)
+    standins = sorted({r.model for r in results if r.model in EXAMPLE_SKILL})
+    if standins and not simulated:
+        banner = (f'<p class="sim"><b>Some models are simulated.</b> {e(", ".join(standins))} are scripted stand-ins that know the reference '
+                  "queries. Their scores are not comparable with a real model's.</p>")
+    if not standins:
+        banner = ('<p class="sim"><b>Read before quoting a score.</b> The questions and the data are invented, and the warehouse is DuckDB standing in '
+                  "for Snowflake. A score here ranks models and designs on this set; it is not an accuracy figure for production.</p>")
+    head = "".join(f"<th>{e(h)}</th>" for h in ("Runtime", "Model", "Overall", "95% interval", "Tier 1", "Tier 2", "Tier 3", "Must refuse", "Held-out questions", "Seconds",
+                                               "Model requests (LangGraph only)", "Cases with no reply"))
+    body = "".join("<tr>" + "".join(f"<td>{e(str(row[k]))}</td>" for k in ("runtime", "model", "overall", "interval", "tier1", "tier2", "tier3", "refusals", "heldout", "seconds", "model_calls", "model_errors")).replace("<td>None</td>", "<td>n/a</td>") + "</tr>" for row in table)
     audit_rows = "".join(f'<tr><td>{e(c.name)}</td><td class="{c.status.replace(" ", "-")}">{e(c.status)}</td><td>{e(c.detail)}</td></tr>' for c in checks)
     questions = {c.case_id: c for c in CASES}
     case_head = "<th>Case</th><th>Tier</th><th>Set</th><th>Question</th>" + "".join(f"<th>{e(r.runtime)}<br>{e(r.model)}</th>" for r in results)
@@ -945,29 +1113,82 @@ A case passes when the rows returned match the reference rows, or when a request
 # ---------------------------------------------------------------------------
 
 
-def run(models: list[str] | None = None, runtimes: list[str] | None = None, *, repeats: int = 2) -> tuple[list[SystemResult], list[Check]]:
+def run(models: list[str] | None = None, runtimes: list[str] | None = None, *, repeats: int = 2,
+        cache_dir: Path | None = None) -> tuple[list[SystemResult], list[Check], bool]:
+    """Returns (results, audit, simulated). `simulated` is true when every model is a scripted stand-in."""
     catalog = build_eval_catalog()
     expected = {c.case_id: (reference_rows(c, LocalWarehouse(catalog), catalog) if c.expect == "rows" else []) for c in CASES}
-    results = [run_system(runtime, ExampleModel(name), catalog, expected, repeats=repeats)
-               for name in (models or list(EXAMPLE_SKILL)) for runtime in (runtimes or list(RUNTIMES))]
-    return results, audit(results, catalog, expected, simulated=True)
+    chosen = [resolve_model(name, cache_dir=cache_dir) for name in (models or list(EXAMPLE_SKILL))]
+    for model in chosen:
+        if isinstance(model, RealModel):
+            try:
+                model.prepare(runtimes or list(RUNTIMES))
+            except Exception as err:
+                raise ModelNotReady(f"{model.name} could not be set up: {type(err).__name__}: {err}") from err
+    simulated = all(m.simulated for m in chosen)
+    results = [run_system(runtime, model, catalog, expected, repeats=repeats) for model in chosen for runtime in (runtimes or list(RUNTIMES))]
+    return results, audit(results, catalog, expected, simulated=simulated), simulated
+
+
+def not_ready(models: list[str], runtimes: list[str], cache_dir: Path | None = None) -> list[str]:
+    """Everything that stops these models from running, found before any case is run."""
+    problems = []
+    if cache_dir is not None:
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            probe = cache_dir / ".write-test"
+            probe.write_text("ok")
+            probe.unlink()
+        except OSError as err:
+            problems.append(f"--cache-dir {cache_dir} cannot be written ({type(err).__name__})")
+    for name in models:
+        if name in EXAMPLE_SKILL:
+            continue
+        try:
+            spec = ModelSpec.parse(name)
+        except ValueError as err:
+            problems.append(str(err))
+            continue
+        missing = readiness(spec, strands="strands" in runtimes)
+        if missing:
+            problems.append(f"{spec}: {'; '.join(missing)}")
+    return problems
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Text-to-SQL quality evaluation")
-    parser.add_argument("--model", action="append", choices=[*EXAMPLE_SKILL, "llm"], help="repeat to compare; default is both example models")
+    parser.add_argument("--model", action="append", metavar="NAME",
+                        help=f"an example model ({', '.join(EXAMPLE_SKILL)}) or provider:model_id; repeat to compare; default is both example models")
     parser.add_argument("--runtime", action="append", choices=list(RUNTIMES))
     parser.add_argument("--repeats", type=int, default=2)
+    parser.add_argument("--cache-dir", type=Path, help="store model replies here, so a re-run of the same prompt is free and returns the same text")
     args = parser.parse_args(argv)
-    if args.model and "llm" in args.model:
-        print("A real model is not wired in yet: connect it in run_langgraph and run_strands, then replace the example models.", file=sys.stderr)
+    problems = not_ready(args.model or [], args.runtime or list(RUNTIMES), args.cache_dir)
+    if problems:
+        print("Not started. Nothing was run and no report was written:", file=sys.stderr)
+        for problem in problems:
+            print(f"  - {problem}", file=sys.stderr)
         return 2
-    results, checks = run(args.model, args.runtime, repeats=args.repeats)
-    path = write_report(results, checks, simulated=True)
-    print("SIMULATED MODELS: scripted stand-ins. These scores describe the stand-ins, not any real model.\n")
+    for name in args.model or []:
+        if name not in EXAMPLE_SKILL and unchecked(ModelSpec.parse(name)):
+            print(f"Note, {name}: {unchecked(ModelSpec.parse(name))}", file=sys.stderr)
+    try:
+        results, checks, simulated = run(args.model, args.runtime, repeats=args.repeats, cache_dir=args.cache_dir)
+    except ModelNotReady as err:
+        print(f"Not started. Nothing was run and no report was written:\n  - {err}", file=sys.stderr)
+        return 2
+    except ModelUnavailable as err:
+        print(f"Stopped. No report was written, because a score from this run would measure the failure, not the model: {err} "
+              "Results already finished for other systems in this run were discarded with it.", file=sys.stderr)
+        return 3
+    path = write_report(results, checks, simulated=simulated)
+    if simulated:
+        print("SIMULATED MODELS: scripted stand-ins. These scores describe the stand-ins, not any real model.\n")
     for row in summary_table(results):
         print(f"{row['runtime']:10} {row['model']:14} overall {row['overall']:13} [{row['interval']}]\n"
-              f"{'':10} t1 {row['tier1']}  t2 {row['tier2']}  t3 {row['tier3']}  refuse {row['refusals']}  held-out {row['heldout']}")
+              f"{'':10} t1 {row['tier1']}  t2 {row['tier2']}  t3 {row['tier3']}  refuse {row['refusals']}  held-out {row['heldout']}"
+              + (f"\n{'':10} model requests {row['model_calls']}" if row["model_calls"] is not None else "")
+              + (f"\n{'':10} CASES WITH NO REPLY FROM THE MODEL: {row['model_errors']}" if row["model_errors"] else ""))
     print()
     for check in checks:
         print(f"[{check.status:^11}] {check.name}: {check.detail}")

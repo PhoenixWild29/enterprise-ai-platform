@@ -20,7 +20,9 @@ bedrock-agentcore>=1.26,<2
 mcp>=2.3,<3
 opentelemetry-sdk>=1.40
 opentelemetry-exporter-otlp-proto-http>=1.40
-# optional: model-backed agents and LLM judge (AGENT_BACKEND=llm, --judge llm)
-# anthropic
+# optional: model-backed agents and LLM judge (AGENT_BACKEND=llm, --judge llm), and real models in quality_eval.py
+# anthropic      anthropic:<model>
+# openai         the Strands runtime with openai:, ollama: or compatible: models
+# litellm        litellm:<model>
 # optional: Snowflake warehouse and retriever (WAREHOUSE_BACKEND=snowflake, RETRIEVER_BACKEND=snowflake)
 # snowflake-connector-python

@@ -52,6 +52,7 @@ class RunLedger:
     passages: list[Passage] = field(default_factory=list)
     rows: list[dict[str, Any]] = field(default_factory=list)
     executed_sql: list[str] = field(default_factory=list)
+    result_sets: list[list[dict[str, Any]]] = field(default_factory=list)  # the rows of each statement, in the order they ran
     audit: list[AuditEvent] = field(default_factory=list)
     halted: str | None = None  # set by a security violation: the run ends REFUSED whatever happens next
     tool_calls: int = 0
@@ -176,6 +177,7 @@ class PlatformTools:
             p.model_copy(update={"passage_id": f"row-{offset + i + 1}"}) for i, p in enumerate(_rows_to_passages(rows))
         ]
         ledger.rows.extend(rows)
+        ledger.result_sets.append(list(rows))
         ledger.executed_sql.append(secured)
         ledger.add_passages(evidence)
         ledger.record(
