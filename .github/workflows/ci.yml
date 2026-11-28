@@ -25,6 +25,7 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: pytest -q
       - run: python eval_harness.py --json eval_report.json
+      - run: python control_eval.py
 
   # Runs only when the repository has an ANTHROPIC_API_KEY secret and the
   # JUDGE_MODEL / AGENT_MODEL variables. Informational until its scores are baselined.

@@ -3,3 +3,6 @@
 pytest>=8
 # local SQL engine for the quality evaluation (quality_eval.py)
 duckdb>=1.1
+# phase 4: the telemetry model (telemetry_model.py). The CPU build is enough and is much smaller.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch>=2.4
