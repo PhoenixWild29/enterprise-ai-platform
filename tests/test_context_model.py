@@ -150,7 +150,16 @@ def test_no_alarm_is_never_reported_for_a_run_that_could_not_have_raised_one():
     late = _run(rng, fault_from=30)
     late["drive"] = [d if t < 90 else d + 5.0 for t, d in enumerate(late["drive"])]
     assert model.first_alarm(late) is not None and model.scan(late)["conclusive"] is True
-    for bad in ({"window": 0}, {"consecutive": 0}, {"targets": ()}):
+    # The first window - 1 readings can never be judged; the result says how many that was.
+    early = _run(rng)
+    early["reading"][:5] = [v + 50.0 for v in early["reading"][:5]]
+    seen = model.scan(early)
+    assert seen["first_alarm"] is None and seen["warm_up_steps"] == 5 and seen["judged_steps"] == 115
+    huge = _run(rng)
+    huge["reading"][30] = 10**400
+    with pytest.raises(ValueError, match="no usable reading at step 30"):
+        model.scan(huge)
+    for bad in ({"window": 0}, {"consecutive": 0}, {"targets": ()}, {"window": 1.5}, {"targets": "reading"}, {"targets": ("drive",)}):
         with pytest.raises(ValueError, match="at least 1"):
             ContextModel(**{"driver": "drive", "targets": ("reading",), **bad})
 
@@ -163,13 +172,24 @@ def test_a_sensor_error_code_in_the_training_data_is_refused():
     for code in (9999.0, 65535.0, -999.0):
         poisoned = [dict(run, reading=list(run["reading"])) for run in healthy]
         poisoned[4]["reading"][77] = code
-        with pytest.raises(ValueError, match=r"training run 4 'reading' reads .* at step 77.*error code"):
+        with pytest.raises(ValueError, match=r"training run 4 'reading' at step 77 is far from what the rest.*error code"):
             ContextModel(driver="drive", targets=("reading",), window=6).fit(poisoned, held_out)
         check = [dict(run, reading=list(run["reading"])) for run in held_out]
         check[2]["reading"][5] = code
         with pytest.raises(ValueError, match="held-out run 2"):
             ContextModel(driver="drive", targets=("reading",), window=6).fit(healthy, check)
-    model = ContextModel(driver="drive", targets=("reading",), window=6).fit(healthy, held_out).calibrate([_run(rng) for _ in range(40)])
+    # A stuck error code in the driving signal would stretch the fitted range and switch off the out-of-range guard.
+    stretched = [dict(run, drive=list(run["drive"])) for run in healthy]
+    stretched[2]["drive"][40] = 9999.0
+    with pytest.raises(ValueError, match="training run 2 'drive' reads 9999 at step 40"):
+        ContextModel(driver="drive", targets=("reading",), window=6).fit(stretched, held_out)
+    model = ContextModel(driver="drive", targets=("reading",), window=6).fit(healthy, held_out)
+    # The same in a calibration run: taken at its word it set a threshold of 198,000 and every faulty run read as quiet.
+    calibration = [_run(rng) for _ in range(40)]
+    calibration[7]["reading"][50:53] = [9999.0, 9999.0, 9999.0]
+    with pytest.raises(ValueError, match="Calibration run 7 .* It is not healthy, or it holds an error code"):
+        model.calibrate(calibration)
+    model.calibrate([_run(rng) for _ in range(40)])
     assert model.calibrated_on == 40 and sum(model.first_alarm(_run(rng, fault_from=60)) is not None for _ in range(20)) == 20
     # A perfectly steady signal gets a floor on its error, not zero, so the first blip is not an infinite score.
     steady = [{"drive": r["drive"], "reading": [3.0] * 120} for r in healthy + held_out]
@@ -190,6 +210,44 @@ def test_the_fit_is_the_least_squares_fit():
     features = [model._features(check["drive"][t - 5:t + 1]) for t in range(5, 150)]
     errors = [abs(check["reading"][t + 5] - sum(w * f for w, f in zip(model.weights["reading"], row))) for t, row in enumerate(features)]
     assert max(errors) < 1e-4, max(errors)
+
+
+def test_ordinary_healthy_data_is_not_mistaken_for_error_codes():
+    """Found in review: the first error-code check looked at raw values, so it refused a pump that idles most
+    of the time, a machine with two operating points, a quantised sensor and an on/off signal. All of these
+    are ordinary and all must fit."""
+    rng = random.Random(21)
+
+    def runs(reading, count=18):
+        out = []
+        for _ in range(count):
+            drive = _run(rng)["drive"]
+            out.append({"drive": drive, "reading": [reading(d) for d in drive]})
+        return out
+
+    ordinary = {
+        "idles nine steps in ten": lambda d: 3.0 if rng.random() < 0.1 else 1.0,
+        "idles, with noise": lambda d: (3.0 if rng.random() < 0.1 else 1.0) + rng.gauss(0, 0.01),
+        "ambient with excursions": lambda d: 20.0 + (rng.random() * 0.5 if rng.random() < 0.2 else 0.0),
+        "quantised": lambda d: 3.1 if rng.random() < 0.15 else 3.0,
+        "on or off": lambda d: 1.0 if rng.random() < 0.2 else 0.0,
+        "two operating points set by the drive": lambda d: (500.0 if d > 0.5 else 5.0) + rng.gauss(0, 0.001),
+        "a wide slow ramp": lambda d: 1000.0 * d,
+    }
+    for name, reading in ordinary.items():
+        data = runs(reading)
+        model = ContextModel(driver="drive", targets=("reading",), window=6).fit(data[:12], data[12:])
+        assert model.weights, name
+    # Because it judges by the model's error, it also catches an error code that looks like a reading: a 0 where
+    # the model expects about 3.5.
+    data = runs(lambda d: 2.0 + 3.0 * d + rng.gauss(0, 0.05))
+    data[3]["reading"][40] = 0.0
+    with pytest.raises(ValueError, match="training run 3 'reading' at step 40"):
+        ContextModel(driver="drive", targets=("reading",), window=6).fit(data[:12], data[12:])
+    # The limit, pinned: a wrong value close to what the model expects is not noticed.
+    data[3]["reading"][40] = 2.0 + 3.0 * data[3]["drive"][40] + 0.3
+    close = ContextModel(driver="drive", targets=("reading",), window=6).fit(data[:12], data[12:])
+    assert 0.03 < close.sigma["reading"] < 0.08
 
 
 def test_the_detector_and_its_comparison_run_without_pytorch(monkeypatch):

@@ -40,7 +40,7 @@ def _number(value: Any) -> float | None:
         return None
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return number if number == number and abs(number) != float("inf") else None
 
@@ -91,6 +91,7 @@ def robust_z_anomalies(
 # ---------------------------------------------------------------------------
 
 type Series = dict[str, list[float]]   # one run of one machine: equal-length lists by signal name
+MAX_HEALTHY_PEAK = 25.0                # spreads above the model that no healthy run sustains
 
 
 def _solve(matrix: list[list[float]], columns: list[list[float]]) -> list[list[float]]:
@@ -133,8 +134,12 @@ class ContextModel:
         are reported as not assessed instead of being scored.
       - Report a run too short to raise an alarm, or with stretches it could not judge, as quiet. `scan` says
         so in its result, and `first_alarm` raises instead of returning None.
-      - Be fitted on a driving signal that never varies, or on readings that include wild values such as a
-        sensor's error code. One 9999 among the training readings is enough to blind the detector.
+      - Be fitted on a driving signal that never varies, or fitted or calibrated on readings that include a
+        sensor's error code. One 9999 among the healthy readings is enough to blind the detector.
+
+    What it cannot catch, and so still relies on the data being what it is said to be: a wrong value that
+    happens to sit close to what the model expects; a fault confined to the first `window - 1` readings of
+    a run; and a reading that runs low.
 
     Only "higher than healthy" counts. Lower readings are not treated as faults; a detector for those would
     score the other tail.
@@ -151,8 +156,11 @@ class ContextModel:
     calibrated_on: int = 0   # healthy runs that could be scored and so contributed to the threshold
 
     def __post_init__(self) -> None:
-        if self.window < 1 or self.consecutive < 1 or not self.targets:
-            raise ValueError("A context model needs a window and a streak of at least 1, and at least one target signal.")
+        whole = all(isinstance(v, int) and not isinstance(v, bool) and v >= 1 for v in (self.window, self.consecutive))
+        named = isinstance(self.targets, (tuple, list)) and self.targets and all(isinstance(t, str) for t in self.targets)
+        if not whole or not named or self.driver in self.targets:
+            raise ValueError("A context model needs a whole-number window and streak of at least 1, and at least one target signal, "
+                             "given as a tuple of names, that is not the driving signal itself.")
 
     # -- input checking ----------------------------------------------------------------
 
@@ -176,19 +184,31 @@ class ContextModel:
             clean[name] = values
         return clean
 
-    def _refuse_wild_values(self, runs: list[Series], what: str) -> None:
+    def _refuse_wild_driver(self, runs: list[Series], what: str) -> None:
+        """An error code in the driving signal would stretch the fitted range to include it, which switches
+        off the out-of-range guard. A handful of values far beyond where nearly all the others lie is refused."""
+        values = sorted(v for run in runs for v in run[self.driver])
+        low, high = values[len(values) // 100], values[-1 - len(values) // 100]       # the 1st and 99th percentiles
+        reach = 50.0 * max(high - low, 1e-6 * max(1.0, abs(high)))
+        far = [(i, step, v) for i, run in enumerate(runs) for step, v in enumerate(run[self.driver]) if v > high + reach or v < low - reach]
+        if far and len(far) <= max(1, len(values) // 200):
+            i, step, v = far[0]
+            raise ValueError(f"In {what} run {i} '{self.driver}' reads {v:g} at step {step}, far outside the other readings "
+                             f"({low:g} to {high:g}). It looks like an error code. Remove it before fitting.")
+
+    def _refuse_dominant_errors(self, name: str, errors: list[float], where: list[tuple[int, int]], what: str) -> None:
         """A sensor's error code (9999, 65535) is a finite number, so it passes every other check, and one of
-        them among the healthy readings inflates the model's error until nothing looks abnormal."""
-        for name in self.targets:
-            values = [v for run in runs for v in run[name]]
-            median = statistics.median(values)
-            spread = 1.4826 * statistics.median(abs(v - median) for v in values)
-            limit = 50.0 * max(spread, 1e-9 * max(1.0, abs(median)))
-            for index, run in enumerate(runs):
-                for step, value in enumerate(run[name]):
-                    if abs(value - median) > limit:
-                        raise ValueError(f"In {what} run {index} '{name}' reads {value:g} at step {step}, far outside the other readings "
-                                         f"(median {median:g}). It looks like an error code. Remove it before fitting.")
+        them among the healthy readings inflates the model's error until nothing looks abnormal. What gives it
+        away is not its size but its share: a few readings carrying most of the model's total squared error.
+        Judging by the model's error, not the raw values, leaves ordinary data alone: a machine that idles
+        most of the time, or runs at two settings, is explained by its driving signal."""
+        squares = sorted(((e * e, k) for k, e in enumerate(errors)), reverse=True)
+        total = sum(sq for sq, _ in squares)
+        few = max(1, len(squares) // 200)                                              # the worst half a percent
+        if total > 0 and sum(sq for sq, _ in squares[:few]) > 0.5 * total and squares[0][0] > 100.0 * (total - squares[0][0]) / max(1, len(squares) - 1):
+            run, step = where[squares[0][1]]
+            raise ValueError(f"In {what} run {run} '{name}' at step {step} is far from what the rest of the readings imply, and {few} such "
+                             f"reading(s) carry most of the model's error. It looks like an error code. Remove it before fitting.")
 
     def _features(self, history: list[float]) -> list[float]:
         return [*history, *(v * v for v in history), 1.0]
@@ -204,6 +224,9 @@ class ContextModel:
                     readings[name].append(run[name][t])
         return features, readings
 
+    def _where(self, runs: list[Series]) -> list[tuple[int, int]]:
+        return [(i, t) for i, run in enumerate(runs) for t in range(self.window - 1, len(run[self.driver]))]
+
     # -- fitting -----------------------------------------------------------------------
 
     def fit(self, healthy: list[Series], held_out: list[Series]) -> "ContextModel":
@@ -215,8 +238,8 @@ class ContextModel:
         check_features, check_readings = self._rows(held_out, "held-out")
         if len(check_features) < 30:
             raise ValueError("Too few held-out healthy readings to measure the model's error.")
-        self._refuse_wild_values(healthy, "training")
-        self._refuse_wild_values(held_out, "held-out")
+        self._refuse_wild_driver(healthy, "training")
+        self._refuse_wild_driver(held_out, "held-out")
         drive = [value for run in healthy for value in run[self.driver]]
         low, high = min(drive), max(drive)
         if high - low < 1e-3 * max(1.0, abs(high)):
@@ -244,7 +267,10 @@ class ContextModel:
         solved = _solve(gram, [moments[name] for name in self.targets])
         self.weights = dict(zip(self.targets, solved))
         for name in self.targets:
+            fitted = [value - sum(w * f for w, f in zip(self.weights[name], row)) for row, value in zip(features, readings[name])]
+            self._refuse_dominant_errors(name, fitted, self._where(healthy), "training")
             errors = [value - sum(w * f for w, f in zip(self.weights[name], row)) for row, value in zip(check_features, check_readings[name])]
+            self._refuse_dominant_errors(name, errors, self._where(held_out), "held-out")
             scale = max(1.0, max(abs(v) for v in check_readings[name]))
             self.sigma[name] = max(statistics.pstdev(errors), 1e-6 * scale)   # a floor, so a perfectly steady signal cannot make every blip infinite
         return self
@@ -289,13 +315,20 @@ class ContextModel:
         peaks = [peak for run in healthy if (peak := self._sustained_peak(self.scores(run))) is not None]
         if not peaks:
             raise ValueError("Calibration needs healthy runs long enough, and inside the fitted range, to be scored.")
+        if max(peaks) > MAX_HEALTHY_PEAK:
+            # A healthy run does not sit dozens of spreads above the model. Taking it at its word would set a
+            # threshold no fault could reach, and the detector would then report every faulty run as quiet.
+            raise ValueError(f"Calibration run {peaks.index(max(peaks))} of those that could be scored sustains {max(peaks):.0f} spreads above "
+                             f"what the model expects. It is not healthy, or it holds an error code. Remove it before calibrating.")
         self.threshold = max(peaks) + 1e-9 * max(1.0, abs(max(peaks)))
         self.calibrated_on = len(peaks)   # runs that could not be scored at all are not counted; compare with len(healthy)
         return self
 
     def scan(self, run: Series) -> dict[str, Any]:
         """Where the run first stays over the threshold, how much of it could be judged, and whether an alarm
-        was possible at all. `conclusive` is False whenever "no alarm" would not mean "looked healthy"."""
+        was possible at all. `conclusive` is False whenever "no alarm" would not mean "looked healthy after
+        warm-up". The first `window - 1` readings of any run can never be judged, because the model needs that
+        much history; they are counted in `warm_up_steps`, and a fault confined to them is not seen."""
         if self.threshold is None:
             raise ValueError("Calibrate the model first.")
         scores, streak, judged_run, could_alarm, alarm = self.scores(run), 0, 0, False, None
@@ -315,10 +348,11 @@ class ContextModel:
             notes.append(f"{len(unjudged)} step(s) were outside the range of the driving signal the model was fitted on and were not judged. "
                          "No alarm there does not mean healthy.")
         return {"first_alarm": alarm, "steps": len(scores), "judged_steps": judged, "not_assessed_steps": unjudged,
+                "warm_up_steps": min(self.window - 1, len(scores)),
                 "conclusive": alarm is not None or (could_alarm and not unjudged), "note": " ".join(notes)}
 
     def first_alarm(self, run: Series) -> int | None:
-        """The step of the first alarm, or None for a run that was judged throughout and stayed quiet. If there
+        """The step of the first alarm, or None for a run that was judged throughout after warm-up and stayed quiet. If there
         was no alarm and part of the run could not be judged, that is not a clean bill of health, so this
         raises instead of returning None. Use `scan` to see what was and was not judged."""
         report = self.scan(run)
