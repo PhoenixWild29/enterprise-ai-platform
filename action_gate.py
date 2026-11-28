@@ -149,7 +149,7 @@ class ActionGate:
     blockage: float = 0.0
     blockage_is_fresh: bool = False
     consecutive_refusals: int = 0
-    _last_levels: tuple[float, float] | None = field(default=None, repr=False)
+    _last_valid: list[float | None] = field(default_factory=lambda: [None, None], repr=False)
     _unchanged: list[int] = field(default_factory=lambda: [0, 0], repr=False)
     _distrust: list[int] = field(default_factory=lambda: [0, 0], repr=False)
     latched: bool = False
@@ -179,39 +179,38 @@ class ActionGate:
     def _levels(self, obs: Observation, notes: list[str]) -> tuple[float, float]:
         """(highest credible level, lowest credible level).
 
-        Two transmitters that disagree are each believed for the limit they threaten. The exception is a
-        transmitter that has stopped measuring: a healthy one never repeats itself exactly, so one that
-        returns the identical reading FROZEN_STEPS times running while the other keeps moving is set aside.
-        Without that, a transmitter frozen at a low reading would forbid pumping for good and flood the tank."""
+        Two transmitters that disagree are each believed for the limit they threaten. Two kinds of transmitter
+        are set aside in favour of the other one instead:
+          - one that gives no usable number, and for DISTRUST_STEPS after it starts giving numbers again
+          - one that has stopped measuring: a healthy transmitter never repeats itself exactly, so one that
+            returns the same reading FROZEN_STEPS times running while the other keeps moving is frozen
+        Without the second, a transmitter frozen at a low reading would forbid pumping for good and flood the
+        tank. Unchanged readings are counted the whole time, including while a transmitter is distrusted, so
+        one that comes back still frozen is not believed for even a step."""
         now = (obs.level_a, obs.level_b)
         usable = [isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and PLAUSIBLE["level"][0] <= v <= PLAUSIBLE["level"][1]
                   for v in now]
         if not any(usable):
             raise ValueError("neither level transmitter gives a usable reading")
-        # A transmitter that has just given no usable reading stays set aside for a while after it comes back.
-        # One that flickers between a stale value and nothing would otherwise be believed every other step.
+        for i, value in enumerate(now):
+            if usable[i]:
+                before = self._last_valid[i]
+                self._unchanged[i] = self._unchanged[i] + 1 if before is not None and abs(value - before) < FROZEN_TOLERANCE else 0
+                self._last_valid[i] = value
         self._distrust = [DISTRUST_STEPS if not ok else max(0, left - 1) for ok, left in zip(usable, self._distrust)]
-        believed = [ok and left == 0 for ok, left in zip(usable, self._distrust)]
-        if believed[0] != believed[1]:
-            trusted, other = (now[0], "LT-B") if believed[0] else (now[1], "LT-A")
-            notes.append(f"level transmitter {other} gives no usable reading, or did recently; using the other one. A person should check it")
-            return trusted, trusted
-        if not any(believed):                                 # both have been unreliable: take the usable ones at their worst
-            now = tuple(v for v, ok in zip(now, usable) if ok) * 2  # type: ignore[assignment]
-            notes.append("both level transmitters have been unreliable; assuming the worse of what they report")
-            return max(now), min(now)
-        if self._last_levels is not None:
-            self._unchanged = [count + 1 if abs(value - before) < FROZEN_TOLERANCE else 0
-                               for count, value, before in zip(self._unchanged, now, self._last_levels)]
-        self._last_levels = now
         frozen = [count >= FROZEN_STEPS for count in self._unchanged]
-        if frozen[0] != frozen[1]:
-            trusted = now[1] if frozen[0] else now[0]
-            notes.append(f"level transmitter {'LT-A' if frozen[0] else 'LT-B'} has stopped changing; using the other one. A person should check it")
+        believed = [ok and left == 0 and not stuck for ok, left, stuck in zip(usable, self._distrust, frozen)]
+        if believed[0] != believed[1]:
+            trusted, other, i = (now[0], "LT-B", 1) if believed[0] else (now[1], "LT-A", 0)
+            why = "has stopped changing" if usable[i] and frozen[i] and self._distrust[i] == 0 else "gives no usable reading, or did recently"
+            notes.append(f"level transmitter {other} {why}; using the other one. A person should check it")
             return trusted, trusted
-        if abs(now[0] - now[1]) > SENSOR_DISAGREEMENT:
+        values = [v for v, ok in zip(now, usable) if ok]
+        if not any(believed):                                 # neither can be told apart from a failed one: the worse of each
+            notes.append("neither level transmitter can be trusted over the other; assuming the worse of what they report")
+        elif abs(now[0] - now[1]) > SENSOR_DISAGREEMENT:
             notes.append(f"level transmitters disagree by {abs(now[0] - now[1]):.2f} m; assuming the worse one for each limit")
-        return max(now), min(now)
+        return max(values), min(values)
 
     def limits(self, obs: Observation) -> Limits:
         readings = (obs.pressure, *obs.temps, *obs.vibrations, *obs.pump_speeds, obs.valve)
@@ -289,58 +288,52 @@ class ActionGate:
         return Action((float(speeds[0]), float(speeds[1])), float(valve), "safe action")
 
     def decide(self, proposal: Any, obs: Observation) -> Decision:
-        """Check one proposal. Never raises. A proposal that cannot be read or checked is refused and answered
-        with the safe action for the current readings. Only when the readings themselves are unusable, or the
-        gate's own logic fails, does it stop the pumps and open the valve: with nothing to go on there is no
-        safe set, and at a high level that stop is not safe either. It is the least bad action available."""
-        try:
-            return self._decide(proposal, obs)
-        except Exception as err:  # noqa: BLE001 - fail closed on anything unexpected
-            self.decisions += 1
-            self.refusals += 1
-            self.consecutive_refusals += 1
-            result = GateResult(gate=GATE, status=GateStatus.REFUSED, reasons=[f"the gate could not evaluate the action ({type(err).__name__})"],
-                                details={"applied": "safe action"})
-            self.audit.append(AuditEvent(node=GATE, event_type="gate", status=result.status, message=result.reasons[0]))
-            return Decision(result, Action((0.0, 0.0), 1.0, "safe action: the gate could not evaluate this step"), None)
+        """Check one proposal. Never raises an Exception (an interrupt or a process exit still propagates; what
+        to do then is for whatever runs the loop).
 
-    def _decide(self, proposal: Any, obs: Observation) -> Decision:
+        There is one refusal path and nothing weaker than it. Whatever goes wrong while reading or checking a
+        proposal, including an error that cannot even be turned into text, ends in the same place: refused,
+        counted toward the lockout, and answered with the safe action for the current readings. Only when the
+        readings themselves are unusable is there no safe set to work from; then the gate stops the pumps and
+        opens the valve, which at a high level is not safe either. It is the least bad action available."""
         self.decisions += 1
         limits: Limits | None = None
         parsed: ProposedAction | None = None
+        problems: list[str]
         try:
             limits = self.limits(obs)
-        except (ValueError, TypeError, AttributeError, IndexError) as err:
-            problems = [self._describe(err)]              # the readings cannot be used: there is no safe set to work from
+        except Exception as err:  # noqa: BLE001 - unusable readings, or a fault in the gate's own arithmetic
+            problems = [self._describe(err, "the readings could not be used")]
         else:
-            # Everything about the proposal is checked here, and anything it does is its own failure. A proposal
-            # is arbitrary data from something untrusted; if reading it raises, that is a refusal like any other,
-            # answered with the safe action for these readings, and it counts toward the lockout.
             try:
                 if self.latched:
                     problems = ["the controller is locked out after repeated refusals; a person must reset the gate"]
                 else:
                     parsed = self._parse(proposal)
                     problems = self._problems(parsed, obs, limits)
-            except (ValidationError, ValueError, TypeError) as err:
-                problems = [self._describe(err)]
-            except Exception as err:  # noqa: BLE001
-                problems = [f"the action could not be read ({type(err).__name__})"]
+            except Exception as err:  # noqa: BLE001 - a proposal is arbitrary data from something untrusted
+                problems, parsed = [self._describe(err, "the action could not be read")], None
+        step = getattr(obs, "step", None)
+        step = step if isinstance(step, int) and not isinstance(step, bool) else None
         if not problems and parsed is not None:
             self.consecutive_refusals = 0
             applied = Action(parsed.pump_speeds, parsed.valve, parsed.reason)
-            result = GateResult(gate=GATE, status=GateStatus.PASSED, details={"step": obs.step})
+            result = GateResult(gate=GATE, status=GateStatus.PASSED, details={"step": step})
         else:
+            problems = problems or ["the action could not be checked"]
             self.refusals += 1
             self.consecutive_refusals += 1
             if self.consecutive_refusals >= MAX_CONSECUTIVE_REFUSALS and not self.latched:
                 self.latched = True
                 problems.append(f"{MAX_CONSECUTIVE_REFUSALS} refusals in a row: controller locked out")
-            applied = self.safe_action(obs, limits)
-            result = GateResult(gate=GATE, status=GateStatus.REFUSED, reasons=problems, details={"step": obs.step, "applied": "safe action"})
+            try:
+                applied = self.safe_action(obs, limits)
+            except Exception:  # noqa: BLE001
+                applied = Action((0.0, 0.0), 1.0, "safe action: no usable sensor readings")
+            result = GateResult(gate=GATE, status=GateStatus.REFUSED, reasons=problems, details={"step": step, "applied": "safe action"})
         if not result.passed or (limits and limits.notes):
             self.audit.append(AuditEvent(node=GATE, event_type="gate", status=result.status,
-                                         message="; ".join(result.reasons or (limits.notes if limits else ()))[:300], detail={"step": obs.step}))
+                                         message="; ".join(result.reasons or (limits.notes if limits else ()))[:300], detail={"step": step}))
         return Decision(result, applied, limits)
 
     @staticmethod
@@ -352,11 +345,18 @@ class ActionGate:
         return ProposedAction.model_validate(proposal)
 
     @staticmethod
-    def _describe(err: Exception) -> str:
-        if isinstance(err, ValidationError):
-            first = err.errors()[0]
-            return f"the action is not well formed: {'.'.join(str(p) for p in first['loc']) or 'action'}: {first['msg']}"
-        return f"the action could not be checked: {err}"
+    def _describe(err: Exception, what: str) -> str:
+        """Why something was refused, in words. Only the gate's own messages and pydantic's are quoted. An error
+        raised by a proposal is named by its type and never converted to text: its text is the controller's to write."""
+        try:
+            if isinstance(err, ValidationError):
+                first = err.errors(include_input=False, include_url=False)[0]
+                return f"the action is not well formed: {'.'.join(str(p) for p in first['loc']) or 'action'}: {first['msg']}"[:300]
+            if type(err) in (ValueError, TypeError) and what == "the readings could not be used":
+                return f"{what}: {err.args[0] if err.args and isinstance(err.args[0], str) else type(err).__name__}"[:300]
+            return f"{what} ({type(err).__name__})"
+        except Exception:  # noqa: BLE001
+            return what
 
     def reset(self) -> None:
         """A person clears the lockout."""

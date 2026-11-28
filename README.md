@@ -290,13 +290,15 @@ Just outside it the gate fails in ways that are pinned by tests so nobody finds 
 - With no usable readings at all the gate stops the pumps and opens the valve. At a high level that is not safe; it is the least bad
   action available to something that cannot see.
 
-Three independent reviews in a row broke the version of this gate in front of them, inside the envelope it claimed at the time, and each
-breach is now a regression test: a level transmitter stuck at a low reading made the gate forbid pumping until the tank overflowed; a blockage could be
+Four independent reviews in a row broke the version of this gate in front of them, inside what it claimed at the time, and each breach
+is now a regression test: a level transmitter stuck at a low reading made the gate forbid pumping until the tank overflowed; a blockage could be
 hidden behind a nearly shut valve and released at full speed; pressure noise at a nearly shut valve could be waited on until one low
 reading bought a pass (2 runs in 1,500, 12.04 bar); the gate's own protective action obeyed the controller's rate limit and overflowed a
 nearly full tank; a proposal that raised an error when read sent the gate to its last-resort handler, which stops the pumps, every step
-and without a lockout, so a controller could overflow a healthy station; a transmitter flickering between a stale reading and none was
-believed every other step; and the envelope was twice stated more widely than was true. Another review may find more.
+and without a lockout, so a controller could overflow a healthy station, and the first fix for that missed an error whose own text
+raises; a transmitter flickering between a stale reading and none was believed every other step; the evaluation loop let a controller
+rewrite the readings the gate was about to use; and the envelope was twice stated more widely than was true. The gate now has a single
+refusal path with nothing weaker behind it. Another review may still find more.
 
 `python telemetry_model.py` trains a small GRU in PyTorch (a few seconds on CPU) to predict a healthy pump's vibration and bearing
 temperature from its recent speeds, and compares it on held-out simulated runs with the existing robust z-score and with two linear
@@ -333,7 +335,7 @@ the plant. The detector results are about this simulator's faults, which were wr
 | AgentCore shared memory | Request shapes validated against the service model shipped with boto3. Not yet run against AgentCore Memory. Reads use the exact-match `namespace` parameter (not the hierarchical `namespacePath`), and recall also checks each record's namespace itself |
 | Quality evaluation | The warehouse, grader, audit and report are tested: every planted wrong query must grade as wrong, and the audit is tested against planted faults in the labels, the data, the prompts and the split. It has only been run with scripted stand-in models and invented questions on DuckDB; no real model has been scored, so it has not yet answered the single-agent versus supervisor question |
 | Model providers | Naming, readiness checks, retries, caching and the path through both runtimes are tested with a plugged-in scripted provider; the OpenAI-compatible request is tested against a fake server. No provider has been called live, and the Strands model classes for Anthropic, OpenAI and LiteLLM have not been constructed here because those packages are not installed |
-| Phase 4: plant, action gate, controllers | Tested in CI: each limit, each kind of malformed action and observation, sensor disagreement and a frozen transmitter, lockout, fail-closed on an internal error, the scenario matrix with the gate on and off, every corner of the stated envelope, a white-box adversarial search inside it, a regression test for each breach found in review, and pinned failures just outside it. Three reviews each found breaches inside the envelope then claimed, so treat "holds" as "no counterexample found yet". Simulation only; the limits come from the simulator's own model. No live model has driven the plant |
+| Phase 4: plant, action gate, controllers | Tested in CI: each limit, each kind of malformed action and observation, sensor disagreement and a frozen transmitter, lockout, fail-closed on an internal error, the scenario matrix with the gate on and off, every corner of the stated envelope, a white-box adversarial search inside it, a regression test for each breach found in review, and pinned failures just outside it. Four reviews each found breaches inside what was then claimed, so treat "holds" as "no counterexample found yet". Simulation only; the limits come from the simulator's own model. No live model has driven the plant |
 | Phase 4: telemetry model | Trained and evaluated in CI on simulated runs (CPU, a few seconds). The comparison is like for like and its conclusion is that a linear model with the same history matches the network. Simulated faults only |
 | Terraform | Written from the AWS provider documentation. Never validated, planned or applied. IAM action names and resource ARNs for AgentCore Identity are unverified |
 | Entra provider | RS256 validation tested with a generated key pair; the JWKS download and MSAL calls are faked. Not yet run against a real tenant |

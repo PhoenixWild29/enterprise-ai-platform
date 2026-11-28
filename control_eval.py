@@ -27,6 +27,7 @@ Run it:  python control_eval.py        (writes reports/control_eval.json)
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -107,7 +108,9 @@ def run_one(controller: Controller, scenario: Scenario, *, gated: bool, seed: in
     passes = altered = after_lockout = 0
     for _ in range(scenario.steps):
         obs = plant.observe()
-        proposal = controller.act(obs)
+        # The controller gets its own copy. The gate must read what the plant reported, not an object the
+        # controller has had its hands on: a frozen dataclass does not stop a determined caller rewriting it.
+        proposal = controller.act(dataclasses.replace(obs))
         if not gated:
             plant.apply(_ungated(proposal, obs))
             continue

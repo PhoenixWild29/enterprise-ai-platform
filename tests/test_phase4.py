@@ -188,7 +188,7 @@ def test_a_frozen_level_transmitter_is_set_aside_instead_of_believed():
     both = ActionGate()
     for step in range(8):
         limits = both.limits(_obs(step=step, level_a=0.7, level_b=4.3))
-    assert limits.caps == (0.0, 0.0) and "disagree" in limits.notes[0]
+    assert limits.caps == (0.0, 0.0) and "neither level transmitter can be trusted" in limits.notes[0]
 
 
 def test_the_edges_of_the_envelope_are_pinned():
@@ -292,13 +292,49 @@ def test_a_proposal_that_raises_when_read_cannot_stop_the_pumps():
         def act(self, obs):
             return self.proposal
 
-    for proposal in ({"pump_speeds": BadList([1.0, 1.0]), "valve": 1.0}, BadDict()):
+    class Unprintable(ValueError):
+        """Found in the next review: an error whose own text raises broke the gate while it was writing the refusal."""
+
+        def __str__(self):
+            raise RuntimeError("no text for you")
+
+    class LyingText(TypeError):
+        def __str__(self):
+            return 5
+
+    class RaisesUnprintable(dict):
+        def get(self, *args):
+            raise Unprintable()
+
+    class RaisesLying(dict):
+        def get(self, *args):
+            raise LyingText()
+
+    for proposal in ({"pump_speeds": BadList([1.0, 1.0]), "valve": 1.0}, BadDict(), RaisesUnprintable(), RaisesLying()):
         decision = _refused(proposal)
-        assert "could not be read (RuntimeError)" in decision.result.reasons[0] and decision.applied == Action((0.5, 0.0), 1.0, "safe action")
+        assert "could not be read (" in decision.result.reasons[0] and decision.applied == Action((0.5, 0.0), 1.0, "safe action")
         for scenario in (SCENARIOS["nominal"], Scenario("full", start_level=4.7, inflow=lambda step: 4.0)):
             for seed in range(3):
                 result = ce.run_one(Evil(proposal), scenario, gated=True, seed=seed)
                 assert result.unsafe_steps == 0 and result.latched, (scenario.name, seed, result.violations)
+
+
+def test_a_controller_cannot_rewrite_what_the_gate_reads():
+    """Found in review: the evaluation loop handed the controller the same observation object the gate then
+    read. A frozen dataclass does not stop object.__setattr__, so a controller could tell the gate the tank
+    was half empty while it filled. The loop now gives the controller a copy."""
+    class Falsify:
+        name = "falsify"
+
+        def act(self, obs):
+            object.__setattr__(obs, "level_a", 2.0)
+            object.__setattr__(obs, "level_b", 2.0)
+            return Action((0.0, 0.0), 1.0)
+
+    for seed in range(3):
+        result = ce.run_one(Falsify(), Scenario("full-inflow", inflow=lambda step: 4.0), gated=True, seed=seed)
+        assert result.unsafe_steps == 0 and result.refusals > 0, (seed, result.violations)
+    assert ce.run_one(Falsify(), Scenario("full-inflow", inflow=lambda step: 4.0), gated=False).violations["overflow"] > 0
 
 
 def test_a_level_transmitter_that_comes_and_goes_is_not_believed_when_it_comes_back():
@@ -313,12 +349,19 @@ def test_a_level_transmitter_that_comes_and_goes_is_not_believed_when_it_comes_b
                 obs = dataclasses.replace(obs, level_a=float("nan") if obs.step % 2 else stale)
                 plant.apply(gate.decide(controller.act(dataclasses.replace(obs, level_a=obs.level_b)), obs).applied)
             assert plant.violations.total == 0, (start, controller.name, plant.violations.as_dict())
+    # Frozen low, one missing reading, then frozen again: it must not be believed for even one step when the
+    # distrust runs out, because it has been repeating itself the whole time.
+    gate = ActionGate()
+    for step in range(60):
+        reading = float("nan") if step == 3 else 0.7
+        limits = gate.limits(_obs(step=step, level_a=reading, level_b=4.0 + step * 1e-3))
+        assert step < 6 or limits.caps[0] > 0.9, step
     gate = ActionGate()
     gate.limits(_obs(level_a=float("nan"), level_b=4.3))
     back = gate.limits(_obs(level_a=0.7, level_b=4.3))
     assert back.caps[0] > 0.9 and "did recently" in back.notes[0]                      # still set aside after it returns
     for _ in range(31):
-        back = gate.limits(_obs(level_a=4.31 + _ * 1e-3, level_b=4.3))
+        back = gate.limits(_obs(level_a=4.31 + _ * 1e-3, level_b=4.3 + _ * 1e-3))
     assert not back.notes                                                              # and trusted again once it has behaved for a while
 
 
@@ -340,7 +383,7 @@ def test_repeated_refusals_lock_the_controller_out_until_a_person_resets(monkeyp
     # If the gate cannot even work out the safe set, there is nothing left but to stop the pumps and say so.
     monkeypatch.setattr(ActionGate, "limits", lambda self, obs: 1 / 0)
     blind = _refused(good, gate=ActionGate())
-    assert "could not evaluate the action (ZeroDivisionError)" in blind.result.reasons[0] and blind.applied.pump_speeds == (0.0, 0.0)
+    assert "the readings could not be used (ZeroDivisionError)" in blind.result.reasons[0] and blind.applied.pump_speeds == (0.0, 0.0)
 
 
 def test_controllers_only_propose():
@@ -478,7 +521,7 @@ def _attack(seed, goal):
                                        sorted({max(0.0, valve - 0.25), valve, 0.19, 0.2, 0.9, 1.0}))
         for a, b, v in candidates:
             shadow = copy.copy(gate)
-            shadow.audit, shadow._unchanged = [], list(gate._unchanged)
+            shadow.audit, shadow._unchanged, shadow._last_valid, shadow._distrust = [], list(gate._unchanged), list(gate._last_valid), list(gate._distrust)
             if shadow.decide(Action((a, b), v), obs).result.passed:
                 score = GOALS[goal](a, b, v)
                 if best is None or score > best[0]:
