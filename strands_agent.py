@@ -56,6 +56,7 @@ You can only learn facts through your tools:
 - find_tables: the governed tables you may query for a question, with keys and time columns.
 - run_sql: one read-only Snowflake SELECT. Use only tables from find_tables, schema-qualified. Every table
   with a time column needs a WHERE lower bound on it. Join only on listed keys. End with LIMIT of at most 1000.
+  "The last N days" means the N times 24 hours before now: column >= DATEADD(day, -N, CURRENT_TIMESTAMP()).
   The SELECT list may contain only columns, *, COUNT/SUM/AVG/MIN/MAX of a column, ROUND of those and DATE_TRUNC
   of a column. Name an output only as the column itself or function_column (avg_value, max_value; COUNT(*) AS n); every computed output needs such a name. GROUP BY columns or positions only.
 - flag_anomalies: statistical anomaly detection over sensor readings you already fetched.
@@ -172,6 +173,8 @@ def _outcome(ledger: RunLedger | None, query: str, status: GateStatus, final: st
         "raw_passages": list(ledger.passages) if ledger else [],
         "generated_sql": ledger.executed_sql[-1] if ledger and ledger.executed_sql else None,
         "execution_results": (list(ledger.rows) if ledger else []) if status is GateStatus.PASSED else [],
+        # One list per statement. Evidence id row-N is the Nth row counted across these lists in order.
+        "result_sets": ([list(rows) for rows in ledger.result_sets] if ledger else []) if status is GateStatus.PASSED else [],
         "audit_telemetry": audit,
         "trace_id": ledger.trace_id if ledger else secrets.token_hex(16),
         **extra,

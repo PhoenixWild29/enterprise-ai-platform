@@ -60,6 +60,7 @@ output node. A citation failure on the user path pauses for human review.
 | `anomaly.py` | Classical anomaly detection (robust z-score) for sensor readings |
 | `graph_mail.py` | Mailbox search tools over Microsoft Graph: server-side filters, sequential paging with a caller-bound cursor, counting in code, one message read on request |
 | `quality_eval.py` | Text-to-SQL quality evaluation: 40 questions with known answers and 6 requests that must be refused, a code grader that compares rows, both runtimes, and an audit of the evaluation itself |
+| `model_providers.py` | One name for a model on any provider (Anthropic, Bedrock, OpenAI-compatible, Ollama, LiteLLM), with readiness checks, retries and a reply cache |
 | `local_warehouse.py` | In-memory DuckDB seeded with deterministic data, so governed SQL really executes and a result can be graded |
 | `agentcore_shared_memory.py` | Shared memory on AgentCore Memory: per-person extraction strategies, shared namespaces written only by an approved promotion, screened recall |
 | `snowflake_backend.py` | Snowflake executor (caller's own OAuth token), catalog loader from Snowflake metadata |
@@ -177,15 +178,41 @@ half a cent. A real model has to be told the time-window convention or it will b
 
 With 46 cases the 95% interval on a score is roughly plus or minus 12 points, and on a single tier of 12 to 14 questions it is wider still, so each score is printed with its interval.
 
-**The models in it today are scripted stand-ins**, `example-small` and `example-large`. They know the reference queries and make planned
+### Running a real model
+
+A model is named `provider:model_id` and runs on both runtimes from that one name (`model_providers.py`):
+
+| Provider | Example | Needs |
+| --- | --- | --- |
+| `anthropic` | `anthropic:claude-sonnet-4-5` | `anthropic` package, `ANTHROPIC_API_KEY` |
+| `bedrock` | `bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0` | AWS region and credentials |
+| `openai` | `openai:gpt-4.1` | `OPENAI_API_KEY` (`openai` package for the Strands runtime) |
+| `ollama` | `ollama:llama3.1` | a local Ollama server |
+| `compatible` | `compatible:my-model` | `MODEL_BASE_URL` for any OpenAI-compatible endpoint (vLLM, LM Studio, a gateway) |
+| `litellm` | `litellm:gemini/gemini-2.0-flash` | `litellm` package and that provider's key |
+
+```
+python quality_eval.py --model anthropic:claude-sonnet-4-5 --model ollama:llama3.1 --cache-dir .eval-cache
+```
+
+The model is given the question, the schema and the platform's rules, never a reference query. A run refuses to start, and writes no
+report, if a package or key is missing. Calls are retried with backoff and counted; with `--cache-dir` a repeated prompt is answered
+from disk, so a re-run is free and repeatable. Another provider, including a locally hosted model, is added with `register`.
+
+When one run executes several statements with different rows, the Strands agent's answer is graded on the statement whose rows it cited.
+
+**No real model has been run.** The wiring is tested with a provider plugged in through `register` that answers from the prompt alone,
+and the OpenAI-compatible request shape is tested against a fake HTTP server. The Anthropic, Bedrock and LiteLLM routes hand off to
+their SDKs and have not been called.
+
+**The models in it by default are scripted stand-ins**, `example-small` and `example-large`. They know the reference queries and make planned
 mistakes, so the pipeline, the audit and the report can be built and inspected first. Their scores describe the stand-ins, not any model,
 and because both runtimes replay the same script they tie by construction. The numbers mean nothing until a real model is connected.
 
 What the audit cannot tell you: whether the questions are ones people really ask (they are invented, and so is the data), whether a
 question has a second defensible reading it has not thought of, and whether DuckDB and Snowflake agree on every function a real model
 might use. The planted mistakes are five kinds of error, not every way a query can be wrong: a window that is off by one day still passes on
-some maximum and top-N questions. If a run executes several statements that return different rows the case fails, because the grader
-cannot yet see which rows an answer cited; that needs fixing before a real, tool-looping model is scored.
+some maximum and top-N questions.
 
 ## Verification status
 
@@ -200,6 +227,7 @@ cannot yet see which rows an answer cited; that needs fixing before a real, tool
 | Mail tools | Paging, throttling, cursors and refusals tested against a fake Graph service. Not yet run against Microsoft Graph or a real mailbox. The text-search syntax needs checking in a tenant, and the AgentCore Identity token provider for Graph is untested |
 | AgentCore shared memory | Request shapes validated against the service model shipped with boto3. Not yet run against AgentCore Memory. Reads use the exact-match `namespace` parameter (not the hierarchical `namespacePath`), and recall also checks each record's namespace itself |
 | Quality evaluation | The warehouse, grader, audit and report are tested: every planted wrong query must grade as wrong, and the audit is tested against planted faults in the labels, the data, the prompts and the split. It has only been run with scripted stand-in models and invented questions on DuckDB; no real model has been scored, so it has not yet answered the single-agent versus supervisor question |
+| Model providers | Naming, readiness checks, retries, caching and the path through both runtimes are tested with a plugged-in scripted provider; the OpenAI-compatible request is tested against a fake server. No provider has been called live, and the Strands model classes for Anthropic, OpenAI and LiteLLM have not been constructed here because those packages are not installed |
 | Terraform | Written from the AWS provider documentation. Never validated, planned or applied. IAM action names and resource ARNs for AgentCore Identity are unverified |
 | Entra provider | RS256 validation tested with a generated key pair; the JWKS download and MSAL calls are faked. Not yet run against a real tenant |
 | Model-backed agents and LLM judge | Logic tested with scripted completions. Not yet run against a live model |
