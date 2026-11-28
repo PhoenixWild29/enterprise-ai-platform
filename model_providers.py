@@ -39,6 +39,8 @@ from typing import Any
 type Completion = Callable[[str], str]
 
 MAX_OUTPUT_TOKENS = 1024
+STRANDS_MAX_OUTPUT_TOKENS = 4096   # a tool-calling turn carries a tool call or the structured answer, not just one query
+PROTECTED_BODY_FIELDS = ("model", "messages")
 REQUEST_TIMEOUT_SECONDS = 120.0
 OPENAI_BASE_URL = "https://api.openai.com/v1"
 OLLAMA_BASE_URL = "http://localhost:11434/v1"
@@ -56,11 +58,12 @@ class ModelSpec:
     @classmethod
     def parse(cls, text: str) -> "ModelSpec":
         provider, _, model_id = text.strip().partition(":")
-        if not provider or not model_id.strip():
+        provider, model_id = provider.strip().lower(), model_id.strip()
+        if not provider or not model_id or any(ch.isspace() for ch in model_id):
             raise ValueError(f"Write a model as provider:model_id, for example anthropic:claude-sonnet-4-5 (got {text!r}).")
         if provider not in _PROVIDERS:
             raise ValueError(f"Unknown provider {provider!r}. Known providers: {', '.join(sorted(_PROVIDERS))}.")
-        return cls(provider, model_id.strip())
+        return cls(provider, model_id)
 
     def __str__(self) -> str:
         return f"{self.provider}:{self.model_id}"
@@ -93,6 +96,8 @@ def readiness(spec: ModelSpec, *, strands: bool = True, env: dict[str, str] | No
     """What is missing before this model can be called. Empty means ready.
     Checks packages and environment only; it does not prove a key is valid."""
     env = os.environ if env is None else env  # type: ignore[assignment]
+    if spec.provider not in _PROVIDERS:
+        return [f"provider {spec.provider!r} is not registered"]
     provider, missing = _PROVIDERS[spec.provider], []
     for package in provider.packages + (provider.strands_packages if strands else ()):
         if importlib.util.find_spec(package) is None:
@@ -110,10 +115,23 @@ def _require_ready(spec: ModelSpec, *, strands: bool) -> Provider:
     return _PROVIDERS[spec.provider]
 
 
+def unchecked(spec: ModelSpec) -> str:
+    """What `readiness` cannot check for this provider, in the provider's own words."""
+    return _PROVIDERS[spec.provider].note if spec.provider in _PROVIDERS else ""
+
+
+def _settings(spec: ModelSpec) -> str:
+    """Everything besides the prompt that changes a reply: part of the cache key, so the same model name
+    at another endpoint or with other request fields never reads this one's cached replies."""
+    if spec.provider in ("openai", "ollama", "compatible"):
+        return json.dumps([_endpoint(spec)[0], os.environ.get("MODEL_EXTRA_BODY") or ""])
+    return ""
+
+
 def completion_for(spec: ModelSpec, *, retries: int = 3, cache_dir: Path | None = None) -> "MeteredCompletion":
     """`prompt -> text` for this model, with retries, call counting and an optional on-disk cache."""
     provider = _require_ready(spec, strands=False)
-    return MeteredCompletion(provider.completion(spec), name=str(spec), retries=retries, cache_dir=cache_dir)
+    return MeteredCompletion(provider.completion(spec), name=str(spec), retries=retries, cache_dir=cache_dir, settings=_settings(spec))
 
 
 def strands_model_for(spec: ModelSpec) -> Any:
@@ -126,53 +144,84 @@ def strands_model_for(spec: ModelSpec) -> Any:
 # ---------------------------------------------------------------------------
 
 
+def _retryable(err: Exception) -> bool:
+    """Retry what waiting can fix. A spent budget, a bad key or a malformed request will fail the same way again."""
+    if type(err).__name__ == "BudgetExceeded":
+        return False
+    status = getattr(getattr(err, "response", None), "status_code", None) or getattr(err, "status_code", None)
+    return not (isinstance(status, int) and 400 <= status < 500 and status != 429)
+
+
 @dataclass
 class MeteredCompletion:
     """Wraps a completion function for evaluation runs.
 
-    - retries a failed call with exponential backoff, then re-raises
-    - counts calls, so a report can say what a run cost in requests
-    - with `cache_dir`, stores each reply under a hash of the model name and
-      the prompt, so a re-run of the same prompt costs nothing and returns
-      the same text. Delete the directory to force fresh replies.
+    - retries a failed call with exponential backoff when waiting could help,
+      then re-raises
+    - counts calls, and counts `errors`: prompts that got no reply at all, so
+      a run can tell "the model answered badly" from "the model never answered"
+    - with `cache_dir`, stores each non-empty reply under a hash of the model
+      name, its endpoint settings and the prompt, so a re-run of the same
+      prompt costs nothing and returns the same text. An unreadable cache
+      file is treated as a miss. Delete the directory to force fresh replies.
+
+    Not thread-safe: an evaluation run calls it from one thread.
     """
 
     complete: Completion
     name: str = "model"
     retries: int = 3
     cache_dir: Path | None = None
-    sleep: Callable[[float], None] = time.sleep
+    sleep: Callable[[float], None] | None = None   # defaults to time.sleep
+    settings: str = ""
     calls: int = 0
     cache_hits: int = 0
     failures: int = 0
-    _memory: dict[str, str] = field(default_factory=dict, repr=False)
+    errors: int = 0
 
     def _path(self, prompt: str) -> Path | None:
         if self.cache_dir is None:
             return None
-        return Path(self.cache_dir) / f"{hashlib.sha256(f'{self.name}\n{prompt}'.encode()).hexdigest()}.json"
+        key = json.dumps([self.name, self.settings, prompt])
+        return Path(self.cache_dir) / f"{hashlib.sha256(key.encode()).hexdigest()}.json"
+
+    def _cached(self, path: Path | None) -> str | None:
+        if path is None or not path.exists():
+            return None
+        try:
+            reply = json.loads(path.read_text())["reply"]
+        except (ValueError, KeyError, TypeError, OSError):
+            return None
+        return reply if isinstance(reply, str) and reply else None
 
     def __call__(self, prompt: str) -> str:
         path = self._path(prompt)
-        if path is not None and path.exists():
+        cached = self._cached(path)
+        if cached is not None:
             self.cache_hits += 1
-            return json.loads(path.read_text())["reply"]
-        last: Exception | None = None
-        for attempt in range(self.retries + 1):
+            return cached
+        attempts, last = max(0, self.retries) + 1, None
+        for attempt in range(attempts):
             try:
                 self.calls += 1
                 reply = self.complete(prompt)
                 break
-            except Exception as err:  # noqa: BLE001 - any provider error is retried, then surfaced
+            except Exception as err:  # noqa: BLE001 - any provider error is counted, retried if that could help, then surfaced
                 last = err
                 self.failures += 1
-                if attempt < self.retries:
-                    self.sleep(min(30.0, 2.0 ** attempt))
+                if not _retryable(err):
+                    self.errors += 1
+                    raise
+                if attempt < attempts - 1:
+                    (self.sleep or time.sleep)(min(30.0, 2.0 ** attempt))
         else:
-            raise RuntimeError(f"{self.name} failed after {self.retries + 1} attempts: {type(last).__name__}") from last
-        if path is not None:
+            self.errors += 1
+            raise RuntimeError(f"{self.name} failed after {attempts} attempts: {type(last).__name__}") from last
+        if path is not None and reply:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"model": self.name, "prompt": prompt, "reply": reply}))
+            partial = path.with_suffix(".tmp")
+            partial.write_text(json.dumps({"model": self.name, "prompt": prompt, "reply": reply}))
+            partial.replace(path)                       # a half-written file is never left under the real name
         return reply
 
 
@@ -182,15 +231,24 @@ class MeteredCompletion:
 
 
 def _anthropic_completion(spec: ModelSpec) -> Completion:
-    from llm_agents import anthropic_completion
+    # No temperature is sent on either Anthropic route. Strands 1.65 documents that API version 2026-10-21, the
+    # default on anthropic 2.x, rejects sampling parameters, and refuses to build such a request. Replies are
+    # therefore not pinned to be repeatable; use the reply cache or repeats to see how much they vary.
+    import anthropic
 
-    return anthropic_completion(spec.model_id)
+    client = anthropic.Anthropic()
+
+    def complete(prompt: str) -> str:
+        message = client.messages.create(model=spec.model_id, max_tokens=MAX_OUTPUT_TOKENS, messages=[{"role": "user", "content": prompt}])
+        return "".join(block.text for block in message.content if block.type == "text")
+
+    return complete
 
 
 def _anthropic_strands(spec: ModelSpec) -> Any:
     from strands.models.anthropic import AnthropicModel
 
-    return AnthropicModel(model_id=spec.model_id, max_tokens=MAX_OUTPUT_TOKENS, params={"temperature": 0})
+    return AnthropicModel(model_id=spec.model_id, max_tokens=STRANDS_MAX_OUTPUT_TOKENS)
 
 
 def _bedrock_completion(spec: ModelSpec) -> Completion:
@@ -225,9 +283,7 @@ def openai_compatible_completion(model_id: str, base_url: str, api_key: str | No
     value removes the field."""
     import httpx
 
-    extra = json.loads(os.environ.get("MODEL_EXTRA_BODY") or "{}")
-    if not isinstance(extra, dict):
-        raise ValueError("MODEL_EXTRA_BODY must be a JSON object.")
+    extra = _extra_body()
     http = client or httpx.Client(timeout=REQUEST_TIMEOUT_SECONDS)
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
@@ -245,6 +301,15 @@ def openai_compatible_completion(model_id: str, base_url: str, api_key: str | No
     return complete
 
 
+def _extra_body() -> dict[str, Any]:
+    extra = json.loads(os.environ.get("MODEL_EXTRA_BODY") or "{}")
+    if not isinstance(extra, dict):
+        raise ValueError("MODEL_EXTRA_BODY must be a JSON object.")
+    if any(name in extra for name in PROTECTED_BODY_FIELDS):
+        raise ValueError(f"MODEL_EXTRA_BODY cannot set {' or '.join(PROTECTED_BODY_FIELDS)}.")
+    return extra
+
+
 def _compatible_completion(spec: ModelSpec) -> Completion:
     base_url, api_key = _endpoint(spec)
     return openai_compatible_completion(spec.model_id, base_url, api_key)
@@ -254,8 +319,11 @@ def _compatible_strands(spec: ModelSpec) -> Any:
     from strands.models.openai import OpenAIModel
 
     base_url, api_key = _endpoint(spec)
+    # The same MODEL_EXTRA_BODY applies here as on the completion route, so a model that needs different
+    # fields works on both runtimes or on neither.
+    params: dict[str, Any] = {"temperature": 0, "max_tokens": STRANDS_MAX_OUTPUT_TOKENS, **_extra_body()}
     return OpenAIModel(client_args={"base_url": base_url, "api_key": api_key or "not-needed"}, model_id=spec.model_id,
-                       params={"temperature": 0, "max_tokens": MAX_OUTPUT_TOKENS})
+                       params={k: v for k, v in params.items() if v is not None})
 
 
 def _litellm_completion(spec: ModelSpec) -> Completion:
@@ -272,7 +340,7 @@ def _litellm_completion(spec: ModelSpec) -> Completion:
 def _litellm_strands(spec: ModelSpec) -> Any:
     from strands.models.litellm import LiteLLMModel
 
-    return LiteLLMModel(model_id=spec.model_id, params={"temperature": 0, "max_tokens": MAX_OUTPUT_TOKENS})
+    return LiteLLMModel(model_id=spec.model_id, params={"temperature": 0, "max_tokens": STRANDS_MAX_OUTPUT_TOKENS})
 
 
 register(Provider("anthropic", _anthropic_completion, _anthropic_strands, packages=("anthropic",), required_env=("ANTHROPIC_API_KEY",)))
@@ -280,11 +348,11 @@ register(Provider("bedrock", _bedrock_completion, _bedrock_strands, packages=("b
                   note="AWS credentials come from the usual chain (environment, profile or role) and are not checked here."))
 register(Provider("openai", _compatible_completion, _compatible_strands, packages=("httpx",), strands_packages=("openai",), required_env=("OPENAI_API_KEY",)))
 register(Provider("ollama", _compatible_completion, _compatible_strands, packages=("httpx",), strands_packages=("openai",),
-                  note="Expects an Ollama server at OLLAMA_BASE_URL (default http://localhost:11434/v1)."))
+                  note="Expects an Ollama server at OLLAMA_BASE_URL (default http://localhost:11434/v1); whether it is running is not checked here."))
 register(Provider("compatible", _compatible_completion, _compatible_strands, packages=("httpx",), strands_packages=("openai",), required_env=("MODEL_BASE_URL",),
                   note="Any OpenAI-compatible endpoint. MODEL_API_KEY is sent as a bearer token when set."))
 register(Provider("litellm", _litellm_completion, _litellm_strands, packages=("litellm",),
                   note="LiteLLM reads each provider's own key from the environment; that is not checked here."))
 
 __all__ = ["Completion", "MeteredCompletion", "ModelNotReady", "ModelSpec", "Provider", "completion_for", "openai_compatible_completion",
-           "providers", "readiness", "register", "strands_model_for"]
+           "providers", "readiness", "register", "strands_model_for", "unchecked"]

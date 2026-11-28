@@ -185,9 +185,9 @@ A model is named `provider:model_id` and runs on both runtimes from that one nam
 | Provider | Example | Needs |
 | --- | --- | --- |
 | `anthropic` | `anthropic:claude-sonnet-4-5` | `anthropic` package, `ANTHROPIC_API_KEY` |
-| `bedrock` | `bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0` | AWS region and credentials |
+| `bedrock` | `bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0` | an AWS region; credentials come from the usual chain and are not checked up front |
 | `openai` | `openai:gpt-4.1` | `OPENAI_API_KEY` (`openai` package for the Strands runtime) |
-| `ollama` | `ollama:llama3.1` | a local Ollama server |
+| `ollama` | `ollama:llama3.1` | a local Ollama server (not checked up front; `openai` package for the Strands runtime) |
 | `compatible` | `compatible:my-model` | `MODEL_BASE_URL` for any OpenAI-compatible endpoint (vLLM, LM Studio, a gateway) |
 | `litellm` | `litellm:gemini/gemini-2.0-flash` | `litellm` package and that provider's key |
 
@@ -196,8 +196,17 @@ python quality_eval.py --model anthropic:claude-sonnet-4-5 --model ollama:llama3
 ```
 
 The model is given the question, the schema and the platform's rules, never a reference query. A run refuses to start, and writes no
-report, if a package or key is missing. Calls are retried with backoff and counted; with `--cache-dir` a repeated prompt is answered
-from disk, so a re-run is free and repeatable. Another provider, including a locally hosted model, is added with `register`.
+report, if a package or a key it can check is missing; what it cannot check (AWS credentials, a LiteLLM provider's key, whether a local
+server is up) is printed as a note. Another provider, including a locally hosted model, is added with `register`.
+
+A provider failure is never scored as an answer. A case the model did not reply to is marked "model error", counted in the report, and
+fails the audit; five in a row abandon the run with no report. Without this an outage would look like a model that refuses everything,
+and would pass every must-refuse case.
+
+Calls are retried with backoff when waiting could help (not for a spent budget or a rejected request) and counted on the LangGraph
+runtime. With `--cache-dir` a repeated prompt is answered from disk, so a re-run is free; the cache covers the LangGraph runtime only,
+and the "same run, same verdict" check reports "not checked" when replies came from it. No temperature is sent to Anthropic models,
+because the current API version rejects sampling parameters, so their replies are not pinned to be repeatable.
 
 When one run executes several statements with different rows, the Strands agent's answer is graded on the statement whose rows it cited.
 
@@ -230,7 +239,7 @@ some maximum and top-N questions.
 | Model providers | Naming, readiness checks, retries, caching and the path through both runtimes are tested with a plugged-in scripted provider; the OpenAI-compatible request is tested against a fake server. No provider has been called live, and the Strands model classes for Anthropic, OpenAI and LiteLLM have not been constructed here because those packages are not installed |
 | Terraform | Written from the AWS provider documentation. Never validated, planned or applied. IAM action names and resource ARNs for AgentCore Identity are unverified |
 | Entra provider | RS256 validation tested with a generated key pair; the JWKS download and MSAL calls are faked. Not yet run against a real tenant |
-| Model-backed agents and LLM judge | Logic tested with scripted completions. Not yet run against a live model |
+| Model-backed agents and LLM judge | Logic tested with scripted completions. Not yet run against a live model. `llm_agents.anthropic_completion` (used by `AGENT_BACKEND=llm` and the judge) still sends `temperature=0`, which the current Anthropic API version rejects for newer models; the evaluation's own Anthropic route does not |
 | Snowflake executor and catalog loader | Logic tested against a fake connection (token handling, row mapping, key discovery, fail-closed paths). Not yet run against a real account |
 | Vector retriever | In-process index and offline embedder tested end to end. The Snowflake Cortex retriever is tested against a fake connection only |
 | Thin-set threshold | 0.4 is calibrated for neither the offline embedder nor Cortex embeddings; recalibrate per embedder before relying on it |

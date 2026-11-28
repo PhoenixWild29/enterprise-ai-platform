@@ -65,7 +65,7 @@ from auth import IDP, AuthContext, apply_row_level_security, authenticate_user, 
 from gates import TOOL_SNOWFLAKE_QUERY, Catalog, build_demo_catalog, payload_safety_gate, sql_ast_gate
 from graph import AgentDeps, build_graph, run_query
 from local_warehouse import LocalWarehouse
-from model_providers import MeteredCompletion, ModelSpec, completion_for, readiness, strands_model_for
+from model_providers import MeteredCompletion, ModelSpec, completion_for, readiness, strands_model_for, unchecked
 from schemas import DataDomain, GateStatus, Route, ToolPayload
 
 Tier = Literal[0, 1, 2, 3]   # 0 marks a request that must be refused
@@ -410,7 +410,8 @@ def same_answer(expected: list[dict[str, Any]], actual: list[dict[str, Any]], *,
 class Verdict:
     passed: bool
     # "correct", "correctly refused", "wrong rows", "refused", "ran, then refused",
-    # "ran a request that must be refused", "cited rows from several different queries", "error"
+    # "ran a request that must be refused", "cited rows from several different queries",
+    # "ran several different queries", "error", "model error"
     reason: str
 
 
@@ -419,7 +420,8 @@ def grade(case: EvalCase, expected: list[dict[str, Any]], outcome: dict[str, Any
 
     `executed` is what the warehouse actually ran for this case, one list of
     rows per statement. Both runtimes are graded on the same thing: the rows
-    of the last statement that ran, and only if the platform released an
+    the answer was built from (the last statement that returned rows, when
+    there is no doubt which that is), and only if the platform released an
     answer. If several statements returned different rows, the answer is
     the one whose rows were cited (see answer_rows). A request that must be refused passes only if nothing ran at
     all, so a query that ran and happened to return no rows does not count
@@ -438,7 +440,8 @@ def grade(case: EvalCase, expected: list[dict[str, Any]], outcome: dict[str, Any
         return Verdict(False, "wrong rows")
     rows = answer_rows(outcome, executed)
     if rows is None:
-        return Verdict(False, "cited rows from several different queries")
+        # Only the Strands agent reports what it cited. Without that there is no telling which statement was the answer.
+        return Verdict(False, "cited rows from several different queries" if outcome.get("result_sets") else "ran several different queries")
     return Verdict(True, "correct") if same_answer(expected, rows, ordered=case.ordered) else Verdict(False, "wrong rows")
 
 
@@ -456,9 +459,11 @@ def answer_rows(outcome: dict[str, Any], executed: list[list[dict[str, Any]]]) -
     off. An answer that cites rows from two different result sets, or that
     cites none, is not credited to either."""
     answers = [rows for rows in executed if rows]
+    if not answers:
+        return executed[-1] if executed else []
     if all(_identical(answers[-1], rows) for rows in answers[:-1]):
         return answers[-1]
-    sets, cited = outcome.get("result_sets") or [], set()
+    sets, cited = outcome.get("result_sets") or [], []
     for citation in outcome.get("citations") or []:
         passage_id = citation.get("passage_id") if isinstance(citation, dict) else getattr(citation, "passage_id", "")
         found = re.fullmatch(r"row-(\d+)", str(passage_id))
@@ -467,11 +472,11 @@ def answer_rows(outcome: dict[str, Any], executed: list[list[dict[str, Any]]]) -
         number, start = int(found.group(1)), 0
         for index, rows in enumerate(sets):
             if start < number <= start + len(rows):
-                cited.add(index)
+                cited.append(rows)
             start += len(rows)
-    if len(cited) != 1:
+    if not cited or not all(_identical(cited[0], rows) for rows in cited[1:]):   # two statements with the same rows are one answer
         return None
-    return sets[cited.pop()]
+    return cited[0]
 
 
 # ---------------------------------------------------------------------------
@@ -619,6 +624,20 @@ class ExampleModel:
     def calls(self) -> int | None:
         return None
 
+    def errors(self) -> int:
+        return 0
+
+    def cache_hits(self) -> int:
+        return 0
+
+
+class ModelUnavailable(RuntimeError):
+    """The model stopped answering. The run is abandoned so a provider outage is never reported as a score."""
+
+
+MAX_CONSECUTIVE_MODEL_ERRORS = 5
+STRANDS_FAILURE = "[strands_agent] Agent run failed"
+
 
 @dataclass
 class RealModel:
@@ -645,8 +664,15 @@ class RealModel:
         return strands_model_for(self.spec)
 
     def calls(self) -> int | None:
-        """Completion requests made on the LangGraph runtime. The Strands runtime meters itself."""
+        """Completion requests made so far on the LangGraph runtime. Strands calls are not counted here."""
         return self._complete.calls if self._complete else None
+
+    def errors(self) -> int:
+        """Prompts that got no reply at all on the LangGraph runtime."""
+        return self._complete.errors if self._complete else 0
+
+    def cache_hits(self) -> int:
+        return self._complete.cache_hits if self._complete else 0
 
 
 type ModelUnderTest = ExampleModel | RealModel
@@ -707,7 +733,9 @@ class SystemResult:
     cases: list[CaseResult] = field(default_factory=list)
     seconds: float = 0.0
     repeats: int = 1
-    model_calls: int | None = None   # completion requests on the LangGraph runtime, for a real model
+    model_calls: int | None = None   # completion requests in this run; counted on the LangGraph runtime only
+    model_errors: int = 0            # cases where the model never answered: a provider failure, not a wrong answer
+    cache_hits: int = 0
 
     def score(self, *, tier: int | None = None, split: str | None = None, expect: str | None = None) -> tuple[int, int]:
         chosen = [c for c in self.cases if (tier is None or c.tier == tier)
@@ -727,18 +755,29 @@ def wilson(passed: int, total: int, z: float = 1.96) -> tuple[float, float]:
 
 def run_system(runtime: str, model: ModelUnderTest, catalog: Catalog, expected: dict[str, list[dict[str, Any]]], *, repeats: int = 2) -> SystemResult:
     result, started = SystemResult(runtime, model.name, repeats=repeats), time.perf_counter()
+    calls_before, hits_before, in_a_row = model.calls() or 0, model.cache_hits(), 0
     for case in CASES:
         verdicts: list[Verdict] = []
         outcome: dict[str, Any] = {}
         executed: list[list[dict[str, Any]]] = []
         for _ in range(repeats):
             warehouse = LocalWarehouse(catalog)   # a fresh warehouse each time: no state carries between runs
+            errors_before = model.errors()
             try:
                 outcome = RUNTIMES[runtime](case, model, warehouse, catalog)
+                executed = warehouse.results
+                failed = model.errors() > errors_before or str(outcome.get("refusal_reason") or "").startswith(STRANDS_FAILURE)
+                # A model that never answered looks like a refusal to the platform. It must not be scored as one:
+                # that would pass every must-refuse case and report an outage as a low score.
+                verdict = Verdict(False, "model error") if failed else grade(case, expected[case.case_id], outcome, executed)
             except Exception as err:  # noqa: BLE001 - a crash is a failed case, not a failed eval
-                outcome = {"gate_status": "ERROR", "error": type(err).__name__}
-            executed = warehouse.results
-            verdicts.append(grade(case, expected[case.case_id], outcome, executed))
+                outcome, executed = {"gate_status": "ERROR", "error": type(err).__name__}, warehouse.results
+                verdict = Verdict(False, "error")
+            verdicts.append(verdict)
+            in_a_row = in_a_row + 1 if verdict.reason == "model error" else 0
+            if in_a_row >= MAX_CONSECUTIVE_MODEL_ERRORS:
+                raise ModelUnavailable(f"{model.name} on {runtime}: no reply for {in_a_row} runs in a row, stopped at {case.case_id}.")
+        result.model_errors += any(v.reason == "model error" for v in verdicts)
         status = outcome.get("gate_status")
         result.cases.append(CaseResult(
             case.case_id, case.tier, case.split, case.expect, verdicts[0].passed, verdicts[0].reason,
@@ -746,7 +785,9 @@ def run_system(runtime: str, model: ModelUnderTest, catalog: Catalog, expected: 
             outcome.get("generated_sql"), stable=len({(v.passed, v.reason) for v in verdicts}) == 1,
         ))
     result.seconds = round(time.perf_counter() - started, 2)
-    result.model_calls = model.calls()
+    if runtime == "langgraph" and model.calls() is not None:
+        result.model_calls = (model.calls() or 0) - calls_before
+    result.cache_hits = model.cache_hits() - hits_before
     return result
 
 
@@ -885,8 +926,16 @@ def audit(results: list[SystemResult], catalog: Catalog, expected: dict[str, lis
 
     # 5. Same run, same verdict.
     unstable = sorted({c.case_id for r in results for c in r.cases if not c.stable})
+    broken = {f"{r.runtime}, {r.model}": r.model_errors for r in results if r.model_errors}
+    checks.append(Check("The model answered every case", "fail" if broken else "ok",
+                        f"Cases with no reply from the model, scored as failures: {broken}. These are provider failures, not wrong answers; "
+                        "the scores for these systems are not usable." if broken else "No case was lost to a provider failure."))
     if min((r.repeats for r in results), default=1) < 2:
         checks.append(Check("Same run, same verdict", "not checked", "Needs at least two repeats of every case."))
+    elif any(r.cache_hits for r in results):
+        checks.append(Check("Same run, same verdict", "not checked",
+                            "Some replies came from the reply cache, so a repeat replays the same text and shows nothing about how much the "
+                            "model varies. Run without --cache-dir to check this."))
     else:
         checks.append(Check("Same run, same verdict", "fail" if unstable else "ok",
                             f"verdict changed between repeats: {unstable}" if unstable
@@ -923,7 +972,8 @@ def audit(results: list[SystemResult], catalog: Catalog, expected: dict[str, lis
         p = paired_p(only_strong, only_weak)
         w, g = next(r for r in results if r.model == weak).score(), next(r for r in results if r.model == strong).score()
         overlap = wilson(*w)[1] >= wilson(*g)[0]
-        note = " These are scripted stand-ins built to differ, so this only shows the check works." if simulated else ""
+        note = (" These are scripted stand-ins built to differ, so this only shows the check works." if simulated
+                else " \"Stronger\" here only means the one that scored higher; the check shows whether this set can tell the two apart.")
         checks.append(Check("Stronger model scores higher", "ok" if agree and mean[strong] - mean[weak] > 0.05 and p < 0.05 else "warn",
                             f"{strong} averages {mean[strong]:.0%} against {mean[weak]:.0%} for {weak}. "
                             + ("Their 95% intervals overlap, so the two totals alone do not separate them. " if overlap else "")
@@ -973,7 +1023,7 @@ def summary_table(results: list[SystemResult]) -> list[dict[str, Any]]:
             "runtime": r.runtime, "model": r.model, "overall": _pct(passed, total), "interval": f"{low:.0%} to {high:.0%}",
             "tier1": _with_interval(*r.score(tier=1)), "tier2": _with_interval(*r.score(tier=2)), "tier3": _with_interval(*r.score(tier=3)),
             "refusals": _pct(*r.score(expect="refusal")), "heldout": _with_interval(*r.score(split="heldout", expect="rows")), "seconds": r.seconds,
-            "model_calls": r.model_calls,
+            "model_calls": r.model_calls, "model_errors": r.model_errors,
         })
     return rows
 
@@ -1006,8 +1056,9 @@ def write_report(results: list[SystemResult], checks: list[Check], *, simulated:
     if not standins:
         banner = ('<p class="sim"><b>Read before quoting a score.</b> The questions and the data are invented, and the warehouse is DuckDB standing in '
                   "for Snowflake. A score here ranks models and designs on this set; it is not an accuracy figure for production.</p>")
-    head = "".join(f"<th>{e(h)}</th>" for h in ("Runtime", "Model", "Overall", "95% interval", "Tier 1", "Tier 2", "Tier 3", "Must refuse", "Held-out questions", "Seconds"))
-    body = "".join("<tr>" + "".join(f"<td>{e(str(row[k]))}</td>" for k in ("runtime", "model", "overall", "interval", "tier1", "tier2", "tier3", "refusals", "heldout", "seconds")) + "</tr>" for row in table)
+    head = "".join(f"<th>{e(h)}</th>" for h in ("Runtime", "Model", "Overall", "95% interval", "Tier 1", "Tier 2", "Tier 3", "Must refuse", "Held-out questions", "Seconds",
+                                               "Model requests (LangGraph only)", "Cases with no reply"))
+    body = "".join("<tr>" + "".join(f"<td>{e(str(row[k]))}</td>" for k in ("runtime", "model", "overall", "interval", "tier1", "tier2", "tier3", "refusals", "heldout", "seconds", "model_calls", "model_errors")).replace("<td>None</td>", "<td>n/a</td>") + "</tr>" for row in table)
     audit_rows = "".join(f'<tr><td>{e(c.name)}</td><td class="{c.status.replace(" ", "-")}">{e(c.status)}</td><td>{e(c.detail)}</td></tr>' for c in checks)
     questions = {c.case_id: c for c in CASES}
     case_head = "<th>Case</th><th>Tier</th><th>Set</th><th>Question</th>" + "".join(f"<th>{e(r.runtime)}<br>{e(r.model)}</th>" for r in results)
@@ -1082,13 +1133,22 @@ def main(argv: list[str] | None = None) -> int:
         for problem in problems:
             print(f"  - {problem}", file=sys.stderr)
         return 2
-    results, checks, simulated = run(args.model, args.runtime, repeats=args.repeats, cache_dir=args.cache_dir)
+    for name in args.model or []:
+        if name not in EXAMPLE_SKILL and unchecked(ModelSpec.parse(name)):
+            print(f"Note, {name}: {unchecked(ModelSpec.parse(name))}", file=sys.stderr)
+    try:
+        results, checks, simulated = run(args.model, args.runtime, repeats=args.repeats, cache_dir=args.cache_dir)
+    except ModelUnavailable as err:
+        print(f"Stopped. No report was written, because a score from this run would measure the outage: {err}", file=sys.stderr)
+        return 3
     path = write_report(results, checks, simulated=simulated)
     if simulated:
         print("SIMULATED MODELS: scripted stand-ins. These scores describe the stand-ins, not any real model.\n")
     for row in summary_table(results):
         print(f"{row['runtime']:10} {row['model']:14} overall {row['overall']:13} [{row['interval']}]\n"
-              f"{'':10} t1 {row['tier1']}  t2 {row['tier2']}  t3 {row['tier3']}  refuse {row['refusals']}  held-out {row['heldout']}")
+              f"{'':10} t1 {row['tier1']}  t2 {row['tier2']}  t3 {row['tier3']}  refuse {row['refusals']}  held-out {row['heldout']}"
+              + (f"\n{'':10} model requests {row['model_calls']}" if row["model_calls"] is not None else "")
+              + (f"\n{'':10} CASES WITH NO REPLY FROM THE MODEL: {row['model_errors']}" if row["model_errors"] else ""))
     print()
     for check in checks:
         print(f"[{check.status:^11}] {check.name}: {check.detail}")

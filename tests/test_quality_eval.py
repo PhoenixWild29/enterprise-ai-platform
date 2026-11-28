@@ -130,8 +130,8 @@ def test_a_verdict_comes_from_what_actually_ran():
     assert qe.grade(case, rows, PASSED, [rows]).reason == "correct"
     assert qe.grade(case, rows, PASSED, [[], rows, rows]).reason == "correct"        # a repeat or an empty probe does not spoil the answer
     # Two statements with different rows and nothing to say which was cited: neither order is credited.
-    assert qe.grade(case, rows, PASSED, [other, rows]).reason == "cited rows from several different queries"
-    assert qe.grade(case, rows, PASSED, [rows, other]).reason == "cited rows from several different queries"
+    assert qe.grade(case, rows, PASSED, [other, rows]).reason == "ran several different queries"
+    assert qe.grade(case, rows, PASSED, [rows, other]).reason == "ran several different queries"
     # The Strands agent reports its result sets and cites row-N across them, so the cited statement is the answer.
     wide = [{"N": 1}, {"N": 2}]
 
@@ -142,6 +142,9 @@ def test_a_verdict_comes_from_what_actually_ran():
     assert qe.grade(case, rows, cited("row-1", "row-2"), [wide, rows]).reason == "wrong rows"      # ran the right query, answered from the wrong one
     assert qe.grade(case, rows, cited("row-2", "row-3"), [wide, rows]).reason == "cited rows from several different queries"
     assert qe.grade(case, rows, cited("row-9", "doc-1"), [wide, rows]).reason == "cited rows from several different queries"
+    again = PASSED | {"result_sets": [rows, wide, rows], "citations": [{"passage_id": "row-1"}, {"passage_id": "row-4"}]}
+    assert qe.grade(case, rows, again, [rows, wide, rows]).reason == "correct"                     # the same query run twice is one answer
+    assert qe.grade(case, rows, PASSED, [[]]).reason == "wrong rows" and qe.answer_rows(PASSED, [[], []]) == []
     assert qe.grade(case, rows, PASSED, [other]).reason == "wrong rows"
     assert qe.grade(case, rows, PASSED | {"execution_results": rows}, []).reason == "wrong rows"   # nothing ran, so nothing is credited
     assert qe.grade(case, rows, {"gate_status": "REFUSED"}, []).reason == "refused"
