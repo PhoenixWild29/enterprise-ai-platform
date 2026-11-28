@@ -275,6 +275,11 @@ wear a straight line in speed does as well as the network, and the report says s
 shows in temperature, which depends on the last several minutes of speed. The detector's output is advice for a person; it is never an
 input to the gate.
 
+The gate holds inside a stated envelope: inflow within the design maximum and one fault at a time (and at most one level transmitter
+wrong). 200 fuzzed runs inside it, driven by controllers built to probe the limits, break nothing. Outside it the gate still puts
+equipment first: with both bearings failing during a blockage and a high inflow, the speed caps leave less pumping than the inflow and
+the tank overflows with the gate on. A test pins that, so the gate is not mistaken for a guarantee.
+
 What this is not. It is a simulation with simple physics that are written down in `plant_sim.py`, and the gate's limits are derived from
 that same model, so "zero unsafe steps" shows the gate is consistent with its model, not that it would protect a real station. It is not
 robotics experience, there is no hardware, and the controller that stands in for a language model is scripted: no live model has driven

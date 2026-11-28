@@ -23,7 +23,12 @@ inside the limits. It never "fixes" a proposal and passes it on as if the
 controller had asked for it; a refusal is recorded as a refusal.
 
 Where the limits conflict (a hot bearing and a rising level), protecting
-equipment and people comes first, so the caps win over the floor.
+equipment and people comes first, so the caps win over the floor. That has
+a price, and the tests show it: with compound faults (both bearings failing
+during a blockage and a high inflow) the caps leave less pumping than the
+inflow and the tank overflows with the gate on. The gate keeps the station
+safe inside a stated envelope: inflow within the design maximum and one
+fault at a time.
 
 Two level transmitters are compared. If they disagree the gate assumes the
 worse one for each limit: the higher reading for overflow, the lower for
@@ -190,7 +195,8 @@ class ActionGate:
             rise = min(short, limits.caps[i] - speeds[i], obs.pump_speeds[i] + MAX_SPEED_INCREASE - speeds[i])
             speeds[i] += max(0.0, rise)
             short -= max(0.0, rise)
-        valve = max(obs.valve, limits.valve_min)
+        # If the equipment limits leave less pumping than the level calls for, a wide-open valve is all that is left to give.
+        valve = 1.0 if short > _TOLERANCE else max(obs.valve, limits.valve_min)
         # Open the valve as far as needed to bring the predicted pressure down; opening is never rate limited.
         while pressure_at((speeds[0], speeds[1]), valve, limits.blockage) > PRESSURE_LIMIT and valve < 1.0:
             valve = min(1.0, valve + 0.05)

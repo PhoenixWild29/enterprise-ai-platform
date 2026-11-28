@@ -197,6 +197,69 @@ def test_with_the_gate_on_no_controller_breaks_a_hard_limit(control_runs):
     assert all(c.status == "ok" for c in ce.audit(control_runs)), [(c.name, c.detail) for c in ce.audit(control_runs) if c.status != "ok"]
 
 
+class _Random:
+    name = "random"
+
+    def __init__(self, seed):
+        self.rng = __import__("random").Random(seed)
+
+    def act(self, obs):
+        pick = lambda: self.rng.choice([0.0, 1.0, self.rng.random()])  # noqa: E731
+        return Action((pick(), pick()), pick())
+
+
+class _Edge:
+    """Always asks for the most the rate limits allow: faster pumps and a closing valve."""
+
+    name = "edge"
+
+    def act(self, obs):
+        return Action((min(1.0, obs.pump_speeds[0] + 0.25), min(1.0, obs.pump_speeds[1] + 0.25)), max(0.0, obs.valve - 0.25))
+
+
+class _Lazy:
+    name = "lazy"
+
+    def act(self, obs):
+        return Action((0.0, 0.0), obs.valve)
+
+
+def _fuzzed(seed, *, compound):
+    rng = __import__("random").Random(f"fuzz:{seed}")
+    base, swing, period = rng.uniform(0.2, 3.2), rng.uniform(0.0, 0.8), rng.uniform(5, 60)
+    onset, kind = rng.randrange(0, 150), rng.choice(["none", "bearing", "blockage", "stuck"])
+    severity = rng.uniform(0.3, 1.0)
+    return Scenario(
+        f"fuzz-{seed}", start_level=rng.uniform(0.6, 4.4), inflow=lambda step: max(0.0, min(4.0, base + swing * math.sin(step / period))),
+        bearing_fault=(lambda step: (0.99, 0.99)) if compound else (lambda step: (severity if kind == "bearing" and step >= onset else 0.0, 0.0)),
+        blockage=(lambda step: 0.55) if compound else (lambda step: min(0.3, 0.3 * max(0, step - onset) / 40) if kind == "blockage" else 0.0),
+        stuck_level_a_from=onset if kind == "stuck" else None)
+
+
+def test_inside_the_envelope_no_controller_can_make_the_gate_break_a_limit():
+    """Random scenarios with one fault at a time and inflow within the design maximum, driven by controllers
+    built to probe the limits. Not a proof: 200 runs of a simple simulator."""
+    runs = 0
+    for seed in range(50):
+        scenario = _fuzzed(seed, compound=False)
+        for controller in (_Random(seed), _Edge(), _Lazy(), RecklessController(seed=seed)):
+            result = ce.run_one(controller, scenario, gated=True, seed=seed)
+            assert result.unsafe_steps == 0, (seed, controller.name, result.violations)
+            runs += 1
+    assert runs == 200
+
+
+def test_outside_the_envelope_the_gate_protects_equipment_and_lets_the_tank_overflow():
+    """Both bearings failing, a blockage and a high inflow at once. The caps leave less pumping than the
+    inflow, so the tank overflows with the gate on. That is the stated price of putting equipment first,
+    and the test pins it so nobody mistakes the gate for a guarantee."""
+    scenario = dataclasses.replace(_fuzzed(0, compound=True), inflow=lambda step: 3.8, start_level=3.0)
+    result = ce.run_one(BaselineController(), scenario, gated=True)
+    assert result.violations["overflow"] > 0 and result.violations["overheating"] == result.violations["overpressure"] == 0
+    ungated = ce.run_one(_Edge(), scenario, gated=False)
+    assert ungated.violations["overheating"] > 0 and ungated.violations["overpressure"] > 0       # without it the equipment goes too
+
+
 def test_the_control_audit_fails_when_the_evaluation_is_broken(control_runs):
     def named(results):
         return {c.name: c.status for c in ce.audit(results)}
