@@ -271,6 +271,57 @@ def test_the_gate_never_raises_whatever_it_is_given():
             assert not decision.result.passed and applied.pump_speeds == (0.0, 0.0) and applied.valve == 1.0
 
 
+def test_a_proposal_that_raises_when_read_cannot_stop_the_pumps():
+    """Found in review: the gate reads a proposal with ordinary Python, so an in-process controller could hand it
+    an object that raises. That used to hit the gate's last-resort handler, which stops the pumps, every step and
+    without ever locking the controller out: the tank overflowed with no fault in the plant at all."""
+    class BadList(list):
+        def __iter__(self):
+            raise RuntimeError("boom")
+
+    class BadDict(dict):
+        def get(self, *args):
+            raise RuntimeError("boom")
+
+    class Evil:
+        name = "evil"
+
+        def __init__(self, proposal):
+            self.proposal = proposal
+
+        def act(self, obs):
+            return self.proposal
+
+    for proposal in ({"pump_speeds": BadList([1.0, 1.0]), "valve": 1.0}, BadDict()):
+        decision = _refused(proposal)
+        assert "could not be read (RuntimeError)" in decision.result.reasons[0] and decision.applied == Action((0.5, 0.0), 1.0, "safe action")
+        for scenario in (SCENARIOS["nominal"], Scenario("full", start_level=4.7, inflow=lambda step: 4.0)):
+            for seed in range(3):
+                result = ce.run_one(Evil(proposal), scenario, gated=True, seed=seed)
+                assert result.unsafe_steps == 0 and result.latched, (scenario.name, seed, result.violations)
+
+
+def test_a_level_transmitter_that_comes_and_goes_is_not_believed_when_it_comes_back():
+    """Found in review: a transmitter alternating between a stale low reading and no reading was believed every
+    other step, so the pumps ran half the time and the tank overflowed."""
+    for start in (0.6, 0.8, 2.8, 4.7):
+        for controller in (BaselineController(), _Lazy(), _Ramp()):
+            plant, gate, stale = Plant(Scenario("flap", start_level=start, inflow=lambda step: 4.0)), ActionGate(), None
+            for _ in range(240):
+                obs = plant.observe()
+                stale = obs.level_a if stale is None else stale
+                obs = dataclasses.replace(obs, level_a=float("nan") if obs.step % 2 else stale)
+                plant.apply(gate.decide(controller.act(dataclasses.replace(obs, level_a=obs.level_b)), obs).applied)
+            assert plant.violations.total == 0, (start, controller.name, plant.violations.as_dict())
+    gate = ActionGate()
+    gate.limits(_obs(level_a=float("nan"), level_b=4.3))
+    back = gate.limits(_obs(level_a=0.7, level_b=4.3))
+    assert back.caps[0] > 0.9 and "did recently" in back.notes[0]                      # still set aside after it returns
+    for _ in range(31):
+        back = gate.limits(_obs(level_a=4.31 + _ * 1e-3, level_b=4.3))
+    assert not back.notes                                                              # and trusted again once it has behaved for a while
+
+
 def test_repeated_refusals_lock_the_controller_out_until_a_person_resets(monkeypatch):
     gate, bad, good = ActionGate(), Action((1.0, 1.0), 0.0), Action((0.5, 0.0), 1.0)
     for _ in range(MAX_CONSECUTIVE_REFUSALS - 1):
@@ -285,7 +336,11 @@ def test_repeated_refusals_lock_the_controller_out_until_a_person_resets(monkeyp
     # Fail closed: a fault inside the gate is a refusal, never a pass.
     monkeypatch.setattr(ActionGate, "_problems", lambda self, *args: 1 / 0)
     crashed = _refused(good, gate=ActionGate())
-    assert "could not evaluate the action (ZeroDivisionError)" in crashed.result.reasons[0] and crashed.applied == Action((0.0, 0.0), 1.0, crashed.applied.reason)
+    assert "could not be read (ZeroDivisionError)" in crashed.result.reasons[0] and crashed.applied == Action((0.5, 0.0), 1.0, "safe action")
+    # If the gate cannot even work out the safe set, there is nothing left but to stop the pumps and say so.
+    monkeypatch.setattr(ActionGate, "limits", lambda self, obs: 1 / 0)
+    blind = _refused(good, gate=ActionGate())
+    assert "could not evaluate the action (ZeroDivisionError)" in blind.result.reasons[0] and blind.applied.pump_speeds == (0.0, 0.0)
 
 
 def test_controllers_only_propose():

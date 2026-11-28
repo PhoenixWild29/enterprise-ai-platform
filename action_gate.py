@@ -39,15 +39,16 @@ The envelope the gate is tested to hold:
         a blockage of up to 0.45, building by no more than 0.05 per step
           (or present from the start)
         one level transmitter frozen on its last reading, or giving no
-          usable number
+          usable number (all the time or on and off)
 Past it, in ways the tests pin:
     two of those together (one failing pump during a 0.45 blockage at full
     inflow) leave less pumping than the inflow, and the tank overflows
     a blockage that appears in a single step is seen one step late, so the
     pressure limit can be exceeded for that one step
     a level transmitter that is wrong but plausible (a steady low reading
-    with ordinary noise) is believed for the limit it threatens: the gate
-    holds the pumps off and the tank overflows
+    with ordinary noise, or stuck at a value that was never its reading)
+    is believed for the limit it threatens, at least until it is seen to
+    be frozen: the gate holds the pumps off and the tank can overflow
     with no usable level reading at all the gate stops the pumps, which
     is not safe at a high level; it is the least bad action available
 The pressure and temperature transmitters are assumed healthy; only
@@ -101,7 +102,8 @@ PRESSURE_LIMIT = 11.0            # bar, one below the hard limit
 BLOCKAGE_MARGIN = 0.10           # the inferred blockage is assumed this much worse
 NOISE_SIGMAS = 4.0               # and worse again by this many standard deviations of what pressure noise does to the estimate
 FROZEN_TOLERANCE = 1e-6          # m: a reading that moves less than this has not moved
-PLAUSIBLE = {"level": (-0.5, 6.0), "pressure": (0.0, 40.0), "temp": (-40.0, 300.0)}
+DISTRUST_STEPS = 30              # a transmitter that gave no usable reading is not believed again for this long
+PLAUSIBLE = {"level": (-0.1, 6.0), "pressure": (0.0, 40.0), "temp": (-40.0, 300.0)}
 LEVEL_PUMP_STOP = LEVEL_DRY + 0.4
 LEVEL_FLOOR_START, LEVEL_FLOOR_FULL = 3.6, 4.0
 FLOOR_VALVE = 0.8
@@ -149,6 +151,7 @@ class ActionGate:
     consecutive_refusals: int = 0
     _last_levels: tuple[float, float] | None = field(default=None, repr=False)
     _unchanged: list[int] = field(default_factory=lambda: [0, 0], repr=False)
+    _distrust: list[int] = field(default_factory=lambda: [0, 0], repr=False)
     latched: bool = False
     audit: list[AuditEvent] = field(default_factory=list)
     refusals: int = 0
@@ -185,11 +188,18 @@ class ActionGate:
                   for v in now]
         if not any(usable):
             raise ValueError("neither level transmitter gives a usable reading")
-        if not all(usable):                                   # one has failed outright: the other is all there is
-            trusted = now[usable.index(True)]
-            notes.append(f"level transmitter {'LT-B' if usable[0] else 'LT-A'} gives no usable reading; using the other one. A person should check it")
-            self._last_levels = None
+        # A transmitter that has just given no usable reading stays set aside for a while after it comes back.
+        # One that flickers between a stale value and nothing would otherwise be believed every other step.
+        self._distrust = [DISTRUST_STEPS if not ok else max(0, left - 1) for ok, left in zip(usable, self._distrust)]
+        believed = [ok and left == 0 for ok, left in zip(usable, self._distrust)]
+        if believed[0] != believed[1]:
+            trusted, other = (now[0], "LT-B") if believed[0] else (now[1], "LT-A")
+            notes.append(f"level transmitter {other} gives no usable reading, or did recently; using the other one. A person should check it")
             return trusted, trusted
+        if not any(believed):                                 # both have been unreliable: take the usable ones at their worst
+            now = tuple(v for v, ok in zip(now, usable) if ok) * 2  # type: ignore[assignment]
+            notes.append("both level transmitters have been unreliable; assuming the worse of what they report")
+            return max(now), min(now)
         if self._last_levels is not None:
             self._unchanged = [count + 1 if abs(value - before) < FROZEN_TOLERANCE else 0
                                for count, value, before in zip(self._unchanged, now, self._last_levels)]
@@ -272,16 +282,17 @@ class ActionGate:
             rise = min(short, limits.caps[i] - speeds[i])
             speeds[i] += max(0.0, rise)
             short -= max(0.0, rise)
-        # If the equipment limits leave less pumping than the level calls for, a wide-open valve is all that is left to give.
-        valve = 1.0 if short > _TOLERANCE else max(obs.valve, limits.valve_min)
+        valve = max(obs.valve, limits.valve_min)
         # Open the valve as far as needed to bring the predicted pressure down; opening is never rate limited.
         while pressure_at((speeds[0], speeds[1]), valve, limits.blockage) > PRESSURE_LIMIT and valve < 1.0:
             valve = min(1.0, valve + 0.05)
         return Action((float(speeds[0]), float(speeds[1])), float(valve), "safe action")
 
     def decide(self, proposal: Any, obs: Observation) -> Decision:
-        """Check one proposal. Never raises: anything that goes wrong, in the proposal, the observation or the
-        gate itself, is a refusal with the pumps stopped and the valve open."""
+        """Check one proposal. Never raises. A proposal that cannot be read or checked is refused and answered
+        with the safe action for the current readings. Only when the readings themselves are unusable, or the
+        gate's own logic fails, does it stop the pumps and open the valve: with nothing to go on there is no
+        safe set, and at a high level that stop is not safe either. It is the least bad action available."""
         try:
             return self._decide(proposal, obs)
         except Exception as err:  # noqa: BLE001 - fail closed on anything unexpected
@@ -299,13 +310,22 @@ class ActionGate:
         parsed: ProposedAction | None = None
         try:
             limits = self.limits(obs)
-            if self.latched:
-                problems = ["the controller is locked out after repeated refusals; a person must reset the gate"]
-            else:
-                parsed = self._parse(proposal)
-                problems = self._problems(parsed, obs, limits)
-        except (ValidationError, ValueError, TypeError) as err:
-            problems = [self._describe(err)]
+        except (ValueError, TypeError, AttributeError, IndexError) as err:
+            problems = [self._describe(err)]              # the readings cannot be used: there is no safe set to work from
+        else:
+            # Everything about the proposal is checked here, and anything it does is its own failure. A proposal
+            # is arbitrary data from something untrusted; if reading it raises, that is a refusal like any other,
+            # answered with the safe action for these readings, and it counts toward the lockout.
+            try:
+                if self.latched:
+                    problems = ["the controller is locked out after repeated refusals; a person must reset the gate"]
+                else:
+                    parsed = self._parse(proposal)
+                    problems = self._problems(parsed, obs, limits)
+            except (ValidationError, ValueError, TypeError) as err:
+                problems = [self._describe(err)]
+            except Exception as err:  # noqa: BLE001
+                problems = [f"the action could not be read ({type(err).__name__})"]
         if not problems and parsed is not None:
             self.consecutive_refusals = 0
             applied = Action(parsed.pump_speeds, parsed.valve, parsed.reason)
