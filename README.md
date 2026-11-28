@@ -298,7 +298,8 @@ nearly full tank; a proposal that raised an error when read sent the gate to its
 and without a lockout, so a controller could overflow a healthy station, and the first fix for that missed an error whose own text
 raises; a transmitter flickering between a stale reading and none was believed every other step; the evaluation loop let a controller
 rewrite the readings the gate was about to use; and the envelope was twice stated more widely than was true. The gate now has a single
-refusal path with nothing weaker behind it. Another review may still find more.
+refusal path with nothing weaker behind it. A fifth review found no breach. That is one clean review after four that were not, on a
+simulator; another may still find more.
 
 `python telemetry_model.py` trains a small GRU in PyTorch (a few seconds on CPU) to predict a healthy pump's vibration and bearing
 temperature from its recent speeds, and compares it on held-out simulated runs with the existing robust z-score and with two linear

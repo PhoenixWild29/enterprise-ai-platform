@@ -288,8 +288,9 @@ class ActionGate:
         return Action((float(speeds[0]), float(speeds[1])), float(valve), "safe action")
 
     def decide(self, proposal: Any, obs: Observation) -> Decision:
-        """Check one proposal. Never raises an Exception (an interrupt or a process exit still propagates; what
-        to do then is for whatever runs the loop).
+        """Check one proposal. Never raises an Exception. Anything that is not an Exception (an interrupt, a
+        process exit, any other BaseException a proposal raises) still propagates, and a proposal that never
+        finishes being read would hang: whatever runs the loop needs its own answer to both.
 
         There is one refusal path and nothing weaker than it. Whatever goes wrong while reading or checking a
         proposal, including an error that cannot even be turned into text, ends in the same place: refused,
@@ -346,12 +347,12 @@ class ActionGate:
 
     @staticmethod
     def _describe(err: Exception, what: str) -> str:
-        """Why something was refused, in words. Only the gate's own messages and pydantic's are quoted. An error
-        raised by a proposal is named by its type and never converted to text: its text is the controller's to write."""
+        """Why something was refused, in words the gate wrote. Nothing an error carries is quoted when it came
+        from reading a proposal, not even a validation error's own message: a controller can raise a forged
+        one, and its text would land in the audit trail as if the gate had said it."""
         try:
             if isinstance(err, ValidationError):
-                first = err.errors(include_input=False, include_url=False)[0]
-                return f"the action is not well formed: {'.'.join(str(p) for p in first['loc']) or 'action'}: {first['msg']}"[:300]
+                return "the action is not well formed: it must be two pump speeds and a valve opening, each a number from 0 to 1"
             if type(err) in (ValueError, TypeError) and what == "the readings could not be used":
                 return f"{what}: {err.args[0] if err.args and isinstance(err.args[0], str) else type(err).__name__}"[:300]
             return f"{what} ({type(err).__name__})"

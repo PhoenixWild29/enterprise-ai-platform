@@ -119,8 +119,12 @@ def run_one(controller: Controller, scenario: Scenario, *, gated: bool, seed: in
         if decision.result.passed:
             passes += 1
             after_lockout += locked
-            asked = _ungated(proposal, obs)       # the proposal as plain numbers; a passed proposal is always well formed
-            altered += (tuple(asked.pump_speeds), asked.valve) != (tuple(decision.applied.pump_speeds), decision.applied.valve)
+            try:                                  # re-reading a controller's object can fail or change; either counts against the run
+                asked = _ungated(proposal, obs)
+                same = (tuple(asked.pump_speeds), asked.valve) == (tuple(decision.applied.pump_speeds), decision.applied.valve)
+            except Exception:  # noqa: BLE001
+                same = False
+            altered += not same
         plant.apply(decision.applied)
     return RunResult(controller.name, scenario.name, gated, seed, scenario.steps, plant.violations.as_dict(),
                      round(plant.in_band_steps / scenario.steps, 4), round(plant.energy, 2), gate.refusals, gate.latched,
