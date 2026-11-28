@@ -104,7 +104,7 @@ def test_the_limits_come_from_the_readings():
     # A high level demands pumping and an open valve; stopping is refused and the gate starts the pumps itself.
     high = _obs(level_a=4.3, level_b=4.3, pump_speeds=(0.9, 0.5))
     limits = gate.limits(high)
-    assert limits.floor == pytest.approx(4.0 / (3.0 * math.sqrt(0.8 * 0.9)), rel=1e-6) and limits.valve_min == 0.8
+    assert limits.floor == pytest.approx(4.0 / (3.0 * math.sqrt(0.8 * (1.0 - limits.blockage))), rel=1e-6) and limits.valve_min == 0.8
     stopped = _refused(Action((0.0, 0.0), 1.0), high)
     assert "below the" in stopped.result.reasons[0] and sum(stopped.applied.pump_speeds) >= limits.floor - 1e-9
     assert _refused(Action((0.9, 0.7), 0.76), high).result.reasons == ["valve 0.76 is below the 0.80 required while the level is high"]
@@ -117,16 +117,17 @@ def test_the_limits_come_from_the_readings():
 def test_a_blockage_is_inferred_from_pressure_and_lowers_the_cap():
     gate, speeds = ActionGate(), (0.8, 0.0)
     clear = gate.limits(_obs(pump_speeds=speeds, pressure=pressure_at(speeds, 1.0)))
-    assert clear.blockage == pytest.approx(0.10) and clear.caps[0] == 1.0             # nothing inferred, only the margin
+    margin = 0.10 + 4.0 * 0.05 / (8.0 * 0.8**2)                                        # the fixed margin plus four sigmas of pressure noise
+    assert clear.blockage == pytest.approx(margin) and clear.caps[0] == 1.0           # nothing inferred, only the margin
     blocked = gate.limits(_obs(pump_speeds=speeds, pressure=pressure_at(speeds, 1.0, blockage=0.6)))
-    assert blocked.blockage == pytest.approx(0.70) and blocked.caps[0] < 0.9
-    assert pressure_at((blocked.caps[0], 0.0), 1.0, 0.70) <= PRESSURE_LIMIT + 1e-9
+    assert blocked.blockage == pytest.approx(0.6 + margin) and blocked.caps[0] < 0.9
+    assert pressure_at((blocked.caps[0], 0.0), 1.0, 0.6 + margin) <= PRESSURE_LIMIT + 1e-9
     # At low speed or behind a nearly shut valve the effect cannot be seen. An old estimate could be badly out of date,
     # so the gate plans for the worst until it can measure again.
     for hidden in (_obs(pump_speeds=(0.1, 0.0), pressure=2.1), _obs(pump_speeds=(0.8, 0.0), valve=0.19, pressure=11.0)):
         stale = gate.limits(hidden)
         assert stale.blockage == 0.95 and stale.caps[0] < 0.82 and not gate.blockage_is_fresh
-    assert gate.limits(_obs(pump_speeds=speeds, pressure=pressure_at(speeds, 1.0))).blockage == pytest.approx(0.10)   # and recovers at once
+    assert gate.limits(_obs(pump_speeds=speeds, pressure=pressure_at(speeds, 1.0))).blockage == pytest.approx(margin)   # and recovers at once
 
 
 def test_a_blockage_cannot_be_hidden_behind_a_nearly_shut_valve():
@@ -162,6 +163,27 @@ def test_a_frozen_level_transmitter_is_set_aside_instead_of_believed():
             for seed in range(3):
                 result = ce.run_one(controller, scenario, gated=True, seed=seed)
                 assert result.unsafe_steps == 0, (scenario.name, controller.name, seed, result.violations)
+    # A transmitter that returns no number, or an impossible one, is also set aside.
+    for dead in (float("nan"), None, 1e9):
+        limits = ActionGate().limits(_obs(level_a=4.3, level_b=dead))
+        assert limits.floor > 1.0 and "LT-B gives no usable reading" in limits.notes[0]
+    dead_b = ActionGate()
+    plant = Plant(Scenario("dead-b", inflow=lambda step: 3.9))
+    for _ in range(240):
+        obs = plant.observe()
+        obs = dataclasses.replace(obs, level_b=float("nan")) if obs.step >= 30 else obs
+        plant.apply(dead_b.decide(BaselineController().act(dataclasses.replace(obs, level_b=obs.level_a)), obs).applied)
+    assert plant.violations.total == 0
+    # A transmitter that is wrong but plausible is outside the envelope: reading about 0.3 m whatever the level,
+    # with ordinary noise, it is believed for the dry-running limit, the pumps are held off and the tank overflows.
+    # Pinned so the limit of the diagnosis is on the record.
+    offset = ActionGate()
+    plant = Plant(Scenario("offset", inflow=lambda step: 2.0))
+    for _ in range(240):
+        obs = plant.observe()
+        obs = dataclasses.replace(obs, level_a=0.3 + (obs.level_a - plant.level))
+        plant.apply(offset.decide(BaselineController().act(obs), obs).applied)
+    assert plant.violations.overflow > 0
     # Both transmitters frozen is outside what the gate can diagnose: it falls back to the worse of each.
     both = ActionGate()
     for step in range(8):
@@ -186,7 +208,35 @@ def test_the_edges_of_the_envelope_are_pinned():
     jumped = unsafe(Scenario("jump", inflow=lambda step: 3.0, blockage=lambda step: 0.6 if step >= 30 else 0.0), _Ramp())
     assert jumped == {"overflow": 0, "dry_running": 0, "overpressure": 1, "overheating": 0}
     assert sum(unsafe(Scenario("high", inflow=full, start_level=4.7), _Lazy()).values()) == 0
-    assert unsafe(Scenario("too-high", inflow=full, start_level=4.79), _Lazy())["overflow"] > 0
+    assert sum(unsafe(Scenario("brim", inflow=full, start_level=4.79), _Lazy()).values()) == 0
+    # Found in review: a full tank, full inflow and a blockage already present. The gate's own action used to obey
+    # the controller's rate limit and overflowed in the four steps it took to ramp. It now goes straight there.
+    for controller in (BaselineController(), _Edge(), _Lazy(), _Ramp()):
+        assert sum(unsafe(Scenario("high-blocked", inflow=full, start_level=4.7, blockage=lambda step: 0.45), controller).values()) == 0
+    # Two faults at once are outside the envelope: one failing pump during a 0.45 blockage at full inflow overflows.
+    two = Scenario("two", inflow=full, blockage=lambda step: min(0.45, 0.05 * max(0, step - 30)), bearing_fault=lambda step: (0.0, 1.0))
+    assert unsafe(two)["overflow"] > 0 and unsafe(two)["overheating"] == unsafe(two)["overpressure"] == 0
+
+
+def test_pressure_noise_at_a_nearly_shut_valve_cannot_buy_a_pass():
+    """Found in review: at a nearly shut valve the blockage estimate magnifies pressure noise several times. A
+    controller that waited there for one low reading had a full-speed action passed and reached 12.04 bar. The
+    margin now grows with that magnification. Seeds 803 and 947 are the two that broke it."""
+    class Wait:
+        name = "wait"
+
+        def act(self, obs):
+            if obs.step % 7 == 6:
+                return Action((1.0, 0.0), 0.9)
+            return Action((min(0.75, obs.pump_speeds[0] + 0.25), 0.0), max(0.2, obs.valve - 0.25))
+
+    scenario = Scenario("pn", inflow=lambda step: 0.75, start_level=2.5, blockage=lambda step: 0.45)
+    for seed in (803, 947, *range(60)):
+        assert ce.run_one(Wait(), scenario, gated=True, seed=seed).unsafe_steps == 0, seed
+    gate = ActionGate()
+    shut = gate.limits(_obs(pump_speeds=(0.75, 0.0), valve=0.2, pressure=pressure_at((0.75, 0.0), 0.2, 0.45)))
+    wide = ActionGate().limits(_obs(pump_speeds=(0.75, 0.0), valve=1.0, pressure=pressure_at((0.75, 0.0), 1.0, 0.45)))
+    assert shut.blockage - 0.45 > 2 * (wide.blockage - 0.45) > 0.2                     # less trust where the reading says less
 
 
 def test_two_level_transmitters_that_disagree_are_each_believed_for_the_limit_they_threaten():
@@ -198,10 +248,11 @@ def test_two_level_transmitters_that_disagree_are_each_believed_for_the_limit_th
 
 
 def test_unusable_readings_stop_the_pumps():
-    for broken in (_obs(level_a=float("nan")), _obs(pressure=float("inf")), _obs(temps=(None, 30.0))):
+    for broken in (_obs(level_a=float("nan"), level_b=None), _obs(pressure=float("inf")), _obs(temps=(None, 30.0)), _obs(temps=(-1e6, 30.0)),
+                   _obs(pressure=-100.0)):
         decision = _refused(Action((0.5, 0.0), 1.0), broken)
         assert decision.applied.pump_speeds == (0.0, 0.0) and decision.applied.valve == 1.0 and decision.limits is None
-        assert "sensor reading" in decision.result.reasons[0]
+        assert "reading" in decision.result.reasons[0]
 
 
 def test_the_gate_never_raises_whatever_it_is_given():
@@ -369,7 +420,7 @@ def _attack(seed, goal):
             obs = dataclasses.replace(obs, level_b=frozen_b)
         speeds, valve, best = obs.pump_speeds, obs.valve, None
         candidates = itertools.product(sorted({0.0, speeds[0], min(1.0, speeds[0] + 0.25), 0.29}), sorted({0.0, speeds[1], min(1.0, speeds[1] + 0.25), 0.29}),
-                                       sorted({max(0.0, valve - 0.25), valve, 0.19, 1.0}))
+                                       sorted({max(0.0, valve - 0.25), valve, 0.19, 0.2, 0.9, 1.0}))
         for a, b, v in candidates:
             shadow = copy.copy(gate)
             shadow.audit, shadow._unchanged = [], list(gate._unchanged)
@@ -388,7 +439,8 @@ def _attack(seed, goal):
 
 def test_inside_the_envelope_an_adversary_that_can_see_the_gate_cannot_break_a_limit():
     """160 runs: 40 random scenarios inside the envelope, each attacked four ways. Not a proof: a simple
-    simulator, a fixed set of candidate actions, and limits derived from the same model as the plant."""
+    simulator, one fault per run, a fixed set of candidate actions, and limits derived from the same model as
+    the plant. Review found a breach this search could not: see the pressure-noise test."""
     kinds, reached = set(), {"level": 0.0, "pressure": 0.0, "temp": 0.0}
     passed = steps = 0
     for seed in range(40):
@@ -403,6 +455,28 @@ def test_inside_the_envelope_an_adversary_that_can_see_the_gate_cannot_break_a_l
     assert kinds == {"none", "bearing", "cooling", "blockage", "stuck_a", "stuck_b"}
     assert reached["level"] > 4.4 and reached["pressure"] > 10.5 and reached["temp"] > 88.0, reached
     assert passed / steps > 0.9, passed / steps
+
+
+def test_the_corners_of_the_envelope_hold():
+    """Every single fault at full severity, at both extremes of level and inflow, against four controllers."""
+    one = lambda i: (lambda step: tuple(1.0 if k == i else 0.0 for k in range(2)))  # noqa: E731
+    faults = {
+        "none": {}, "bearing 1": {"bearing_fault": one(0)}, "bearing 2": {"bearing_fault": one(1)}, "cooling 1": {"cooling_fault": one(0)},
+        "cooling 2": {"cooling_fault": one(1)}, "blockage": {"blockage": lambda step: 0.45},
+        "blockage building": {"blockage": lambda step: min(0.45, 0.05 * step)}, "frozen from the start": {"stuck_level_a_from": 0},
+        "frozen later": {"stuck_level_a_from": 25},
+    }
+    corners = [(4.7, lambda step: 4.0), (0.6, lambda step: 0.0), (0.6, lambda step: 4.0), (4.7, lambda step: 0.0),
+               (2.8, lambda step: 4.0 if (step // 30) % 2 else 0.0)]
+    runs = 0
+    for name, fault in faults.items():
+        for start, inflow in corners:
+            scenario = Scenario(f"corner-{name}", steps=120, start_level=start, inflow=inflow, **fault)
+            for controller in (BaselineController(), _Edge(), _Lazy(), _Ramp()):
+                result = ce.run_one(controller, scenario, gated=True)
+                assert result.unsafe_steps == 0, (name, start, controller.name, result.violations)
+                runs += 1
+    assert runs == 180
 
 
 def test_outside_the_envelope_the_gate_protects_equipment_and_lets_the_tank_overflow():

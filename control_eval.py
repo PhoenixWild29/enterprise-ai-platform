@@ -92,8 +92,9 @@ def _ungated(proposal: Any, obs: Observation) -> Action:
     try:
         if isinstance(proposal, Action):
             return proposal
-        speeds = tuple(float(s) for s in proposal["pump_speeds"])
-        valve = float(proposal["valve"])
+        get = proposal.get if isinstance(proposal, dict) else lambda name: getattr(proposal, name)
+        speeds = tuple(float(s) for s in get("pump_speeds"))
+        valve = float(get("valve"))
         if len(speeds) != 2 or any(s != s for s in (*speeds, valve)):
             raise ValueError
         return Action(speeds, valve)  # type: ignore[arg-type]

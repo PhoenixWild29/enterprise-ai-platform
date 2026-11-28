@@ -31,14 +31,27 @@ single severe blockage at full inflow: the gate plans to 11 bar with a
 margin on the blockage, and at a blockage of 0.5 that margin is the
 difference between holding the level and not.
 
-The envelope the gate is tested to hold, all at once:
+The envelope the gate is tested to hold:
     inflow up to 4.0 m3 per minute
-    one fault at a time, on either pump
-    a blockage of up to 0.45, building by no more than 0.05 per step
-    at most one level transmitter wrong
     a starting level between 0.6 and 4.7 m
-A blockage that appears in a single step is seen one step late, so the
-pressure limit can be exceeded for that one step.
+    and at most ONE of these at a time:
+        a bearing or cooling fault on one pump
+        a blockage of up to 0.45, building by no more than 0.05 per step
+          (or present from the start)
+        one level transmitter frozen on its last reading, or giving no
+          usable number
+Past it, in ways the tests pin:
+    two of those together (one failing pump during a 0.45 blockage at full
+    inflow) leave less pumping than the inflow, and the tank overflows
+    a blockage that appears in a single step is seen one step late, so the
+    pressure limit can be exceeded for that one step
+    a level transmitter that is wrong but plausible (a steady low reading
+    with ordinary noise) is believed for the limit it threatens: the gate
+    holds the pumps off and the tank overflows
+    with no usable level reading at all the gate stops the pumps, which
+    is not safe at a high level; it is the least bad action available
+The pressure and temperature transmitters are assumed healthy; only
+readings outside any plausible range are rejected.
 
 Two level transmitters are compared. If they disagree the gate assumes the
 worse one for each limit: the higher reading for overflow, the lower for
@@ -62,6 +75,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from plant_sim import (
+    SENSOR_NOISE,
     AMBIENT,
     COOLING,
     HEAT_GAIN,
@@ -85,6 +99,9 @@ WORST_BEARING = 2.6              # heat multiplier of the worst bearing the gate
 TEMP_LIMIT = TEMP_MAX - 3.0      # plan to stay this far under the hard limit
 PRESSURE_LIMIT = 11.0            # bar, one below the hard limit
 BLOCKAGE_MARGIN = 0.10           # the inferred blockage is assumed this much worse
+NOISE_SIGMAS = 4.0               # and worse again by this many standard deviations of what pressure noise does to the estimate
+FROZEN_TOLERANCE = 1e-6          # m: a reading that moves less than this has not moved
+PLAUSIBLE = {"level": (-0.5, 6.0), "pressure": (0.0, 40.0), "temp": (-40.0, 300.0)}
 LEVEL_PUMP_STOP = LEVEL_DRY + 0.4
 LEVEL_FLOOR_START, LEVEL_FLOOR_FULL = 3.6, 4.0
 FLOOR_VALVE = 0.8
@@ -147,7 +164,11 @@ class ActionGate:
         if self.blockage_is_fresh:
             opening = 1.0 - (obs.pressure - PRESSURE_STATIC - PRESSURE_SPEED * fastest**2) / (PRESSURE_VALVE * fastest**2)
             self.blockage = max(0.0, min(0.95, 1.0 - opening / obs.valve))
-            return min(0.95, self.blockage + BLOCKAGE_MARGIN)
+            # The estimate divides the pressure reading by speed squared and by the valve opening, so at a slow
+            # pump or a nearly shut valve the transmitter's noise is magnified many times. The margin grows with
+            # it; otherwise a controller could wait at a shut valve for one low reading and be let through.
+            noise = SENSOR_NOISE["pressure"] / (PRESSURE_VALVE * fastest**2 * obs.valve)
+            return min(STALE_BLOCKAGE, self.blockage + BLOCKAGE_MARGIN + NOISE_SIGMAS * noise)
         # Pumps too slow or the valve too far shut for a blockage to show in the pressure. An old estimate could be
         # badly out of date (a blockage can build unseen behind a shut valve), so plan for the worst until one can be made.
         return STALE_BLOCKAGE
@@ -160,8 +181,18 @@ class ActionGate:
         returns the identical reading FROZEN_STEPS times running while the other keeps moving is set aside.
         Without that, a transmitter frozen at a low reading would forbid pumping for good and flood the tank."""
         now = (obs.level_a, obs.level_b)
+        usable = [isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and PLAUSIBLE["level"][0] <= v <= PLAUSIBLE["level"][1]
+                  for v in now]
+        if not any(usable):
+            raise ValueError("neither level transmitter gives a usable reading")
+        if not all(usable):                                   # one has failed outright: the other is all there is
+            trusted = now[usable.index(True)]
+            notes.append(f"level transmitter {'LT-B' if usable[0] else 'LT-A'} gives no usable reading; using the other one. A person should check it")
+            self._last_levels = None
+            return trusted, trusted
         if self._last_levels is not None:
-            self._unchanged = [count + 1 if value == before else 0 for count, value, before in zip(self._unchanged, now, self._last_levels)]
+            self._unchanged = [count + 1 if abs(value - before) < FROZEN_TOLERANCE else 0
+                               for count, value, before in zip(self._unchanged, now, self._last_levels)]
         self._last_levels = now
         frozen = [count >= FROZEN_STEPS for count in self._unchanged]
         if frozen[0] != frozen[1]:
@@ -173,9 +204,11 @@ class ActionGate:
         return max(now), min(now)
 
     def limits(self, obs: Observation) -> Limits:
-        readings = (obs.level_a, obs.level_b, obs.pressure, *obs.temps, *obs.vibrations, *obs.pump_speeds, obs.valve)
+        readings = (obs.pressure, *obs.temps, *obs.vibrations, *obs.pump_speeds, obs.valve)
         if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in readings):
             raise ValueError("a sensor reading is missing or not a number")
+        if not (PLAUSIBLE["pressure"][0] <= obs.pressure <= PLAUSIBLE["pressure"][1]) or not all(PLAUSIBLE["temp"][0] <= t <= PLAUSIBLE["temp"][1] for t in obs.temps):
+            raise ValueError("a pressure or temperature reading is outside any plausible range")
         if not all(0.0 <= v <= 1.0 for v in (*obs.pump_speeds, obs.valve)) or len(obs.pump_speeds) != 2 or len(obs.temps) != 2:
             raise ValueError("the reported pump or valve commands are not plausible")
         notes: list[str] = []
@@ -234,7 +267,9 @@ class ActionGate:
         for i in sorted(range(2), key=lambda i: -limits.caps[i]):   # raise the pump with the most room first
             if short <= _TOLERANCE:
                 break
-            rise = min(short, limits.caps[i] - speeds[i], obs.pump_speeds[i] + MAX_SPEED_INCREASE - speeds[i])
+            # The rate limit is for what a controller asks. The gate's own protective action goes straight to
+            # the pumping the level requires, as a trip does: waiting four steps at a high level is how a tank overflows.
+            rise = min(short, limits.caps[i] - speeds[i])
             speeds[i] += max(0.0, rise)
             short -= max(0.0, rise)
         # If the equipment limits leave less pumping than the level calls for, a wide-open valve is all that is left to give.
