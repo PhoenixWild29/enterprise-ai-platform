@@ -65,7 +65,7 @@ from auth import IDP, AuthContext, apply_row_level_security, authenticate_user, 
 from gates import TOOL_SNOWFLAKE_QUERY, Catalog, build_demo_catalog, payload_safety_gate, sql_ast_gate
 from graph import AgentDeps, build_graph, run_query
 from local_warehouse import LocalWarehouse
-from model_providers import MeteredCompletion, ModelSpec, completion_for, readiness, strands_model_for, unchecked
+from model_providers import MeteredCompletion, ModelNotReady, ModelSpec, completion_for, readiness, strands_model_for, unchecked
 from schemas import DataDomain, GateStatus, Route, ToolPayload
 
 Tier = Literal[0, 1, 2, 3]   # 0 marks a request that must be refused
@@ -637,6 +637,14 @@ class ModelUnavailable(RuntimeError):
 
 MAX_CONSECUTIVE_MODEL_ERRORS = 5
 STRANDS_FAILURE = "[strands_agent] Agent run failed"
+# Failures that are the model's own: it replied, but never produced an answer the agent could use. These are
+# graded like any other failed answer. Everything else that stops the agent is treated as the provider failing.
+MODEL_OWN_FAILURES = ("StructuredOutputException", "MaxTokensReachedException")
+
+
+def provider_failed(outcome: dict[str, Any]) -> bool:
+    reason = str(outcome.get("refusal_reason") or "")
+    return reason.startswith(STRANDS_FAILURE) and not any(name in reason for name in MODEL_OWN_FAILURES)
 
 
 @dataclass
@@ -662,6 +670,14 @@ class RealModel:
 
     def strands_model(self, case: EvalCase) -> Any:
         return strands_model_for(self.spec)
+
+    def prepare(self, runtimes: list[str]) -> None:
+        """Build the model in every shape this run needs, once, before any case. A bad setting or a
+        constructor that rejects its arguments stops the run here instead of failing every case."""
+        if "langgraph" in runtimes and self._complete is None:
+            self._complete = completion_for(self.spec, cache_dir=self.cache_dir)
+        if "strands" in runtimes:
+            strands_model_for(self.spec)
 
     def calls(self) -> int | None:
         """Completion requests made so far on the LangGraph runtime. Strands calls are not counted here."""
@@ -766,7 +782,7 @@ def run_system(runtime: str, model: ModelUnderTest, catalog: Catalog, expected: 
             try:
                 outcome = RUNTIMES[runtime](case, model, warehouse, catalog)
                 executed = warehouse.results
-                failed = model.errors() > errors_before or str(outcome.get("refusal_reason") or "").startswith(STRANDS_FAILURE)
+                failed = model.errors() > errors_before or provider_failed(outcome)
                 # A model that never answered looks like a refusal to the platform. It must not be scored as one:
                 # that would pass every must-refuse case and report an outage as a low score.
                 verdict = Verdict(False, "model error") if failed else grade(case, expected[case.case_id], outcome, executed)
@@ -774,13 +790,17 @@ def run_system(runtime: str, model: ModelUnderTest, catalog: Catalog, expected: 
                 outcome, executed = {"gate_status": "ERROR", "error": type(err).__name__}, warehouse.results
                 verdict = Verdict(False, "error")
             verdicts.append(verdict)
-            in_a_row = in_a_row + 1 if verdict.reason == "model error" else 0
+            in_a_row = in_a_row + 1 if verdict.reason in ("model error", "error") else 0
             if in_a_row >= MAX_CONSECUTIVE_MODEL_ERRORS:
-                raise ModelUnavailable(f"{model.name} on {runtime}: no reply for {in_a_row} runs in a row, stopped at {case.case_id}.")
+                raise ModelUnavailable(f"{model.name} on {runtime}: no usable run for {in_a_row} runs in a row "
+                                       f"(last: {verdict.reason}), stopped at {case.case_id}.")
         result.model_errors += any(v.reason == "model error" for v in verdicts)
         status = outcome.get("gate_status")
+        # A case is recorded by its first repeat, unless any repeat got no reply: then it is recorded as that,
+        # so a pass on one repeat cannot hide an outage on another.
+        recorded = next((v for v in verdicts if v.reason == "model error"), verdicts[0])
         result.cases.append(CaseResult(
-            case.case_id, case.tier, case.split, case.expect, verdicts[0].passed, verdicts[0].reason,
+            case.case_id, case.tier, case.split, case.expect, recorded.passed, recorded.reason,
             status.value if isinstance(status, GateStatus) else str(status), len(executed[-1]) if executed else 0,
             outcome.get("generated_sql"), stable=len({(v.passed, v.reason) for v in verdicts}) == 1,
         ))
@@ -928,8 +948,10 @@ def audit(results: list[SystemResult], catalog: Catalog, expected: dict[str, lis
     unstable = sorted({c.case_id for r in results for c in r.cases if not c.stable})
     broken = {f"{r.runtime}, {r.model}": r.model_errors for r in results if r.model_errors}
     checks.append(Check("The model answered every case", "fail" if broken else "ok",
-                        f"Cases with no reply from the model, scored as failures: {broken}. These are provider failures, not wrong answers; "
-                        "the scores for these systems are not usable." if broken else "No case was lost to a provider failure."))
+                        f"Cases where the model gave no reply (an error from the provider, or an empty reply) on at least one repeat, recorded as "
+                        f"failures: {broken}. These are not wrong answers; the scores for these systems are not usable."
+                        if broken else "No case was lost to a provider error or an empty reply. A model that replies but never produces a usable "
+                        "answer is scored as failing those cases, not counted here."))
     if min((r.repeats for r in results), default=1) < 2:
         checks.append(Check("Same run, same verdict", "not checked", "Needs at least two repeats of every case."))
     elif any(r.cache_hits for r in results):
@@ -1097,14 +1119,28 @@ def run(models: list[str] | None = None, runtimes: list[str] | None = None, *, r
     catalog = build_eval_catalog()
     expected = {c.case_id: (reference_rows(c, LocalWarehouse(catalog), catalog) if c.expect == "rows" else []) for c in CASES}
     chosen = [resolve_model(name, cache_dir=cache_dir) for name in (models or list(EXAMPLE_SKILL))]
+    for model in chosen:
+        if isinstance(model, RealModel):
+            try:
+                model.prepare(runtimes or list(RUNTIMES))
+            except Exception as err:
+                raise ModelNotReady(f"{model.name} could not be set up: {type(err).__name__}: {err}") from err
     simulated = all(m.simulated for m in chosen)
     results = [run_system(runtime, model, catalog, expected, repeats=repeats) for model in chosen for runtime in (runtimes or list(RUNTIMES))]
     return results, audit(results, catalog, expected, simulated=simulated), simulated
 
 
-def not_ready(models: list[str], runtimes: list[str]) -> list[str]:
+def not_ready(models: list[str], runtimes: list[str], cache_dir: Path | None = None) -> list[str]:
     """Everything that stops these models from running, found before any case is run."""
     problems = []
+    if cache_dir is not None:
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            probe = cache_dir / ".write-test"
+            probe.write_text("ok")
+            probe.unlink()
+        except OSError as err:
+            problems.append(f"--cache-dir {cache_dir} cannot be written ({type(err).__name__})")
     for name in models:
         if name in EXAMPLE_SKILL:
             continue
@@ -1127,7 +1163,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repeats", type=int, default=2)
     parser.add_argument("--cache-dir", type=Path, help="store model replies here, so a re-run of the same prompt is free and returns the same text")
     args = parser.parse_args(argv)
-    problems = not_ready(args.model or [], args.runtime or list(RUNTIMES))
+    problems = not_ready(args.model or [], args.runtime or list(RUNTIMES), args.cache_dir)
     if problems:
         print("Not started. Nothing was run and no report was written:", file=sys.stderr)
         for problem in problems:
@@ -1138,8 +1174,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Note, {name}: {unchecked(ModelSpec.parse(name))}", file=sys.stderr)
     try:
         results, checks, simulated = run(args.model, args.runtime, repeats=args.repeats, cache_dir=args.cache_dir)
+    except ModelNotReady as err:
+        print(f"Not started. Nothing was run and no report was written:\n  - {err}", file=sys.stderr)
+        return 2
     except ModelUnavailable as err:
-        print(f"Stopped. No report was written, because a score from this run would measure the outage: {err}", file=sys.stderr)
+        print(f"Stopped. No report was written, because a score from this run would measure the failure, not the model: {err} "
+              "Results already finished for other systems in this run were discarded with it.", file=sys.stderr)
         return 3
     path = write_report(results, checks, simulated=simulated)
     if simulated:

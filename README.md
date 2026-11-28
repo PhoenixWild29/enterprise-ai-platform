@@ -199,9 +199,11 @@ The model is given the question, the schema and the platform's rules, never a re
 report, if a package or a key it can check is missing; what it cannot check (AWS credentials, a LiteLLM provider's key, whether a local
 server is up) is printed as a note. Another provider, including a locally hosted model, is added with `register`.
 
-A provider failure is never scored as an answer. A case the model did not reply to is marked "model error", counted in the report, and
-fails the audit; five in a row abandon the run with no report. Without this an outage would look like a model that refuses everything,
-and would pass every must-refuse case.
+A provider failure is never scored as an answer. A case where the model gave no reply (an error from the provider, or an empty reply)
+is marked "model error", counted in the report, and fails the audit; five unusable runs in a row abandon the whole run with no report.
+Without this an outage would look like a model that refuses everything, and would pass every must-refuse case. A model that does reply
+but never produces a usable answer (prose instead of SQL, or an answer cut off by its token cap) has failed those cases itself and is
+scored that way. A bad setting, or a cache directory that cannot be written, stops the run before the first case.
 
 Calls are retried with backoff when waiting could help (not for a spent budget or a rejected request) and counted on the LangGraph
 runtime. With `--cache-dir` a repeated prompt is answered from disk, so a re-run is free; the cache covers the LangGraph runtime only,

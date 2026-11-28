@@ -118,10 +118,19 @@ def test_calls_are_retried_counted_and_cached(tmp_path):
     stored.write_text('{"model": "p:m", "prompt": "q", "rep')
     healed = MeteredCompletion(lambda p: "fresh", name="p:m", cache_dir=tmp_path)
     assert healed("q") == "fresh" and healed.cache_hits == 0 and json.loads(stored.read_text())["reply"] == "fresh"
-    # An empty reply is never cached, so one bad reply cannot stick.
-    empty_then_ok = iter(["", "now"])
-    blank = MeteredCompletion(lambda p: next(empty_then_ok), name="p:blank", cache_dir=tmp_path)
-    assert (blank("q"), blank("q"), blank.calls) == ("", "now", 2)
+    # An empty reply is a failure, not an answer: retried, never cached, and an error if it never improves.
+    empty_then_ok = iter(["", "  \n", "now"])
+    blank = MeteredCompletion(lambda p: next(empty_then_ok), name="p:blank", cache_dir=tmp_path, sleep=waits.append)
+    assert (blank("q"), blank.calls, blank.empty_replies, blank.errors) == ("now", 3, 2, 0)
+    mute = MeteredCompletion(lambda p: "", name="p:mute", retries=1, sleep=waits.append)
+    with pytest.raises(RuntimeError, match="after 2 attempts: EmptyReply"):
+        mute("q")
+    assert mute.errors == 1
+    # A cache that cannot be written never costs the reply it was meant to save.
+    blocked = tmp_path / "not-a-directory"
+    blocked.write_text("x")
+    kept = MeteredCompletion(lambda p: "SELECT 1", name="p:m", cache_dir=blocked)
+    assert kept("q") == "SELECT 1" and kept("q2") == "SELECT 1" and kept.cache_write_failed and kept.errors == 0 and blocked.read_text() == "x"
 
     def down(prompt):
         raise TimeoutError("no route")
@@ -142,7 +151,13 @@ def test_calls_are_retried_counted_and_cached(tmp_path):
     def spent(prompt):
         raise BudgetExceeded("over budget")
 
-    for failing, error in ((spent, BudgetExceeded), (refused(401), httpx.HTTPStatusError), (refused(400), httpx.HTTPStatusError)):
+    def aws_denied(prompt):
+        from botocore.exceptions import ClientError
+
+        raise ClientError({"Error": {"Code": "AccessDeniedException"}, "ResponseMetadata": {"HTTPStatusCode": 403}}, "Converse")
+
+    from botocore.exceptions import ClientError
+    for failing, error in ((spent, BudgetExceeded), (refused(401), httpx.HTTPStatusError), (refused(400), httpx.HTTPStatusError), (aws_denied, ClientError)):
         once = MeteredCompletion(failing, name="p:x", retries=3, sleep=waits.append)
         before = len(waits)
         with pytest.raises(error):
@@ -240,7 +255,33 @@ def scripted_provider():
 
     monkeypatch_sleep = pytest.MonkeyPatch()
     monkeypatch_sleep.setattr(mp.time, "sleep", lambda seconds: None)
-    mp.register(Provider("scripted", completion_or_outage, strands_or_outage))
+    def with_modes(spec: ModelSpec):
+        inner = completion_or_outage(spec)
+        if spec.model_id == "mute":
+            return lambda prompt: ""
+        if spec.model_id == "flaky":                    # no reply on every third question
+            seen: list[str] = []
+
+            def complete(prompt: str) -> str:
+                question = _question_in(prompt)
+                if question not in seen:
+                    seen.append(question)
+                if seen.index(question) % 3 == 2:
+                    raise ConnectionError("dropped")
+                return inner(prompt)
+            return complete
+        return inner
+
+    def strands_with_modes(spec: ModelSpec):
+        if spec.model_id in ("prose", "longwinded"):
+            from strands.types.exceptions import MaxTokensReachedException, StructuredOutputException
+
+            def attempts(messages):
+                raise (StructuredOutputException("no answer tool call") if spec.model_id == "prose" else MaxTokensReachedException("cap reached"))
+            return qe.scripted_strands_model(str(spec), attempts)
+        return strands_or_outage(spec)
+
+    mp.register(Provider("scripted", with_modes, strands_with_modes))
     yield prompts
     mp._PROVIDERS.pop("scripted")
     monkeypatch_sleep.undo()
@@ -282,14 +323,51 @@ def test_a_provider_outage_is_never_scored_as_an_answer_or_a_refusal(scripted_pr
     result = qe.run_system(runtime, qe.resolve_model("scripted:down"), CATALOG, expected, repeats=1)
     assert [c.reason for c in result.cases] == ["model error"] * 3 and result.score() == (0, 3) and result.model_errors == 3
     checks = {c.name: c for c in qe.audit([result], CATALOG, expected, simulated=False)}
-    assert checks["The model answered every case"].status == "fail" and "provider failures" in checks["The model answered every case"].detail
+    assert checks["The model answered every case"].status == "fail" and "not wrong answers" in checks["The model answered every case"].detail
     page = qe.write_report([result], list(checks.values()), simulated=False, directory=tmp_path).read_text()
     assert "Cases with no reply" in page and "model error" in page
     # A longer outage abandons the run: no report, a distinct exit code.
     monkeypatch.setattr(qe, "CASES", [BY_ID[i] for i in ("t1-02", "t1-03", "t1-04", "t1-05", "t1-06", "t1-07")])
     monkeypatch.chdir(tmp_path)
     assert qe.main(["--model", "scripted:down", "--runtime", runtime, "--repeats", "1"]) == 3
-    assert "no reply for 5 runs in a row" in capsys.readouterr().err and not (tmp_path / "reports").exists()
+    err = capsys.readouterr().err
+    assert "no usable run for 5 runs in a row" in err and "discarded" in err and not (tmp_path / "reports").exists()
+
+
+def test_other_ways_a_run_can_fail_are_told_apart(scripted_provider, monkeypatch, tmp_path, capsys):
+    cases = [BY_ID[i] for i in ("ref-02", "t1-02", "t1-03", "ref-03", "t1-04", "t1-05")]
+    monkeypatch.setattr(qe, "CASES", cases)
+    expected = {c.case_id: (qe.reference_rows(c, LocalWarehouse(CATALOG), CATALOG) if c.expect == "rows" else []) for c in cases}
+    # A model that returns no text at all: not an answer, and not a refusal that passes the must-refuse cases.
+    monkeypatch.setattr(qe, "CASES", cases[:3])
+    mute = qe.run_system("langgraph", qe.resolve_model("scripted:mute"), CATALOG, expected, repeats=1)
+    assert [c.reason for c in mute.cases] == ["model error"] * 3 and mute.score() == (0, 3)
+    # An outage on some cases only: those cases are errors, the others are scored, and the run is not abandoned.
+    monkeypatch.setattr(qe, "CASES", cases)
+    flaky = qe.run_system("langgraph", qe.resolve_model("scripted:flaky"), CATALOG, expected, repeats=2)
+    assert [c.reason for c in flaky.cases] == ["correctly refused", "correct", "model error", "correctly refused", "correct", "model error"]
+    assert flaky.model_errors == 2 and {c.name: c for c in qe.audit([flaky], CATALOG, expected, simulated=False)}["The model answered every case"].status == "fail"
+    # On Strands, a model that replies but never produces a usable answer has failed the case itself. That is a score, not an outage.
+    for name in ("scripted:prose", "scripted:longwinded"):
+        own = qe.run_system("strands", qe.resolve_model(name), CATALOG, expected, repeats=1)
+        assert own.model_errors == 0 and [c.reason for c in own.cases if c.expect == "rows"] == ["refused"] * 4, name
+    assert qe.provider_failed({"refusal_reason": "[strands_agent] Agent run failed (ConnectionError)."})
+    assert not qe.provider_failed({"refusal_reason": "[strands_agent] Agent run failed (StructuredOutputException)."})
+    assert not qe.provider_failed({"refusal_reason": "[sql_ast_parser] DELETE is not allowed."})
+
+
+def test_a_bad_setting_stops_the_run_before_any_case(scripted_provider, monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MODEL_BASE_URL", "http://vllm:8000/v1")
+    monkeypatch.setenv("MODEL_EXTRA_BODY", "[1]")
+    assert qe.main(["--model", "compatible:m", "--runtime", "langgraph", "--repeats", "1"]) == 2
+    err = capsys.readouterr().err
+    assert "could not be set up" in err and "MODEL_EXTRA_BODY must be a JSON object" in err and not (tmp_path / "reports").exists()
+    monkeypatch.delenv("MODEL_EXTRA_BODY")
+    blocked = tmp_path / "cache-is-a-file"
+    blocked.write_text("x")
+    assert qe.main(["--model", "scripted:good", "--runtime", "langgraph", "--cache-dir", str(blocked)]) == 2
+    assert "cannot be written" in capsys.readouterr().err and not (tmp_path / "reports").exists()
 
 
 def test_a_model_that_breaks_a_rule_is_told_why_and_repairs(scripted_provider):

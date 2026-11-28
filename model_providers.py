@@ -144,12 +144,19 @@ def strands_model_for(spec: ModelSpec) -> Any:
 # ---------------------------------------------------------------------------
 
 
+class EmptyReply(RuntimeError):
+    """The provider answered with no text."""
+
+
 def _retryable(err: Exception) -> bool:
     """Retry what waiting can fix. A spent budget, a bad key or a malformed request will fail the same way again."""
     if type(err).__name__ == "BudgetExceeded":
         return False
-    status = getattr(getattr(err, "response", None), "status_code", None) or getattr(err, "status_code", None)
-    return not (isinstance(status, int) and 400 <= status < 500 and status != 429)
+    response = getattr(err, "response", None)
+    status = getattr(response, "status_code", None) or getattr(err, "status_code", None)
+    if isinstance(response, dict):                      # botocore puts the HTTP status inside a dict
+        status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+    return not (isinstance(status, int) and 400 <= status < 500 and status not in (408, 429))
 
 
 @dataclass
@@ -160,10 +167,13 @@ class MeteredCompletion:
       then re-raises
     - counts calls, and counts `errors`: prompts that got no reply at all, so
       a run can tell "the model answered badly" from "the model never answered"
-    - with `cache_dir`, stores each non-empty reply under a hash of the model
+    - treats an empty reply as a failure, not as an answer
+    - with `cache_dir`, stores each reply under a hash of the model
       name, its endpoint settings and the prompt, so a re-run of the same
       prompt costs nothing and returns the same text. An unreadable cache
-      file is treated as a miss. Delete the directory to force fresh replies.
+      file is treated as a miss, and a cache that cannot be written is
+      switched off for the run (`cache_write_failed`) without losing the
+      reply. Delete the directory to force fresh replies.
 
     Not thread-safe: an evaluation run calls it from one thread.
     """
@@ -178,6 +188,8 @@ class MeteredCompletion:
     cache_hits: int = 0
     failures: int = 0
     errors: int = 0
+    empty_replies: int = 0
+    cache_write_failed: bool = False
 
     def _path(self, prompt: str) -> Path | None:
         if self.cache_dir is None:
@@ -205,6 +217,10 @@ class MeteredCompletion:
             try:
                 self.calls += 1
                 reply = self.complete(prompt)
+                if not isinstance(reply, str) or not reply.strip():
+                    # No text at all is not an answer: usually a token cap spent before any content, or a filtered reply.
+                    self.empty_replies += 1
+                    raise EmptyReply(f"{self.name} returned an empty reply")
                 break
             except Exception as err:  # noqa: BLE001 - any provider error is counted, retried if that could help, then surfaced
                 last = err
@@ -217,11 +233,19 @@ class MeteredCompletion:
         else:
             self.errors += 1
             raise RuntimeError(f"{self.name} failed after {attempts} attempts: {type(last).__name__}") from last
-        if path is not None and reply:
-            path.parent.mkdir(parents=True, exist_ok=True)
+        if path is not None and not self.cache_write_failed:
             partial = path.with_suffix(".tmp")
-            partial.write_text(json.dumps({"model": self.name, "prompt": prompt, "reply": reply}))
-            partial.replace(path)                       # a half-written file is never left under the real name
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                partial.write_text(json.dumps({"model": self.name, "prompt": prompt, "reply": reply}))
+                partial.replace(path)                   # a half-written file is never left under the real name
+            except OSError:
+                # A cache that cannot be written must never cost the reply it was meant to save.
+                self.cache_write_failed = True
+                try:
+                    partial.unlink(missing_ok=True)
+                except OSError:
+                    pass
         return reply
 
 
