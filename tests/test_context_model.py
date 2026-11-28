@@ -172,7 +172,7 @@ def test_a_sensor_error_code_in_the_training_data_is_refused():
     for code in (9999.0, 65535.0, -999.0):
         poisoned = [dict(run, reading=list(run["reading"])) for run in healthy]
         poisoned[4]["reading"][77] = code
-        with pytest.raises(ValueError, match=r"training run 4 'reading' at step 77 is far from what the rest.*error code"):
+        with pytest.raises(ValueError, match=r"training run 4 'reading' at step 77 is \d+ times further.*error code"):
             ContextModel(driver="drive", targets=("reading",), window=6).fit(poisoned, held_out)
         check = [dict(run, reading=list(run["reading"])) for run in held_out]
         check[2]["reading"][5] = code
@@ -238,16 +238,79 @@ def test_ordinary_healthy_data_is_not_mistaken_for_error_codes():
         data = runs(reading)
         model = ContextModel(driver="drive", targets=("reading",), window=6).fit(data[:12], data[12:])
         assert model.weights, name
-    # Because it judges by the model's error, it also catches an error code that looks like a reading: a 0 where
-    # the model expects about 3.5.
+    # The limit, pinned: a wrong value within about a hundred times the usual noise of what the model expects
+    # (a 0 where it expects about 3.5, with noise of 0.05) is not noticed. It costs a little sensitivity, quietly.
     data = runs(lambda d: 2.0 + 3.0 * d + rng.gauss(0, 0.05))
     data[3]["reading"][40] = 0.0
-    with pytest.raises(ValueError, match="training run 3 'reading' at step 40"):
-        ContextModel(driver="drive", targets=("reading",), window=6).fit(data[:12], data[12:])
-    # The limit, pinned: a wrong value close to what the model expects is not noticed.
-    data[3]["reading"][40] = 2.0 + 3.0 * data[3]["drive"][40] + 0.3
     close = ContextModel(driver="drive", targets=("reading",), window=6).fit(data[:12], data[12:])
-    assert 0.03 < close.sigma["reading"] < 0.08
+    assert 0.03 < close.sigma["reading"] < 0.2
+
+
+def test_healthy_noise_with_heavy_tails_and_rare_spikes_is_not_refused():
+    """Found in review: the previous check refused a third of healthy data sets whose sensors spike now and
+    then, which is how real sensors behave."""
+    def noisy(rng, noise):
+        drive = _run(rng)["drive"]
+        return {"drive": drive, "reading": [2.0 + 3.0 * d + noise(rng) for d in drive]}
+
+    kinds = {
+        "student t, 3 degrees of freedom": lambda rng: 0.05 * rng.gauss(0, 1) / math.sqrt(sum(rng.gauss(0, 1) ** 2 for _ in range(3)) / 3),
+        "1% spikes at 10 times the noise": lambda rng: rng.gauss(0, 0.05) * (10 if rng.random() < 0.01 else 1),
+        "0.2% spikes at 20 times": lambda rng: rng.gauss(0, 0.05) * (20 if rng.random() < 0.002 else 1),
+    }
+    for name, noise in kinds.items():
+        refused = 0
+        for seed in range(25):
+            rng = random.Random(f"{name}:{seed}")
+            try:
+                ContextModel(driver="drive", targets=("reading",), window=6).fit([noisy(rng, noise) for _ in range(12)], [noisy(rng, noise) for _ in range(6)])
+            except ValueError:
+                refused += 1
+        assert refused == 0, (name, refused)
+
+
+def test_a_stuck_error_code_is_refused_up_to_the_stated_limit_and_the_limit_is_pinned():
+    """Found in review: a sensor stuck on its error code for 20 steps passed a check built for a single bad
+    reading, and the detector then found 0 of 20 faults while calling every run conclusive."""
+    rng = random.Random(17)
+    healthy, held_out, calibration = [_run(rng) for _ in range(12)], [_run(rng) for _ in range(6)], [_run(rng) for _ in range(40)]
+    faulty = [_run(rng, fault_from=60) for _ in range(20)]
+
+    def stuck(runs, index, steps, code):
+        out = [dict(run, reading=list(run["reading"])) for run in runs]
+        out[index]["reading"][10:10 + steps] = [code] * steps
+        return out
+
+    def new():
+        return ContextModel(driver="drive", targets=("reading",), window=6)
+
+    for steps in (1, 7, 20, 60):                                                       # up to 60 of 1,380 fitted readings: under one in twenty
+        for code in (9999.0, 12.0):
+            with pytest.raises(ValueError, match="training run 4 .*error code"):
+                new().fit(stuck(healthy, 4, steps, code), held_out)
+    for steps in (1, 7, 20):                                                           # 20 of 690 held-out readings
+        for code in (9999.0, 12.0):
+            with pytest.raises(ValueError, match="held-out run 2 .*error code"):
+                new().fit(healthy, stuck(held_out, 2, steps, code))
+    # In calibration data, against a clean fit.
+    model = new().fit(healthy, held_out)
+    for steps, code in ((3, 9999.0), (7, 12.0), (20, 12.0)):
+        with pytest.raises(ValueError, match="Calibration run 7 .*not healthy, or it holds an error code"):
+            model.calibrate(stuck(calibration, 7, steps, code))
+    assert sum(model.calibrate(calibration).first_alarm(run) is not None for run in faulty) == 20
+    # The stated limit: stuck on more than one reading in twenty, the code is fitted as if it were real. The
+    # detector then misses faults and says every run was conclusive. This is what "checking the healthy data is
+    # still somebody's job" means, and the test is here so the limit cannot be forgotten.
+    blind = new().fit(stuck(stuck(healthy, 4, 110, 9999.0), 5, 110, 9999.0), held_out).calibrate(calibration)
+    reports = [blind.scan(run) for run in faulty]
+    assert sum(r["first_alarm"] is not None for r in reports) < 20 and all(r["conclusive"] for r in reports if r["first_alarm"] is None)
+    assert blind.sigma["reading"] > 100 * model.sigma["reading"]
+    # A driver stuck on an error code would stretch the fitted range and switch off the out-of-range guard.
+    for steps in (1, 8, 40):
+        stretched = [dict(run, drive=list(run["drive"])) for run in healthy]
+        stretched[2]["drive"][40:40 + steps] = [9999.0] * steps
+        with pytest.raises(ValueError, match="training run 2 'drive' reads 9999 at step 40"):
+            new().fit(stretched, held_out)
 
 
 def test_the_detector_and_its_comparison_run_without_pytorch(monkeypatch):

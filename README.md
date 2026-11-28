@@ -324,11 +324,19 @@ It is built so that "no alarm" cannot be mistaken for "healthy". A missing or no
 step, because a dead sensor would otherwise score as healthy. Steps where the machine is driven outside the range the model was fitted
 on are reported as not assessed. A run too short to raise an alarm, or one with stretches that could not be judged, is reported as
 inconclusive, and asking it for a plain yes or no raises instead of answering "no". Healthy readings that include a sensor's error
-code (a 9999 among values near 3) are refused when fitting and when calibrating, because one of them is enough to blind the detector.
+code (a 9999 among values near 3, once or stuck for a while) are refused when fitting and when calibrating, because that is enough to
+blind the detector.
 
-It still relies on the data being what it is said to be in three ways: a wrong value that happens to sit close to what the model
-expects is not noticed; the first eleven readings of a run can never be judged, because the
-model needs that much history; and a reading that runs low is not treated as a fault.
+It still relies on the healthy data being what it is said to be, and checking that data is still somebody's job:
+
+- An error code repeated on more than about one reading in twenty of the healthy data is not recognised as one. It is fitted as if it
+  were real, and the detector can then miss every fault without saying so. A test pins this.
+- A wrong value within about a hundred times the usual noise of what the model expects is not noticed.
+- The first eleven readings of a run can never be judged, because the model needs that much history.
+- A reading that runs low is not treated as a fault.
+
+In the other direction, a genuine reading that is both rare (under one in twenty) and more than about a hundred times the usual noise
+from the model is refused as an error code. Ordinary rare spikes, a few dozen times the noise, are not.
 
 Two limits on "better". The simulator's physics are close to linear because they were written that way; on real pump data the network
 might earn its place, and this comparison is how to find out. And `ContextModel` is not wired into the `flag_anomalies` tool: the
