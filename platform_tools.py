@@ -14,7 +14,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any
 
-from anomaly import robust_z_anomalies
+from anomaly import baseline_scan, robust_z_anomalies
 from auth import AuthContext, apply_row_level_security, authorize_sql
 from gates import (
     GATE_PAYLOAD,
@@ -36,6 +36,7 @@ logger = logging.getLogger("platform.tools")
 MAX_ROWS_SHOWN = 20
 MAX_ANOMALIES_CITED = 6
 MAX_SENSORS_LISTED = 10
+MAX_MACHINES_LISTED = 3
 # Evidence ids the tools mint themselves. A corpus passage may not use one.
 _RESERVED_EVIDENCE_ID = re.compile(r"^(?:row-\d+|anomaly-scan-\d+)$")
 REFUSED = "REFUSED"
@@ -192,19 +193,32 @@ class PlatformTools:
 
     def flag_anomalies(self) -> str:
         """Run classical anomaly detection over the sensor readings already
-        fetched in this request. The result is evidence that can be cited."""
+        fetched in this request. The result is evidence that can be cited.
+
+        Readings of a machine the service holds a healthy baseline for are judged
+        against that baseline, given what was driving the machine. Everything else
+        gets the per-sensor z-score. The caller does not choose between them."""
         ledger = self._ledger
         readings = [r for r in ledger.rows if "VALUE" in r]
         if not readings:
             return "No sensor readings have been fetched yet. Run a telemetry query first."
-        report = robust_z_anomalies(readings)
+        machines, rest = baseline_scan(readings, self._deps.baselines) if self._deps.baselines else ([], readings)
+        report = robust_z_anomalies(rest)
+        if machines:
+            report["baseline"] = {
+                "method": "readings against the machine's healthy baseline, given the recent history of its driving sensor",
+                "machines_count": len(machines),
+                "alarm_count": sum(m["status"] == "alarm" for m in machines),
+                "machines": sorted(machines, key=lambda m: m["status"] != "alarm")[:MAX_MACHINES_LISTED],
+            }
         report["anomaly_count"] = len(report["anomalies"])
         report["anomalies"] = report["anomalies"][:MAX_ANOMALIES_CITED]  # keep the evidence passage small enough to release whole
         report["sensors_not_assessed_count"] = len(report["sensors_not_assessed"])
         report["sensors_not_assessed"] = report["sensors_not_assessed"][:MAX_SENSORS_LISTED]
         scan_id = f"anomaly-scan-{sum(p.passage_id.startswith('anomaly-scan-') for p in ledger.passages) + 1}"
-        passage = Passage(passage_id=scan_id, source="analysis://robust-z", text=json.dumps(report, sort_keys=True, default=str), score=1.0)
+        passage = Passage(passage_id=scan_id, source="analysis://anomaly-scan", text=json.dumps(report, sort_keys=True, default=str), score=1.0)
         ledger.add_passages([passage])
-        ledger.record("flag_anomalies", "tool_call", f"{report['anomaly_count']} anomalous reading(s)", GateStatus.PASSED,
-                      readings_scanned=report["readings_scanned"])
+        alarms = sum(m["status"] == "alarm" for m in machines)
+        ledger.record("flag_anomalies", "tool_call", f"{report['anomaly_count']} anomalous reading(s), {alarms} baseline alarm(s)", GateStatus.PASSED,
+                      readings_scanned=len(readings), machines_with_baseline=len(machines), baseline_alarms=alarms)
         return f'<passage id="{scan_id}">{as_data(passage.text)}</passage>'

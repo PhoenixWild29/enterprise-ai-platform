@@ -57,7 +57,8 @@ output node. A citation failure on the user path pauses for human review.
 | `memory.py` | Governed memory: scopes, write policy, review of shared memory, retention |
 | `mcp_server.py` | MCP server exposing the gated tools with bearer-token authentication |
 | `telemetry.py` | OpenTelemetry export of the audit trail |
-| `anomaly.py` | Anomaly detection for sensor readings: a robust z-score, and a context model (least squares on the recent history of what drives a machine) in pure Python |
+| `anomaly.py` | Anomaly detection for sensor readings: a robust z-score, a context model (least squares on the recent history of what drives a machine) in pure Python, and per-machine baselines that apply it to telemetry rows |
+| `fit_baselines.py` | Fits the demo baseline for the simulated pump and checks it on runs it never saw |
 | `graph_mail.py` | Mailbox search tools over Microsoft Graph: server-side filters, sequential paging with a caller-bound cursor, counting in code, one message read on request |
 | `quality_eval.py` | Text-to-SQL quality evaluation: 40 questions with known answers and 6 requests that must be refused, a code grader that compares rows, both runtimes, and an audit of the evaluation itself |
 | `model_providers.py` | One name for a model on any provider (Anthropic, Bedrock, OpenAI-compatible, Ollama, LiteLLM), with readiness checks, retries and a reply cache |
@@ -104,6 +105,7 @@ curl -s -X POST localhost:8000/v1/query -H "authorization: Bearer $TOKEN" \
 | `WAREHOUSE_BACKEND` | `simulated` (default), `snowflake` | `snowflake` needs `pip install snowflake-connector-python`, `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_WAREHOUSE`; optional `SNOWFLAKE_DATABASE` |
 | `RETRIEVER_BACKEND` | `keyword` (default), `vector`, `hybrid`, `snowflake` | `vector`, `hybrid`: `CORPUS_PATH` (JSONL). `snowflake`: `PASSAGES_TABLE`, `SNOWFLAKE_CONNECTION_NAME` |
 | `CATALOG_PATH` | file path | Catalog JSON from `python snowflake_backend.py export-catalog --overlay governance.json --out catalog.json` |
+| `BASELINES_PATH` | file path | Healthy baselines for `flag_anomalies`, written by a job like `fit_baselines.py`. Unset: every reading gets the z-score. Set but unreadable: the service does not start |
 | `SYNTHESIS_MODE` | `extractive` (default), `abstractive` | Extractive releases only verbatim source text. Abstractive releases model-written claims after a literal check and a verifier-model check; failures go to human review |
 | `AGENTCORE_OBO_PROVIDER`, `AGENTCORE_M2M_PROVIDER`, `AGENTCORE_MEMORY_ID` | names and id | AgentCore credential providers and memory, for `IDENTITY_PROVIDER=agentcore` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | URL | Where to export traces; nothing is exported when unset |
@@ -340,9 +342,36 @@ It still relies on the healthy data being what it is said to be, and checking th
 - A reading that runs low is not treated as a fault.
 
 Two limits on "better". The simulator's physics are close to linear because they were written that way; on real pump data the network
-might earn its place, and this comparison is how to find out. And `ContextModel` is not wired into the `flag_anomalies` tool: the
-warehouse telemetry in this prototype has no column for what drives each sensor, and a context model without context is the z-score
-again. The detector's output is advice for a person; it is never an input to the gate.
+might earn its place, and this comparison is how to find out. And the detector's output is advice for a person; it is never an input
+to the gate.
+
+**In the `flag_anomalies` tool.** What drives a machine is one more sensor in the telemetry table: a pump's speed is a `SENSOR_ID`
+like its vibration. A baseline (`anomaly.Baseline`) names one machine's driving sensor and target sensors, the sampling interval, and
+where its healthy history came from, and carries a `ContextModel` fitted on that history. The service loads baselines at startup from
+`BASELINES_PATH`, and a file it cannot read whole stops it from starting. `flag_anomalies` then judges the fetched readings of any
+machine that has a baseline against it, and gives every other reading the z-score. The language model takes no part in that choice:
+the tool has no arguments.
+
+Each machine gets one of four statuses, and only the first two are verdicts:
+
+| Status | Meaning |
+|---|---|
+| `alarm` | A target sensor ran above its healthy baseline for three readings in a row. The report names the sensor and the time |
+| `no alarm` | One unbroken run at the baseline's sampling interval, judged throughout after warm-up, and nothing ran high |
+| `inconclusive` | No alarm, but part of the readings could not be judged: a gap, a reading the historian flagged, a run too short |
+| `not assessed` | Nothing could be judged: the driving sensor was not fetched, a value is outside its declared range, times are unreadable. Those rows still get the z-score |
+
+`fit_baselines.py` fits the one baseline in the repository, `baselines/pump_station_sim.json`, for pump P-201 of the simulated station
+(speed ST-201, vibration VT-201, bearing temperature TT-201, one reading a minute). Judged through the tool's own code on simulated
+runs it never saw, it raises 0 false alarms in 100 healthy runs and finds 100 of 100 bearing faults and 100 of 100 cooling faults.
+It is not loaded by default, and its source line, repeated in every report, says it is simulated. Limits to know:
+
+- No baseline exists for real equipment. Fitting one needs that machine's healthy history, and that is an offline job nobody has run.
+- A reading the historian did not mark `GOOD` cuts the run in two, and each piece starts with eleven readings that cannot be judged.
+  On data with frequent flags most verdicts will be `inconclusive`. That is deliberate, and it may prove too strict to be useful.
+- The agent has to fetch a machine's sensors together, unaggregated, with `EQUIPMENT_ID`, `SENSOR_ID`, `READING_TS` and `VALUE` under
+  those names. A query cut short by its `LIMIT` is judged only as far as it goes.
+- No live model has been asked to do that. The path is tested with a scripted one.
 
 What this is not. It is a simulation with simple physics that are written down in `plant_sim.py`, and the gate's limits are derived from
 that same model, so "zero unsafe steps" shows the gate is consistent with its model, not that it would protect a real station. It is not
@@ -364,7 +393,8 @@ the plant. The detector results are about this simulator's faults, which were wr
 | Quality evaluation | The warehouse, grader, audit and report are tested: every planted wrong query must grade as wrong, and the audit is tested against planted faults in the labels, the data, the prompts and the split. It has only been run with scripted stand-in models and invented questions on DuckDB; no real model has been scored, so it has not yet answered the single-agent versus supervisor question |
 | Model providers | Naming, readiness checks, retries, caching and the path through both runtimes are tested with a plugged-in scripted provider; the OpenAI-compatible request is tested against a fake server. No provider has been called live, and the Strands model classes for Anthropic, OpenAI and LiteLLM have not been constructed here because those packages are not installed |
 | Phase 4: plant, action gate, controllers | Tested in CI: each limit, each kind of malformed action and observation, sensor disagreement and a frozen transmitter, lockout, fail-closed on an internal error, the scenario matrix with the gate on and off, every corner of the stated envelope, a white-box adversarial search inside it, a regression test for each breach found in review, and pinned failures just outside it. Four reviews each found breaches inside what was then claimed, so treat "holds" as "no counterexample found yet". Simulation only; the limits come from the simulator's own model. No live model has driven the plant |
-| Phase 4: detector and its comparison | `anomaly.ContextModel` is tested on its own without PyTorch, and scored in CI against the network on simulated runs (CPU, a few seconds). The comparison is like for like and its conclusion is that the linear model matches the network. Simulated faults only. Not wired into `flag_anomalies` |
+| Phase 4: detector and its comparison | `anomaly.ContextModel` is tested on its own without PyTorch, and scored in CI against the network on simulated runs (CPU, a few seconds). The comparison is like for like and its conclusion is that the linear model matches the network. Simulated faults only |
+| Detector in the `flag_anomalies` tool | Tested through the tool and through the Strands agent with a scripted model: faults alarm, healthy runs do not, and gaps, flagged readings, wrong spacing, error codes and a missing driving sensor are never reported as healthy. The only baseline is fitted on the simulator; none exists for real equipment, and no live model has used the tool |
 | Terraform | Written from the AWS provider documentation. Never validated, planned or applied. IAM action names and resource ARNs for AgentCore Identity are unverified |
 | Entra provider | RS256 validation tested with a generated key pair; the JWKS download and MSAL calls are faked. Not yet run against a real tenant |
 | Model-backed agents and LLM judge | Logic tested with scripted completions. Not yet run against a live model. The API runtime, the judge and the quality evaluation now build every non-Bedrock model through `model_providers.py`; the separate Anthropic client, which sent a temperature the current API rejects, is gone |

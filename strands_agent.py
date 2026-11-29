@@ -59,7 +59,9 @@ You can only learn facts through your tools:
   "The last N days" means the N times 24 hours before now: column >= DATEADD(day, -N, CURRENT_TIMESTAMP()).
   The SELECT list may contain only columns, *, COUNT/SUM/AVG/MIN/MAX of a column, ROUND of those and DATE_TRUNC
   of a column. Name an output only as the column itself or function_column (avg_value, max_value; COUNT(*) AS n); every computed output needs such a name. GROUP BY columns or positions only.
-- flag_anomalies: statistical anomaly detection over sensor readings you already fetched.
+- flag_anomalies: statistical anomaly detection over sensor readings you already fetched. To have a machine judged
+  against its healthy baseline, fetch EQUIPMENT_ID, SENSOR_ID, READING_TS, VALUE and QUALITY_FLAG for all its sensors, unaggregated
+  and under those names. If the result says a sensor is missing, fetch it and run the tool again.
 - remember_preference: store a preference the user states about how they like to work.
 
 If a tool replies REFUSED, read the reason. Fix the query if the reason is fixable; otherwise stop.
@@ -122,7 +124,7 @@ def build_tools(tools: PlatformTools, ledger: RunLedger, memory: MemoryService |
 
     @tool
     def flag_anomalies() -> str:
-        """Run statistical anomaly detection over the sensor readings already fetched by run_sql in this request."""
+        """Run statistical anomaly detection over the sensor readings already fetched by run_sql in this request. A machine with a healthy baseline is judged against it when its rows carry EQUIPMENT_ID, SENSOR_ID, READING_TS and VALUE."""
         return tools.flag_anomalies()
 
     built = [search_manuals, find_tables, run_sql, flag_anomalies]

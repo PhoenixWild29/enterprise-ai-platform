@@ -20,15 +20,23 @@ from a neural network given the same history (telemetry_model.py runs that
 comparison). It is pure
 Python: nothing to install and nothing to train beyond one least-squares fit.
 
-It is not wired into the flag_anomalies tool. The warehouse telemetry in
-this prototype has no column for what drives each sensor, and a context
-model without context is the z-score again.
+The flag_anomalies tool uses both. A machine's driving signal is just another
+sensor in the telemetry table (a pump's speed is one more SENSOR_ID), so a
+Baseline names the driving sensor and the target sensors of one machine and
+carries a ContextModel fitted on that machine's healthy history. Readings of
+a machine with a baseline are judged against it by `baseline_scan`; every
+other reading gets the z-score. Which detector judges a reading is decided
+by the baselines the service was started with, never by the language model.
 """
 
+import json
 import numbers
 import statistics
 from collections import defaultdict
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 ROBUST_Z_THRESHOLD = 3.5  # Iglewicz and Hoaglin's recommended cut-off for the modified z-score
@@ -337,6 +345,49 @@ class ContextModel:
                 "warm_up_steps": min(self.window - 1, len(scores)),
                 "conclusive": alarm is not None or (could_alarm and not unjudged), "note": " ".join(notes)}
 
+    def by_target(self, run: Series, step: int) -> dict[str, float]:
+        """Each target's own score at one judged step, so an alarm can say which sensor raised it."""
+        run = self._checked(run, "scored")
+        history = run[self.driver][step - self.window + 1:step + 1]
+        if step < self.window - 1 or len(history) != self.window or not self._assessable(history):
+            raise ValueError(f"Step {step} was not judged.")
+        row = self._features(history)
+        return {name: (run[name][step] - sum(w * f for w, f in zip(self.weights[name], row))) / self.sigma[name] for name in self.targets}
+
+    # -- saving and loading ------------------------------------------------------------
+
+    def to_dict(self) -> dict[str, Any]:
+        """A fitted and calibrated model as plain values, for a file an offline job writes and the service loads."""
+        if not self.weights or self.threshold is None or self.driver_range is None:
+            raise ValueError("Only a fitted and calibrated model can be saved.")
+        return {"driver": self.driver, "targets": list(self.targets), "window": self.window, "consecutive": self.consecutive,
+                "limits": {name: list(bounds) for name, bounds in self.limits.items()},
+                "weights": {name: list(values) for name, values in self.weights.items()}, "sigma": dict(self.sigma),
+                "threshold": self.threshold, "driver_range": list(self.driver_range), "calibrated_on": self.calibrated_on}
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "ContextModel":
+        """The model `to_dict` wrote. Anything missing, misshapen or not a finite number is refused: a detector
+        loaded half-right would stay quiet, and quiet is what a healthy machine looks like."""
+        def finite(value: Any) -> bool:
+            return isinstance(value, numbers.Real) and not isinstance(value, bool) and _number(value) is not None
+
+        try:
+            limits = {str(name): (bounds[0], bounds[1]) for name, bounds in data["limits"].items() if len(bounds) == 2}
+            model = cls(driver=data["driver"], targets=tuple(data["targets"]), window=data["window"], consecutive=data["consecutive"], limits=limits)
+            weights, sigma, low, high = data["weights"], data["sigma"], *data["driver_range"]
+            shaped = all(isinstance(weights.get(name), list) and len(weights[name]) == 2 * model.window + 1 and all(map(finite, weights[name]))
+                         and finite(sigma.get(name)) and sigma[name] > 0 for name in model.targets)
+            counted = isinstance(data["calibrated_on"], int) and not isinstance(data["calibrated_on"], bool) and data["calibrated_on"] >= 1
+            if not (shaped and finite(data["threshold"]) and finite(low) and finite(high) and low < high and counted):
+                raise ValueError("a weight, spread, threshold or range is missing or not a finite number")
+        except (KeyError, TypeError, IndexError, AttributeError, ValueError) as err:
+            raise ValueError(f"Not a saved context model: {err}") from None
+        model.weights = {name: [float(v) for v in weights[name]] for name in model.targets}
+        model.sigma = {name: float(sigma[name]) for name in model.targets}
+        model.threshold, model.driver_range, model.calibrated_on = float(data["threshold"]), (float(low), float(high)), data["calibrated_on"]
+        return model
+
     def first_alarm(self, run: Series) -> int | None:
         """The step of the first alarm, or None for a run that was judged throughout after warm-up and stayed quiet. If there
         was no alarm and part of the run could not be judged, that is not a clean bill of health, so this
@@ -345,3 +396,187 @@ class ContextModel:
         if not report["conclusive"]:
             raise ValueError(f"No alarm, but the run was not fully judged. {report['note']}")
         return report["first_alarm"]
+
+
+# ---------------------------------------------------------------------------
+# Baselines: a context model for one machine, applied to rows from the telemetry table
+# ---------------------------------------------------------------------------
+
+GOOD_QUALITY = "GOOD"
+SPACING_TOLERANCE = 0.1   # share of the sampling interval two readings may be off by and still be consecutive
+MAX_NOTE = 240
+
+
+@dataclass(frozen=True)
+class Baseline:
+    """One machine's healthy behaviour: a fitted and calibrated ContextModel whose signals are named by sensor id.
+
+    `interval_seconds` is the sampling interval the model was fitted at. The model reads "the last 12 speeds",
+    so readings at any other spacing are a different question and are not judged. `source` says where the
+    healthy history came from and is repeated in every report, because a baseline is only as good as that."""
+
+    equipment_id: str
+    interval_seconds: float
+    model: ContextModel
+    source: str
+
+    def __post_init__(self) -> None:
+        spaced = isinstance(self.interval_seconds, numbers.Real) and not isinstance(self.interval_seconds, bool) and _number(self.interval_seconds) and self.interval_seconds > 0
+        named = all(isinstance(v, str) and v.strip() for v in (self.equipment_id, self.source))
+        if not (spaced and named and isinstance(self.model, ContextModel) and self.model.weights and self.model.threshold is not None):
+            raise ValueError("A baseline needs an equipment id, where its healthy data came from, a sampling interval in seconds above zero, "
+                             "and a fitted and calibrated model.")
+
+    @property
+    def sensors(self) -> tuple[str, ...]:
+        return (self.model.driver, *self.model.targets)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"equipment_id": self.equipment_id, "interval_seconds": self.interval_seconds, "source": self.source, "model": self.model.to_dict()}
+
+
+def save_baselines(baselines: list[Baseline], path: str | Path) -> None:
+    Path(path).write_text(json.dumps({"baselines": [b.to_dict() for b in baselines]}, indent=1, sort_keys=True) + "\n")
+
+
+def load_baselines(path: str | Path) -> dict[str, Baseline]:
+    """Baselines by equipment id. A file that cannot be read whole is an error, not an empty set: starting
+    without a baseline somebody configured would quietly hand that machine back to the weaker detector."""
+    try:
+        entries = json.loads(Path(path).read_text())["baselines"]
+        loaded = [Baseline(equipment_id=e["equipment_id"], interval_seconds=e["interval_seconds"], source=e["source"],
+                           model=ContextModel.from_dict(e["model"])) for e in entries]
+    except (OSError, KeyError, TypeError, ValueError) as err:
+        raise ValueError(f"Cannot load baselines from {path}: {err}") from None
+    by_id = {b.equipment_id: b for b in loaded}
+    if not loaded or len(by_id) != len(loaded):
+        raise ValueError(f"Cannot load baselines from {path}: it holds no baseline, or two for the same equipment.")
+    return by_id
+
+
+def _seconds(value: Any) -> float | None:
+    """A reading's time as seconds, from a timestamp or ISO 8601 text. A bare number is refused: its unit is a guess."""
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.strip())
+        except ValueError:
+            return None
+    if not isinstance(value, datetime):
+        return None
+    return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).timestamp()
+
+
+def _reading(value: Any) -> float | None:
+    """A numeric reading as a float. Warehouses return DECIMAL columns as Decimal; text is never a reading."""
+    return _number(value) if isinstance(value, (numbers.Real, Decimal)) and not isinstance(value, bool) else None
+
+
+def _scan_machine(baseline: Baseline, rows: list[dict[str, Any]], columns: dict[str, str]) -> dict[str, Any]:
+    model, sensors = baseline.model, baseline.sensors
+    report: dict[str, Any] = {"equipment": baseline.equipment_id, "driving_sensor": model.driver, "target_sensors": list(model.targets),
+                              "baseline_source": baseline.source, "status": "not assessed", "readings": len(rows)}
+
+    def stop(note: str) -> dict[str, Any]:
+        return report | {"note": note[:MAX_NOTE]}
+
+    present = {str(row.get(columns["sensor"])) for row in rows}
+    absent = [s for s in sensors if s not in present]
+    if absent:
+        needed = ", ".join(columns[key] for key in ("equipment", "sensor", "time", "value"))
+        return stop(f"No readings from {', '.join(absent)} were fetched. Judging {baseline.equipment_id} needs {', '.join(sensors)} "
+                    f"together, with {needed}.")
+
+    steps: dict[float, dict[str, float]] = defaultdict(dict)
+    labels: dict[float, Any] = {}
+    broken: set[float] = set()   # moments with a reading that cannot be used; the run is cut there
+    set_aside = 0
+    for row in rows:
+        when, value, sensor = _seconds(row.get(columns["time"])), _reading(row.get(columns["value"])), str(row.get(columns["sensor"]))
+        if when is None:
+            return stop(f"A reading has no usable {columns['time']}, so the readings cannot be put in order.")
+        flagged = columns["quality"] in row and str(row[columns["quality"]]).upper() != GOOD_QUALITY
+        if value is None or flagged:
+            set_aside += 1   # a reading the historian marked bad, or one that is not a number, is a missing reading
+            steps[when]   # the moment is counted even though it cannot be used
+            broken.add(when)
+            continue
+        if steps[when].get(sensor, value) != value:
+            return stop(f"{sensor} has two different readings at {row.get(columns['time'])}.")
+        steps[when][sensor] = value
+        labels[when] = row.get(columns["time"])
+    report["readings_set_aside"] = set_aside
+
+    whole = sorted(when for when, found in steps.items() if when not in broken and all(s in found for s in sensors))
+    segments: list[list[float]] = []
+    for when in whole:
+        consecutive = segments and abs(when - segments[-1][-1] - baseline.interval_seconds) <= SPACING_TOLERANCE * baseline.interval_seconds
+        segments[-1].append(when) if consecutive else segments.append([when])
+    if not segments:
+        return stop(f"No moment has a usable reading from all of {', '.join(sensors)}.")
+
+    judged = total = 0
+    alarm: tuple[float, list[float], int] | None = None
+    notes: list[str] = []
+    for segment in segments:
+        run = {s: [steps[when][s] for when in segment] for s in sensors}
+        try:
+            scan = model.scan(run)
+        except ValueError as err:
+            return stop(str(err))
+        judged, total = judged + scan["judged_steps"], total + scan["steps"]
+        if scan["first_alarm"] is not None and (alarm is None or segment[scan["first_alarm"]] < alarm[0]):
+            alarm = (segment[scan["first_alarm"]], segment, scan["first_alarm"])
+        if scan["note"] and scan["note"] not in notes:
+            notes.append(scan["note"])
+    report |= {"steps": total, "judged_steps": judged}
+    if len(segments) > 1 or len(whole) != len(steps):
+        notes.insert(0, f"The readings are not one unbroken run at {baseline.interval_seconds:g} s spacing: {len(segments)} stretch(es), "
+                        f"{len(steps) - len(whole)} moment(s) missing a sensor. Each stretch starts with {model.window - 1} readings that cannot be judged.")
+    if alarm is not None:
+        when, segment, step = alarm
+        scores = model.by_target({s: [steps[w][s] for w in segment] for s in sensors}, step)
+        worst = max(scores, key=lambda name: scores[name])
+        report |= {"status": "alarm", "first_alarm_time": str(labels[when]), "sensor": worst,
+                   "meaning": f"{worst} ran above its healthy baseline for {model.consecutive} readings in a row"}
+    else:
+        report["status"] = "inconclusive" if notes else "no alarm"
+    if notes:
+        report["note"] = " ".join(notes)[:MAX_NOTE]
+    return report
+
+
+def baseline_scan(
+    rows: list[dict[str, Any]],
+    baselines: dict[str, Baseline],
+    value_column: str = "VALUE",
+    sensor_column: str = "SENSOR_ID",
+    time_column: str = "READING_TS",
+    equipment_column: str = "EQUIPMENT_ID",
+    quality_column: str = "QUALITY_FLAG",
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Judge the readings of every machine that has a baseline. Returns one report per such machine, and
+    the rows no baseline judged, which are the z-score's to look at.
+
+    A report's status is one of:
+        alarm          a target sensor ran above its healthy baseline for `consecutive` readings in a row
+        no alarm       one unbroken run, judged throughout after warm-up, and nothing ran high
+        inconclusive   no alarm, but part of the readings could not be judged; the note says which
+        not assessed   the readings could not be judged at all; the note says why
+    Only the first two are verdicts. Rows of a machine that was not assessed are handed back, so they still
+    get the z-score instead of nothing."""
+    columns = {"equipment": equipment_column, "sensor": sensor_column, "time": time_column, "value": value_column, "quality": quality_column}
+    by_machine: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    rest: list[dict[str, Any]] = []
+    for row in rows:
+        baseline = baselines.get(str(row.get(equipment_column)))
+        if baseline is not None and str(row.get(sensor_column)) in baseline.sensors:
+            by_machine[baseline.equipment_id].append(row)
+        else:
+            rest.append(row)
+    reports = []
+    for equipment, mine in sorted(by_machine.items()):
+        report = _scan_machine(baselines[equipment], mine, columns)
+        reports.append(report)
+        if report["status"] == "not assessed":
+            rest.extend(mine)
+    return reports, rest
