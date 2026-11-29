@@ -116,6 +116,15 @@ def test_a_query_that_cannot_be_read_is_refused_not_waved_through():
         _gate(question, "DROP TABLE SCADA.TELEMETRY_012")
 
 
+def test_of_the_evaluations_planted_mistakes_it_stops_the_wrong_table_and_nothing_else():
+    """What the gate is and is not: it sees which tables were read, never how."""
+    stopped = collections.Counter()
+    for case in (c for c in qe.CASES if c.expect == "rows"):
+        for kind, sql in qe.mistakes(case).items():
+            stopped[(kind, _check(case.question, sql, case.persona) != "pass")] += 1
+    assert dict(stopped) == {("table", True): 39, ("window", False): 39, ("filter", False): 17, ("aggregate", False): 15, ("order", False): 4}
+
+
 # -- both runtimes ---------------------------------------------------------------------------------
 
 

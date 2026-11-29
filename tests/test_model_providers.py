@@ -296,13 +296,14 @@ def _question_in(text: str) -> str:
 def scripted_provider():
     """`scripted:good` answers every question with its reference query,
     `scripted:sloppy` breaks a rule first and repairs it when told why, and
-    `scripted:wrong` always reads the neighbouring table. All three see only
+    `scripted:wrong` always reads the wrong time window (the neighbouring table
+    would be stopped by the question-scope gate before it ran). All three see only
     what a real model would see: the prompt."""
     prompts: list[str] = []
 
     def sql_for(spec: ModelSpec, question: str) -> str:
         case = next(c for (persona, q), c in BY_QUESTION.items() if q == question)
-        return qe.mistakes(case)["table"] if spec.model_id == "wrong" and case.expect == "rows" else case.reference_sql
+        return qe.mistakes(case)["window"] if spec.model_id == "wrong" and case.expect == "rows" else case.reference_sql
 
     def completion(spec: ModelSpec):
         def complete(prompt: str) -> str:

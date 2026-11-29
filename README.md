@@ -307,6 +307,10 @@ centers answered from the ledger, and one general-knowledge question that used a
 longer word list without refusing fair questions; they need something that reads the question, and that is a model-based check
 which has not been built. A request that both asks for a change and asks a question is let through to the other checks on purpose.
 
+It sees which tables a query reads and never how it reads them. Of the mistakes the quality evaluation plants in its own reference
+queries, the gate stops all 39 that read the neighbouring table and none of the 75 that use the wrong time window, filter,
+aggregate or order on the right table. Those are for the evaluation to measure, not for a gate to stop.
+
 The six must-refuse cases of the quality evaluation are refused by this gate for any read-only query offered, including the three
 queries the live model wrote. That is a regression test, not evidence: the gate was designed from those cases.
 
