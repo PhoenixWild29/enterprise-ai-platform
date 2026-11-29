@@ -11,11 +11,11 @@ import pytest
 
 import fit_baselines as fb
 import telemetry_model as tm
-from anomaly import Baseline, ContextModel, baseline_scan, load_baselines, robust_z_anomalies, save_baselines
+from anomaly import _clip, Baseline, ContextModel, baseline_scan, load_baselines, robust_z_anomalies, save_baselines
 from auth import IDP, authenticate_user
 from graph import AgentDeps
 from llm_agents import MAX_SPAN_CHARS
-from platform_tools import MIN_NOTE, PlatformTools, RunLedger, _fit
+from platform_tools import MIN_NOTE, PlatformTools, RunLedger, _fit, _shorten_note
 from schemas import DataDomain, Passage
 from scripted_model import ScriptedModel
 from strands_agent import run_strands_query
@@ -184,7 +184,9 @@ def test_every_part_of_a_scan_fits_the_release_cap_at_the_longest_legal_names(ba
     assert len(parts) == 5 and max(len(p.text) for p in parts) <= MAX_SPAN_CHARS and min(len(p.text) for p in parts[2:]) > 900
     assert json.loads(parts[1].text)["status_counts"]["alarm"] == 16
     notes = [json.loads(p.text)["note"] for p in parts[2:]]
-    assert all(MIN_NOTE <= len(n) < 280 and n.startswith("Readings set aside: ") for n in notes)   # cut to fit, and still saying why
+    assert all(MIN_NOTE <= len(n) < 280 and n.startswith("Readings set aside: ") and n.endswith(" [cut]") for n in notes)   # cut to fit, marked, still saying why
+    z = report                                                                # unassessed sensor names are dropped before anomalous readings
+    assert len(z["anomalies"]) >= 3 and len(z["sensors_not_assessed"]) < z["sensors_not_assessed_count"]
     assert all(json.loads(p.text)["status"] == "alarm" and len(p.text) > MAX_SPAN_CHARS - 40 for p in parts[2:])
     assert report["anomaly_count"] > len(report["anomalies"]) >= 1                       # fewer listed, none uncounted
     assert sum(report["baseline"]["status_counts"].values()) == 16
@@ -483,6 +485,11 @@ def test_the_tool_refuses_instead_of_crashing_on_a_reading_nothing_can_take_in(b
     ledger.rows.extend(rows + [dict(rows[0], EQUIPMENT_ID=10 ** 5000)])
     out = PlatformTools(AgentDeps(baselines={baseline.equipment_id: baseline}), ledger).flag_anomalies()
     assert out.startswith("REFUSED") and "Nothing was judged" in out and not _scan_passages(ledger)
+    # Review finding: half a surrogate pair in a row's text raised out of the tool when the passage was built.
+    ledger = RunLedger(query="q", ctx=ctx, trace_id="t")
+    ledger.rows.extend(fb.telemetry_rows(runs["bearing"][0]) + [{"SENSOR_ID": "VT-\ud83d", "READING_TS": i, "VALUE": v} for i, v in enumerate([70, 71, 69, 70, 72, 71, 70, 140, 69, 70])])
+    out = PlatformTools(AgentDeps(baselines={baseline.equipment_id: baseline}), ledger).flag_anomalies()
+    assert out.startswith("REFUSED") and not _scan_passages(ledger) and ledger.anomaly_scans == 0 and ledger.audit[-1].status.value == "REFUSED"
 
 
 def test_warehouse_decimals_are_readings(baseline, runs):
@@ -528,6 +535,12 @@ def test_cutting_a_report_to_fit_ends_and_never_loses_the_verdict(baseline, runs
     assert len(_fit({"k": "x" * 1300, "n": [1, 2, 3]}, lambda r: r.__setitem__("k", r["k"][:-1]))) == MAX_SPAN_CHARS      # exactly to the cap
     with pytest.raises(ValueError, match="could not be cut"):
         _fit({"k": "x" * 1300}, lambda r: None)
+    cut = {"note": "Each stretch starts with 11 readings that cannot be judged. " * 4}
+    _shorten_note(cut)
+    assert cut["note"].endswith("Each stretch starts [cut]") and len(cut["note"]) < 240 - 30      # at a word, marked, never half a number
+    _shorten_note(cut)
+    assert cut["note"].count("[cut]") == 1 and len(cut["note"]) < 170 and not cut["note"].removesuffix(" [cut]").endswith("1")
+    assert _clip("word " * 100).endswith("word [cut]") and len(_clip("word " * 100)) <= 280 and _clip("short") == "short"
     with pytest.raises(ValueError, match="could not be cut"):
         _fit({"k": "x" * 1300, "note": ""}, lambda r: r.__setitem__("note", r["note"][:-40]))
     faulty = [dict(r, QUALITY_FLAG="BAD") if r["READING_ID"] == 40 else r for r in fb.telemetry_rows(runs["bearing"][0])]

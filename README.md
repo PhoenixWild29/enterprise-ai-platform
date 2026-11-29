@@ -357,9 +357,11 @@ are fetched, another scan runs, or another scan fails, so a verdict on part of a
 
 Evidence is released whole or not at all, with a cap of 1,200 characters a passage. A scan is therefore several passages: the z-score
 report, the count of machines by status, and one for each machine reported in full. Each is cut down until it fits (fewer readings
-listed, fewer machines named, a note shortened to no less than 120 characters) and the counts are left whole. If a part cannot be
-made to fit, the tool reports that it failed; it does not release a partial scan. Names and source lines in a baseline file may be
-in any language but may not hold a quote, a backslash or a character that does not print, so their length in a report is known.
+listed, fewer machines named, a shorter note that ends in `[cut]`) and the counts are left whole. If a part cannot be made to fit,
+the tool reports that it failed; it does not release a partial scan. Names and source lines in a baseline file may use any script,
+but not a quote, a backslash, or a character Python does not count as printable, so their length in a report is known. That rules
+out zero-width marks, the no-break space and the ideographic space, and so some ordinary text and any historian path written with
+backslashes; such a file is refused at startup.
 
 Each machine gets one of four statuses, and only the first two are verdicts:
 

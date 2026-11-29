@@ -14,7 +14,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any
 
-from anomaly import baseline_scan, robust_z_anomalies
+from anomaly import CUT_MARK, baseline_scan, robust_z_anomalies
 from auth import AuthContext, apply_row_level_security, authorize_sql
 from gates import (
     GATE_PAYLOAD,
@@ -41,7 +41,7 @@ MAX_ECHO = 40  # characters of a sensor id or a time from a row that a scan repo
 SCAN_SOURCE = "analysis://anomaly-scan"
 
 
-MIN_NOTE = 120  # a note is cut to fit a passage, but never below this: enough to say what was not judged
+MIN_NOTE = 120  # a note is cut to fit a passage forty characters at a time, and a word at a time once it is this short
 
 
 def _dump(report: dict[str, Any]) -> str:
@@ -64,8 +64,9 @@ def _fit(report: dict[str, Any], shorten: Any) -> str:
 
 
 def _shorten_note(report: dict[str, Any]) -> None:
-    note = report.get("note", "")
-    report["note"] = note[:max(MIN_NOTE, len(note) - 40)]
+    """Cut the note back by about forty characters, at a word, and mark it as cut so half a number is never read as a whole one."""
+    note = report.get("note", "").removesuffix(CUT_MARK)
+    report["note"] = note[:max(MIN_NOTE, len(note) - 40)].rsplit(" ", 1)[0] + CUT_MARK
 
 
 # Evidence ids the tools mint themselves. A corpus passage may not use one.
@@ -278,19 +279,21 @@ class PlatformTools:
 
                 texts.append(_fit(summary, name_one_fewer))
                 texts += [_fit(dict(m), _shorten_note) for m in machines[:MAX_MACHINES_LISTED]]
+            # Still inside the try: text that a passage cannot hold, or that cannot be shown, is a failed scan like any other.
+            passages = [Passage(passage_id=f"anomaly-scan-{ledger.anomaly_scans + i}", source=SCAN_SOURCE, text=text, score=1.0)
+                        for i, text in enumerate(texts, start=1)]
+            shown = "\n".join(f'<passage id="{p.passage_id}">{as_data(p.text)}</passage>' for p in passages)
+            shown.encode("utf-8")
         except Exception as err:  # noqa: BLE001 - a reading no detector can take in is a refusal, not a crash and not a clean result
             logger.exception("flag_anomalies.failed")
             ledger.record("flag_anomalies", "tool_call", f"Detection failed ({type(err).__name__})", GateStatus.REFUSED)
             return f"{REFUSED}: anomaly detection failed on these readings ({type(err).__name__}). Nothing was judged."
-        passages = []
-        for text in texts:
-            ledger.anomaly_scans += 1
-            passages.append(Passage(passage_id=f"anomaly-scan-{ledger.anomaly_scans}", source=SCAN_SOURCE, text=text, score=1.0))
+        ledger.anomaly_scans += len(passages)
         ledger.add_passages(passages)
         alarms = sum(m["status"] == "alarm" for m in machines)
         ledger.record("flag_anomalies", "tool_call", f"{report['anomaly_count']} anomalous reading(s), {alarms} baseline alarm(s)", GateStatus.PASSED,
                       readings_fetched=len(readings), machines_with_baseline=len(machines), baseline_alarms=alarms)
-        return "\n".join(f'<passage id="{p.passage_id}">{as_data(p.text)}</passage>' for p in passages)
+        return shown
 
     def _retire_scans(self) -> None:
         self._ledger.passages[:] = [p for p in self._ledger.passages if p.source != SCAN_SOURCE]

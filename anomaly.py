@@ -423,6 +423,7 @@ class ContextModel:
 GOOD_QUALITY = "GOOD"
 SPACING_TOLERANCE = 0.05  # share of the sampling interval two readings may be off by and still be consecutive
 MAX_NOTE = 280
+CUT_MARK = " [cut]"
 MAX_NAME = 32             # characters in an equipment or sensor id
 MAX_SOURCE = 160          # characters in a baseline's source line, which is repeated in every report
 MAX_SENSORS = 7           # one driving sensor and up to six targets
@@ -503,7 +504,7 @@ def _scan_machine(baseline: Baseline, rows: list[dict[str, Any]], columns: dict[
     needed = ", ".join(columns[key] for key in ("equipment", "sensor", "time", "value", "quality"))
 
     def stop(note: str) -> dict[str, Any]:
-        return report | {"note": note[:MAX_NOTE]}
+        return report | {"note": _clip(note)}
 
     present = {str(row.get(columns["sensor"])) for row in rows}
     absent = [s for s in sensors if s not in present]
@@ -590,8 +591,13 @@ def _scan_machine(baseline: Baseline, rows: list[dict[str, Any]], columns: dict[
     else:
         report["status"] = "inconclusive" if notes else "no alarm"
     if notes:
-        report["note"] = " ".join(notes)[:MAX_NOTE]
+        report["note"] = _clip(" ".join(notes))
     return report
+
+
+def _clip(note: str) -> str:
+    """The note within MAX_NOTE characters, cut at a word and marked as cut, so that half a number is never read as a whole one."""
+    return note if len(note) <= MAX_NOTE else note[:MAX_NOTE - len(CUT_MARK)].rsplit(" ", 1)[0] + CUT_MARK
 
 
 def _stamp(seconds: float) -> str:
