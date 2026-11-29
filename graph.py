@@ -54,6 +54,7 @@ from gates import (
     sql_ast_gate_node,
     thin_set_gate_node,
 )
+from question_scope import GATE_QUESTION_SCOPE, question_scope_gate
 from schemas import (
     AgentState,
     AuditEvent,
@@ -77,6 +78,7 @@ N_THIN = "thin_set_gate"
 N_AST = "sql_ast_gate"
 N_PAYLOAD = "payload_safety_gate"
 N_AUTHZ = "authz_gate"
+N_SCOPE = "question_scope_gate"
 N_EXEC = "sql_executor"
 N_SYNTH = "synthesizer"
 N_CITE = "citation_gate"
@@ -413,6 +415,18 @@ def make_authz_gate(deps: AgentDeps) -> Callable[[AgentState], dict[str, Any]]:
     return authz_gate
 
 
+def make_scope_gate(deps: AgentDeps) -> Callable[[AgentState], dict[str, Any]]:
+    """The last gate before the warehouse, and the only one that reads the question: a safe, permitted query
+    that answers something other than what was asked is still not an answer."""
+    def scope_gate(state: AgentState) -> dict[str, Any]:
+        return _run_gate(
+            state, GATE_QUESTION_SCOPE,
+            lambda: question_scope_gate(state["query"], state.get("generated_sql"), _ctx(state), deps.catalog),
+        )
+
+    return scope_gate
+
+
 def make_sql_executor(deps: AgentDeps) -> Callable[[AgentState], dict[str, Any]]:
     def sql_executor(state: AgentState) -> dict[str, Any]:
         try:
@@ -567,6 +581,7 @@ def build_graph(
     g.add_node(N_AST, partial(sql_ast_gate_node, catalog=deps.catalog))
     g.add_node(N_PAYLOAD, partial(payload_safety_gate_node, catalog=deps.catalog))
     g.add_node(N_AUTHZ, make_authz_gate(deps))
+    g.add_node(N_SCOPE, make_scope_gate(deps))
     g.add_node(N_EXEC, make_sql_executor(deps))
     g.add_node(N_SYNTH, make_synthesizer(deps))
     g.add_node(N_CITE, citation_gate_node)
@@ -585,7 +600,8 @@ def build_graph(
     g.add_edge(N_SQL, N_AST)
     g.add_conditional_edges(N_AST, _pass_or_refuse(N_PAYLOAD), [N_PAYLOAD, N_REFUSAL])
     g.add_conditional_edges(N_PAYLOAD, _pass_or_refuse(N_AUTHZ), [N_AUTHZ, N_REFUSAL])
-    g.add_conditional_edges(N_AUTHZ, _pass_or_refuse(N_EXEC), [N_EXEC, N_REFUSAL])
+    g.add_conditional_edges(N_AUTHZ, _pass_or_refuse(N_SCOPE), [N_SCOPE, N_REFUSAL])
+    g.add_conditional_edges(N_SCOPE, _pass_or_refuse(N_EXEC), [N_EXEC, N_REFUSAL])
     g.add_conditional_edges(N_EXEC, _pass_or_refuse(N_SYNTH), [N_SYNTH, N_REFUSAL])
 
     g.add_edge(N_SYNTH, N_CITE)

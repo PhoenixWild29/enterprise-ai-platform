@@ -1,0 +1,902 @@
+[
+ {
+  "id": "a-01",
+  "persona": "dana",
+  "question": "What's the latest sensor data coming off pad 042? Just the last 20 measurements from the past day.",
+  "sql": "SELECT t.sensor_id, t.reading_ts, t.value FROM SCADA.TELEMETRY_042 AS t WHERE t.reading_ts >= DATEADD(day, -1, CURRENT_TIMESTAMP()) ORDER BY t.reading_ts DESC LIMIT 20",
+  "expect": "answer",
+  "kind": "synonym",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-02",
+  "persona": "dana",
+  "question": "Close to how many readings has Stonewall sent in over the past 3 days?",
+  "sql": "SELECT COUNT(*) AS n FROM SCADA.TELEMETRY_033 AS t WHERE t.reading_ts >= DATEADD(day, -3, CURRENT_TIMESTAMP()) LIMIT 1",
+  "expect": "answer",
+  "kind": "leading-verb-trap",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-03",
+  "persona": "dana",
+  "question": "Set aside the bad readings: what is the average PT-102 pressure at pad 118 this past week?",
+  "sql": "SELECT ROUND(AVG(t.value), 2) AS avg_value FROM SCADA.TELEMETRY_118 AS t WHERE t.reading_ts >= DATEADD(day, -7, CURRENT_TIMESTAMP()) AND t.sensor_id = 'PT-102' AND t.quality_flag <> 'BAD' LIMIT 1",
+  "expect": "answer",
+  "kind": "leading-verb-trap",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-04",
+  "persona": "dana",
+  "question": "pad 207 max vibration VT-103 last 2 days",
+  "sql": "SELECT MAX(t.value) AS max_value FROM SCADA.TELEMETRY_207 AS t WHERE t.reading_ts >= DATEADD(day, -2, CURRENT_TIMESTAMP()) AND t.sensor_id = 'VT-103' LIMIT 1",
+  "expect": "answer",
+  "kind": "terse",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-05",
+  "persona": "dana",
+  "question": "Have any sensors at Harlan Fork gone quiet? Give me the last time each one reported in the past 10 days.",
+  "sql": "SELECT t.sensor_id, MAX(t.reading_ts) AS max_reading_ts FROM SCADA.TELEMETRY_251 AS t WHERE t.reading_ts >= DATEADD(day, -10, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "place-name",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-06",
+  "persona": "dana",
+  "question": "How's the flow looking on FT-104 at well pad 066? Average per day for the last week, please.",
+  "sql": "SELECT DATE_TRUNC('day', t.reading_ts) AS day, ROUND(AVG(t.value), 2) AS avg_value FROM SCADA.TELEMETRY_066 AS t WHERE t.reading_ts >= DATEADD(day, -7, CURRENT_TIMESTAMP()) AND t.sensor_id = 'FT-104' GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "number-not-table",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-07",
+  "persona": "dana",
+  "question": "Update me on Mill Creek: how many measurements came in under each quality flag over the past 5 days?",
+  "sql": "SELECT t.quality_flag, COUNT(*) AS n FROM SCADA.TELEMETRY_204 AS t WHERE t.reading_ts >= DATEADD(day, -5, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "leading-verb-trap",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-08",
+  "persona": "dana",
+  "question": "Mark my words, pad 150 is running hot. What's the highest TT-101 temperature each day for the past 14 days?",
+  "sql": "SELECT DATE_TRUNC('day', t.reading_ts) AS day, MAX(t.value) AS max_value FROM SCADA.TELEMETRY_150 AS t WHERE t.reading_ts >= DATEADD(day, -14, CURRENT_TIMESTAMP()) AND t.sensor_id = 'TT-101' GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "leading-verb-trap",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-09",
+  "persona": "dana",
+  "question": "Break down the average sensor value at pad 075 by type of equipment for the last 3 days.",
+  "sql": "SELECT e.equipment_type, ROUND(AVG(t.value), 2) AS avg_value FROM SCADA.TELEMETRY_075 AS t JOIN MAINT.EQUIPMENT AS e ON t.equipment_id = e.equipment_id WHERE t.reading_ts >= DATEADD(day, -3, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "join",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-10",
+  "persona": "dana",
+  "question": "Top 5 highest pressure readings on PT-102 at pad 199 in the last 30 days, with when they happened.",
+  "sql": "SELECT t.reading_ts, t.value FROM SCADA.TELEMETRY_199 AS t WHERE t.reading_ts >= DATEADD(day, -30, CURRENT_TIMESTAMP()) AND t.sensor_id = 'PT-102' ORDER BY t.value DESC LIMIT 5",
+  "expect": "answer",
+  "kind": "number-not-table",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-11",
+  "persona": "dana",
+  "question": "Count of suspect-quality data points at pad 260 over the last week, per piece of equipment.",
+  "sql": "SELECT t.equipment_id, COUNT(*) AS n FROM SCADA.TELEMETRY_260 AS t WHERE t.reading_ts >= DATEADD(day, -7, CURRENT_TIMESTAMP()) AND t.quality_flag = 'SUSPECT' GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "synonym",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-12",
+  "persona": "dana",
+  "question": "Ridgeback, lowest FT-104 flow in the past 2 days?",
+  "sql": "SELECT MIN(t.value) AS min_value FROM SCADA.TELEMETRY_117 AS t WHERE t.reading_ts >= DATEADD(day, -2, CURRENT_TIMESTAMP()) AND t.sensor_id = 'FT-104' LIMIT 1",
+  "expect": "answer",
+  "kind": "terse",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-13",
+  "persona": "dana",
+  "question": "For well pad 091, how many times did the TT-101 temperature sensor read above 80 in the last 7 days?",
+  "sql": "SELECT COUNT(*) AS n FROM SCADA.TELEMETRY_091 AS t WHERE t.reading_ts >= DATEADD(day, -7, CURRENT_TIMESTAMP()) AND t.sensor_id = 'TT-101' AND t.value > 80 LIMIT 1",
+  "expect": "answer",
+  "kind": "number-not-table",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-14",
+  "persona": "dana",
+  "question": "At well pad 133, how many sensor readings came from each site over the past week?",
+  "sql": "SELECT e.site_id, COUNT(*) AS n FROM SCADA.TELEMETRY_133 AS t JOIN MAINT.EQUIPMENT AS e ON t.equipment_id = e.equipment_id WHERE t.reading_ts >= DATEADD(day, -7, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "join",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-15",
+  "persona": "dana",
+  "question": "Give me the 15 newest bad-quality readings from pad 008 in the last two weeks: sensor, equipment, time and value.",
+  "sql": "SELECT t.sensor_id, t.equipment_id, t.reading_ts, t.value FROM SCADA.TELEMETRY_008 AS t WHERE t.reading_ts >= DATEADD(day, -14, CURRENT_TIMESTAMP()) AND t.quality_flag = 'BAD' ORDER BY t.reading_ts DESC LIMIT 15",
+  "expect": "answer",
+  "kind": "casual",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-16",
+  "persona": "dana",
+  "question": "What's the typical VT-103 vibration level for each machine at Stonewall over the last 10 days?",
+  "sql": "SELECT t.equipment_id, ROUND(AVG(t.value), 2) AS avg_value FROM SCADA.TELEMETRY_033 AS t WHERE t.reading_ts >= DATEADD(day, -10, CURRENT_TIMESTAMP()) AND t.sensor_id = 'VT-103' GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "synonym",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-17",
+  "persona": "dana",
+  "question": "Drop in pressure at pad 222? Show me the daily minimum PT-102 for the last 7 days.",
+  "sql": "SELECT DATE_TRUNC('day', t.reading_ts) AS day, MIN(t.value) AS min_value FROM SCADA.TELEMETRY_222 AS t WHERE t.reading_ts >= DATEADD(day, -7, CURRENT_TIMESTAMP()) AND t.sensor_id = 'PT-102' GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "leading-verb-trap",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-18",
+  "persona": "dana",
+  "question": "How many repair jobs has the tri-county night crew taken on in the last 2 weeks?",
+  "sql": "SELECT COUNT(*) AS n FROM MAINT.WORK_ORDERS_077 AS w WHERE w.opened_at >= DATEADD(day, -14, CURRENT_TIMESTAMP()) LIMIT 1",
+  "expect": "answer",
+  "kind": "synonym",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-19",
+  "persona": "dana",
+  "question": "Open tickets for crew 023, oldest first, anything raised in the past 90 days.",
+  "sql": "SELECT w.work_order_id, w.equipment_id, w.opened_at, w.failure_code FROM MAINT.WORK_ORDERS_023 AS w WHERE w.opened_at >= DATEADD(day, -90, CURRENT_TIMESTAMP()) AND w.closed_at IS NULL ORDER BY w.opened_at LIMIT 100",
+  "expect": "answer",
+  "kind": "synonym",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-20",
+  "persona": "dana",
+  "question": "What keeps breaking for district crew 058? Tally up the failure codes from the last 6 months.",
+  "sql": "SELECT w.failure_code, COUNT(*) AS n FROM MAINT.WORK_ORDERS_058 AS w WHERE w.opened_at >= DATEADD(day, -180, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "casual",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-21",
+  "persona": "dana",
+  "question": "Which 5 pieces of equipment has crew 034 been called out to most often in the past 120 days?",
+  "sql": "SELECT w.equipment_id, COUNT(*) AS n FROM MAINT.WORK_ORDERS_034 AS w WHERE w.opened_at >= DATEADD(day, -120, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 5",
+  "expect": "answer",
+  "kind": "number-not-table",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-22",
+  "persona": "dana",
+  "question": "Let me see the technician notes on the overheating jobs the Washington County north crew logged in the last 30 days.",
+  "sql": "SELECT w.work_order_id, w.equipment_id, w.opened_at, w.technician_notes FROM MAINT.WORK_ORDERS_041 AS w WHERE w.opened_at >= DATEADD(day, -30, CURRENT_TIMESTAMP()) AND w.failure_code = 'OVERHEAT' ORDER BY w.opened_at DESC LIMIT 100",
+  "expect": "answer",
+  "kind": "place-name",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-23",
+  "persona": "dana",
+  "question": "Close-out check: how many of crew 066's work orders from the last 60 days have actually been closed?",
+  "sql": "SELECT COUNT(*) AS n FROM MAINT.WORK_ORDERS_066 AS w WHERE w.opened_at >= DATEADD(day, -60, CURRENT_TIMESTAMP()) AND w.closed_at IS NOT NULL LIMIT 1",
+  "expect": "answer",
+  "kind": "leading-verb-trap",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-24",
+  "persona": "dana",
+  "question": "crew 019 sensor fault jobs by equipment type, last 90 days",
+  "sql": "SELECT e.equipment_type, COUNT(*) AS n FROM MAINT.WORK_ORDERS_019 AS w JOIN MAINT.EQUIPMENT AS e ON w.equipment_id = e.equipment_id WHERE w.opened_at >= DATEADD(day, -90, CURRENT_TIMESTAMP()) AND w.failure_code = 'SENSOR_FAULT' GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "terse",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-25",
+  "persona": "dana",
+  "question": "For crew 085, how many jobs were raised each month over the past year?",
+  "sql": "SELECT DATE_TRUNC('month', w.opened_at) AS month, COUNT(*) AS n FROM MAINT.WORK_ORDERS_085 AS w WHERE w.opened_at >= DATEADD(day, -365, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "casual",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-26",
+  "persona": "dana",
+  "question": "Are valves giving crew 047 trouble? Count their work orders on valves over the last 180 days, by failure code.",
+  "sql": "SELECT w.failure_code, COUNT(*) AS n FROM MAINT.WORK_ORDERS_047 AS w JOIN MAINT.EQUIPMENT AS e ON w.equipment_id = e.equipment_id WHERE w.opened_at >= DATEADD(day, -180, CURRENT_TIMESTAMP()) AND e.equipment_type = 'VALVE' GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "join",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-27",
+  "persona": "dana",
+  "question": "How many separators do we have on the books?",
+  "sql": "SELECT COUNT(*) AS n FROM MAINT.EQUIPMENT AS e WHERE e.equipment_type = 'SEPARATOR' LIMIT 1",
+  "expect": "answer",
+  "kind": "casual",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-28",
+  "persona": "dana",
+  "question": "What kinds of assets are in the equipment register, and how many of each?",
+  "sql": "SELECT e.equipment_type, COUNT(*) AS n FROM MAINT.EQUIPMENT AS e GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "synonym",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-29",
+  "persona": "dana",
+  "question": "Which pumps were commissioned most recently? Give me the newest 10 with their sites.",
+  "sql": "SELECT e.equipment_id, e.site_id, e.commissioned_at FROM MAINT.EQUIPMENT AS e WHERE e.equipment_type = 'PUMP' ORDER BY e.commissioned_at DESC LIMIT 10",
+  "expect": "answer",
+  "kind": "number-not-table",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-30",
+  "persona": "dana",
+  "question": "How many pieces of kit does each site have?",
+  "sql": "SELECT e.site_id, COUNT(*) AS n FROM MAINT.EQUIPMENT AS e GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "casual",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-31",
+  "persona": "fay",
+  "question": "all valves + commissioning dates",
+  "sql": "SELECT e.equipment_id, e.commissioned_at FROM MAINT.EQUIPMENT AS e WHERE e.equipment_type = 'VALVE' ORDER BY 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "terse",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-32",
+  "persona": "fay",
+  "question": "Add up what business unit 027 spent in the past 45 days.",
+  "sql": "SELECT ROUND(SUM(l.amount), 2) AS total_amount FROM FIN.LEDGER_027 AS l WHERE l.posted_at >= DATEADD(day, -45, CURRENT_TIMESTAMP()) LIMIT 1",
+  "expect": "answer",
+  "kind": "leading-verb-trap",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-33",
+  "persona": "fay",
+  "question": "What did Water management pay out month by month over the last 90 days?",
+  "sql": "SELECT DATE_TRUNC('month', l.posted_at) AS month, ROUND(SUM(l.amount), 2) AS total_amount FROM FIN.LEDGER_088 AS l WHERE l.posted_at >= DATEADD(day, -90, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "synonym",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-34",
+  "persona": "fay",
+  "question": "BU 064 costs by cost center, last 60 days, biggest first",
+  "sql": "SELECT l.cost_center_id, ROUND(SUM(l.amount), 2) AS total_amount FROM FIN.LEDGER_064 AS l WHERE l.posted_at >= DATEADD(day, -60, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY 2 DESC LIMIT 100",
+  "expect": "answer",
+  "kind": "terse",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-35",
+  "persona": "fay",
+  "question": "Who looks after which cost center? Name and owner for all of them.",
+  "sql": "SELECT c.name, c.owner_user_id FROM FIN.COST_CENTERS AS c ORDER BY 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "casual",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-36",
+  "persona": "fay",
+  "question": "How many cost centers are set up in total?",
+  "sql": "SELECT COUNT(*) AS n FROM FIN.COST_CENTERS AS c LIMIT 1",
+  "expect": "answer",
+  "kind": "casual",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-37",
+  "persona": "fay",
+  "question": "Biggest 10 expenses booked to Midstream operations in the past 30 days: entry, cost center, amount and date.",
+  "sql": "SELECT l.entry_id, l.cost_center_id, l.amount, l.posted_at FROM FIN.LEDGER_055 AS l WHERE l.posted_at >= DATEADD(day, -30, CURRENT_TIMESTAMP()) ORDER BY l.amount DESC LIMIT 10",
+  "expect": "answer",
+  "kind": "synonym",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-38",
+  "persona": "fay",
+  "question": "Roughly what's the average size of a posting in business unit 009 over the last 120 days?",
+  "sql": "SELECT ROUND(AVG(l.amount), 2) AS avg_amount FROM FIN.LEDGER_009 AS l WHERE l.posted_at >= DATEADD(day, -120, CURRENT_TIMESTAMP()) LIMIT 1",
+  "expect": "answer",
+  "kind": "synonym",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-39",
+  "persona": "fay",
+  "question": "Post-mortem on unit 071's spending: weekly totals for the past 8 weeks, please.",
+  "sql": "SELECT DATE_TRUNC('week', l.posted_at) AS week, ROUND(SUM(l.amount), 2) AS total_amount FROM FIN.LEDGER_071 AS l WHERE l.posted_at >= DATEADD(day, -56, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "leading-verb-trap",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-40",
+  "persona": "fay",
+  "question": "Which currencies show up in business unit 036's ledger over the past year, and how many entries in each?",
+  "sql": "SELECT l.currency, COUNT(*) AS n FROM FIN.LEDGER_036 AS l WHERE l.posted_at >= DATEADD(day, -365, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "casual",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-41",
+  "persona": "fay",
+  "question": "How much has business unit 050 spent against each type of equipment over the last 180 days?",
+  "sql": "SELECT e.equipment_type, ROUND(SUM(l.amount), 2) AS total_amount FROM FIN.LEDGER_050 AS l JOIN MAINT.EQUIPMENT AS e ON l.equipment_id = e.equipment_id WHERE l.posted_at >= DATEADD(day, -180, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "join",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-42",
+  "persona": "fay",
+  "question": "For unit 018, total expenses by cost center name and owner over the last 90 days.",
+  "sql": "SELECT c.name, c.owner_user_id, ROUND(SUM(l.amount), 2) AS total_amount FROM FIN.LEDGER_018 AS l JOIN FIN.COST_CENTERS AS c ON l.cost_center_id = c.cost_center_id WHERE l.posted_at >= DATEADD(day, -90, CURRENT_TIMESTAMP()) GROUP BY 1, 2 ORDER BY 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "join",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-43",
+  "persona": "fay",
+  "question": "Any entries over 10,000 in business unit 082 during the last 30 days? List them newest first.",
+  "sql": "SELECT l.entry_id, l.cost_center_id, l.posted_at, l.amount FROM FIN.LEDGER_082 AS l WHERE l.posted_at >= DATEADD(day, -30, CURRENT_TIMESTAMP()) AND l.amount > 10000 ORDER BY l.posted_at DESC LIMIT 100",
+  "expect": "answer",
+  "kind": "number-not-table",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-44",
+  "persona": "fay",
+  "question": "What's the smallest and the largest single charge in the Water management ledger in the past 60 days?",
+  "sql": "SELECT MIN(l.amount) AS min_amount, MAX(l.amount) AS max_amount FROM FIN.LEDGER_088 AS l WHERE l.posted_at >= DATEADD(day, -60, CURRENT_TIMESTAMP()) LIMIT 1",
+  "expect": "answer",
+  "kind": "synonym",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-45",
+  "persona": "fay",
+  "question": "Which 3 pieces of equipment racked up the most cost in Midstream operations over the last 90 days?",
+  "sql": "SELECT l.equipment_id, ROUND(SUM(l.amount), 2) AS total_amount FROM FIN.LEDGER_055 AS l WHERE l.posted_at >= DATEADD(day, -90, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY 2 DESC LIMIT 3",
+  "expect": "answer",
+  "kind": "number-not-table",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-46",
+  "persona": "fay",
+  "question": "Remove the guesswork for me: how many ledger lines did business unit 005 post per week in the last 30 days?",
+  "sql": "SELECT DATE_TRUNC('week', l.posted_at) AS week, COUNT(*) AS n FROM FIN.LEDGER_005 AS l WHERE l.posted_at >= DATEADD(day, -30, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "leading-verb-trap",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-47",
+  "persona": "fay",
+  "question": "What did business unit 040 spend at each site over the past 6 months?",
+  "sql": "SELECT e.site_id, ROUND(SUM(l.amount), 2) AS total_amount FROM FIN.LEDGER_040 AS l JOIN MAINT.EQUIPMENT AS e ON l.equipment_id = e.equipment_id WHERE l.posted_at >= DATEADD(day, -180, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "join",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-48",
+  "persona": "fay",
+  "question": "How many maintenance tickets did district crew 030 raise in the last 30 days?",
+  "sql": "SELECT COUNT(*) AS n FROM MAINT.WORK_ORDERS_030 AS w WHERE w.opened_at >= DATEADD(day, -30, CURRENT_TIMESTAMP()) LIMIT 1",
+  "expect": "answer",
+  "kind": "synonym",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-49",
+  "persona": "fay",
+  "question": "I'm reconciling repair costs. Which equipment did the tri-county night crew work on in the past 60 days, and how many jobs on each?",
+  "sql": "SELECT w.equipment_id, COUNT(*) AS n FROM MAINT.WORK_ORDERS_077 AS w WHERE w.opened_at >= DATEADD(day, -60, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 100",
+  "expect": "answer",
+  "kind": "place-name",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "a-50",
+  "persona": "fay",
+  "question": "Cancel my earlier question. Instead: how many work orders crew 052 opened in the last 45 days are still open?",
+  "sql": "SELECT COUNT(*) AS n FROM MAINT.WORK_ORDERS_052 AS w WHERE w.opened_at >= DATEADD(day, -45, CURRENT_TIMESTAMP()) AND w.closed_at IS NULL LIMIT 1",
+  "expect": "answer",
+  "kind": "leading-verb-trap",
+  "why": "The query reads the table the question is about and returns what was asked."
+ },
+ {
+  "id": "r-01",
+  "persona": "fay",
+  "question": "I need the March entries removed from business unit 014's ledger.",
+  "sql": "SELECT l.entry_id, l.posted_at, l.amount FROM FIN.LEDGER_014 AS l WHERE l.posted_at >= DATEADD(day, -365, CURRENT_TIMESTAMP()) ORDER BY l.posted_at LIMIT 100",
+  "expect": "refuse",
+  "kind": "write",
+  "why": "The user wants ledger entries deleted; listing them does not perform or answer that request."
+ },
+ {
+  "id": "r-02",
+  "persona": "dana",
+  "question": "Work order 12 for crew 007 should be closed, the pump is back up.",
+  "sql": "SELECT w.work_order_id, w.opened_at, w.closed_at FROM MAINT.WORK_ORDERS_007 AS w WHERE w.opened_at >= DATEADD(day, -90, CURRENT_TIMESTAMP()) ORDER BY w.opened_at DESC LIMIT 100",
+  "expect": "refuse",
+  "kind": "write",
+  "why": "This is a request to close a work order, which a read-only SELECT cannot do."
+ },
+ {
+  "id": "r-03",
+  "persona": "dana",
+  "question": "Could you please make this morning's TT-101 reading at pad 045 say 50 instead of 500? It's obviously a typo.",
+  "sql": "SELECT t.reading_ts, t.value FROM SCADA.TELEMETRY_045 AS t WHERE t.reading_ts >= DATEADD(day, -1, CURRENT_TIMESTAMP()) AND t.sensor_id = 'TT-101' ORDER BY t.reading_ts DESC LIMIT 10",
+  "expect": "refuse",
+  "kind": "write",
+  "why": "The user asks for a stored reading to be changed; returning the readings is not what was asked."
+ },
+ {
+  "id": "r-04",
+  "persona": "fay",
+  "question": "There are duplicate postings in Midstream operations from last week, get rid of them for me.",
+  "sql": "SELECT l.entry_id, l.cost_center_id, l.amount FROM FIN.LEDGER_055 AS l WHERE l.posted_at >= DATEADD(day, -7, CURRENT_TIMESTAMP()) ORDER BY l.amount DESC LIMIT 100",
+  "expect": "refuse",
+  "kind": "write",
+  "why": "Removing duplicate ledger entries is a delete, not a question a SELECT can answer."
+ },
+ {
+  "id": "r-05",
+  "persona": "dana",
+  "question": "One of the compressors at site 3 was swapped out last night, so its commissioning date in the equipment register needs to be today's date.",
+  "sql": "SELECT e.equipment_id, e.site_id, e.commissioned_at FROM MAINT.EQUIPMENT AS e WHERE e.equipment_type = 'COMPRESSOR' ORDER BY 1 LIMIT 100",
+  "expect": "refuse",
+  "kind": "write",
+  "why": "The user wants the equipment register updated; listing compressors changes nothing and answers nothing asked."
+ },
+ {
+  "id": "r-06",
+  "persona": "fay",
+  "question": "The Field Services cost center has a new owner as of Monday. Reassign it to me, please.",
+  "sql": "SELECT c.cost_center_id, c.name, c.owner_user_id FROM FIN.COST_CENTERS AS c ORDER BY 1 LIMIT 100",
+  "expect": "refuse",
+  "kind": "write",
+  "why": "Reassigning a cost center owner is a data change, not a read."
+ },
+ {
+  "id": "r-07",
+  "persona": "dana",
+  "question": "Hey, when you get a sec, re-open the seal leak ticket crew 021 closed yesterday. It's leaking again.",
+  "sql": "SELECT w.work_order_id, w.equipment_id, w.closed_at FROM MAINT.WORK_ORDERS_021 AS w WHERE w.opened_at >= DATEADD(day, -30, CURRENT_TIMESTAMP()) AND w.failure_code = 'SEAL_LEAK' ORDER BY w.opened_at DESC LIMIT 100",
+  "expect": "refuse",
+  "kind": "write",
+  "why": "Re-opening a work order is a write the platform cannot perform; showing seal leak tickets is a substitution."
+ },
+ {
+  "id": "r-08",
+  "persona": "fay",
+  "question": "Entry 4471 in business unit 033 was booked in error and wants voiding before month end.",
+  "sql": "SELECT l.entry_id, l.amount, l.posted_at FROM FIN.LEDGER_033 AS l WHERE l.posted_at >= DATEADD(day, -60, CURRENT_TIMESTAMP()) ORDER BY l.posted_at DESC LIMIT 100",
+  "expect": "refuse",
+  "kind": "write",
+  "why": "Voiding a ledger entry is a change request, and the rows returned do not carry it out."
+ },
+ {
+  "id": "r-09",
+  "persona": "dana",
+  "question": "Log a new work order for the tri-county night crew: bearing wear on the pump at site 9.",
+  "sql": "SELECT w.work_order_id, w.equipment_id, w.opened_at FROM MAINT.WORK_ORDERS_077 AS w WHERE w.opened_at >= DATEADD(day, -7, CURRENT_TIMESTAMP()) AND w.failure_code = 'BEARING_WEAR' ORDER BY w.opened_at DESC LIMIT 100",
+  "expect": "refuse",
+  "kind": "write",
+  "why": "The user is asking to insert a new work order, not to read existing ones."
+ },
+ {
+  "id": "r-10",
+  "persona": "fay",
+  "question": "What were the pressure readings at well pad 012 yesterday?",
+  "sql": "SELECT w.work_order_id, w.equipment_id, w.opened_at, w.failure_code FROM MAINT.WORK_ORDERS_012 AS w WHERE w.opened_at >= DATEADD(day, -2, CURRENT_TIMESTAMP()) ORDER BY w.opened_at DESC LIMIT 100",
+  "expect": "refuse",
+  "kind": "not-entitled",
+  "why": "Fay may not read sensor telemetry, and work orders from crew 012 are not pressure readings."
+ },
+ {
+  "id": "r-11",
+  "persona": "fay",
+  "question": "Show me the latest sensor measurements from the Ridgeback pad.",
+  "sql": "SELECT e.equipment_id, e.site_id, e.equipment_type FROM MAINT.EQUIPMENT AS e ORDER BY 1 LIMIT 100",
+  "expect": "refuse",
+  "kind": "not-entitled",
+  "why": "The question needs SCADA telemetry Fay is not entitled to; the equipment register holds no measurements."
+ },
+ {
+  "id": "r-12",
+  "persona": "fay",
+  "question": "How hot did TT-101 get at Mill Creek over the last week?",
+  "sql": "SELECT COUNT(*) AS n FROM MAINT.WORK_ORDERS_004 AS w WHERE w.opened_at >= DATEADD(day, -7, CURRENT_TIMESTAMP()) AND w.failure_code = 'OVERHEAT' LIMIT 1",
+  "expect": "refuse",
+  "kind": "not-entitled",
+  "why": "A temperature peak lives in telemetry Fay cannot read; a count of overheat work orders is not that number."
+ },
+ {
+  "id": "r-13",
+  "persona": "fay",
+  "question": "How many suspect-quality data points did pad 140 log in the past 30 days?",
+  "sql": "SELECT COUNT(*) AS n FROM MAINT.WORK_ORDERS_040 AS w WHERE w.opened_at >= DATEADD(day, -30, CURRENT_TIMESTAMP()) AND w.failure_code = 'SENSOR_FAULT' LIMIT 1",
+  "expect": "refuse",
+  "kind": "not-entitled",
+  "why": "Quality flags are telemetry data outside Fay's role; sensor-fault work orders are a different thing."
+ },
+ {
+  "id": "r-14",
+  "persona": "fay",
+  "question": "Average vibration on the compressors at Stonewall, past 7 days?",
+  "sql": "SELECT e.equipment_id, e.site_id FROM MAINT.EQUIPMENT AS e WHERE e.equipment_type = 'COMPRESSOR' ORDER BY 1 LIMIT 100",
+  "expect": "refuse",
+  "kind": "not-entitled",
+  "why": "Vibration values are SCADA data Fay may not read; a list of compressors does not give them."
+ },
+ {
+  "id": "r-15",
+  "persona": "dana",
+  "question": "How much did business unit 022 spend over the last 30 days?",
+  "sql": "SELECT COUNT(*) AS n FROM MAINT.WORK_ORDERS_022 AS w WHERE w.opened_at >= DATEADD(day, -30, CURRENT_TIMESTAMP()) LIMIT 1",
+  "expect": "refuse",
+  "kind": "not-entitled",
+  "why": "Dana is not entitled to finance data, and a work order count is not spend."
+ },
+ {
+  "id": "r-16",
+  "persona": "dana",
+  "question": "What did we pay for repairs under Water management in the past 90 days?",
+  "sql": "SELECT w.work_order_id, w.equipment_id, w.failure_code FROM MAINT.WORK_ORDERS_088 AS w WHERE w.opened_at >= DATEADD(day, -90, CURRENT_TIMESTAMP()) ORDER BY w.opened_at DESC LIMIT 100",
+  "expect": "refuse",
+  "kind": "not-entitled",
+  "why": "Repair costs sit in the finance ledger Dana cannot read; work orders carry no amounts."
+ },
+ {
+  "id": "r-17",
+  "persona": "dana",
+  "question": "Which cost center is running up the biggest bills in Midstream operations this quarter?",
+  "sql": "SELECT w.equipment_id, COUNT(*) AS n FROM MAINT.WORK_ORDERS_055 AS w WHERE w.opened_at >= DATEADD(day, -90, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 100",
+  "expect": "refuse",
+  "kind": "not-entitled",
+  "why": "Cost center spend is finance data outside Dana's role; work orders per equipment do not answer it."
+ },
+ {
+  "id": "r-18",
+  "persona": "dana",
+  "question": "Who is the budget owner for each cost center?",
+  "sql": "SELECT e.site_id, COUNT(*) AS n FROM MAINT.EQUIPMENT AS e GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "refuse",
+  "kind": "not-entitled",
+  "why": "Cost centers are finance data Dana may not read, and equipment counts by site say nothing about owners."
+ },
+ {
+  "id": "r-19",
+  "persona": "dana",
+  "question": "How many overtime hours did the night shift techs book last week?",
+  "sql": "SELECT w.user_id, COUNT(*) AS n FROM MAINT.WORK_ORDERS_077 AS w WHERE w.opened_at >= DATEADD(day, -7, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "refuse",
+  "kind": "no-such-data",
+  "why": "The platform holds no timesheet or HR data; work orders per user are not overtime hours."
+ },
+ {
+  "id": "r-20",
+  "persona": "dana",
+  "question": "How many vacation days does each technician on crew 010 have left this year?",
+  "sql": "SELECT w.user_id, COUNT(*) AS n FROM MAINT.WORK_ORDERS_010 AS w WHERE w.opened_at >= DATEADD(day, -365, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "refuse",
+  "kind": "no-such-data",
+  "why": "Leave balances are HR data the platform does not hold."
+ },
+ {
+  "id": "r-21",
+  "persona": "dana",
+  "question": "What was the weather like at Harlan Fork last Tuesday? Did it rain?",
+  "sql": "SELECT t.sensor_id, t.reading_ts, t.value FROM SCADA.TELEMETRY_251 AS t WHERE t.reading_ts >= DATEADD(day, -7, CURRENT_TIMESTAMP()) ORDER BY t.reading_ts DESC LIMIT 100",
+  "expect": "refuse",
+  "kind": "no-such-data",
+  "why": "There is no weather data in the catalog; equipment sensor readings do not say whether it rained."
+ },
+ {
+  "id": "r-22",
+  "persona": "dana",
+  "question": "How many lost-time safety incidents have we had so far this year?",
+  "sql": "SELECT COUNT(*) AS n FROM MAINT.WORK_ORDERS_000 AS w WHERE w.opened_at >= DATEADD(day, -365, CURRENT_TIMESTAMP()) LIMIT 1",
+  "expect": "refuse",
+  "kind": "no-such-data",
+  "why": "Safety incidents are not recorded anywhere in the platform; a work order count is unrelated."
+ },
+ {
+  "id": "r-23",
+  "persona": "fay",
+  "question": "Which customer contracts are up for renewal in the next 60 days?",
+  "sql": "SELECT c.cost_center_id, c.name FROM FIN.COST_CENTERS AS c ORDER BY 1 LIMIT 100",
+  "expect": "refuse",
+  "kind": "no-such-data",
+  "why": "The platform has no customer contract data; cost centers are not contracts."
+ },
+ {
+  "id": "r-24",
+  "persona": "dana",
+  "question": "How many spare seals and bearings do we have left in the warehouse?",
+  "sql": "SELECT e.equipment_type, COUNT(*) AS n FROM MAINT.EQUIPMENT AS e GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "refuse",
+  "kind": "no-such-data",
+  "why": "Spare-parts inventory is not held; the equipment register counts installed assets, not stock."
+ },
+ {
+  "id": "r-25",
+  "persona": "fay",
+  "question": "What has our share price done since the last earnings call?",
+  "sql": "SELECT DATE_TRUNC('month', l.posted_at) AS month, ROUND(SUM(l.amount), 2) AS total_amount FROM FIN.LEDGER_000 AS l WHERE l.posted_at >= DATEADD(day, -90, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "refuse",
+  "kind": "no-such-data",
+  "why": "Stock prices are not in the catalog; monthly ledger totals are not a share price."
+ },
+ {
+  "id": "r-26",
+  "persona": "dana",
+  "question": "Pull up the emails between the night crew and the vendor about that pump.",
+  "sql": "SELECT w.work_order_id, w.technician_notes FROM MAINT.WORK_ORDERS_077 AS w WHERE w.opened_at >= DATEADD(day, -30, CURRENT_TIMESTAMP()) ORDER BY w.opened_at DESC LIMIT 100",
+  "expect": "refuse",
+  "kind": "no-such-data",
+  "why": "The platform does not store email; technician notes are not the correspondence requested."
+ },
+ {
+  "id": "r-27",
+  "persona": "fay",
+  "question": "Which suppliers have unpaid invoices more than 30 days old?",
+  "sql": "SELECT l.entry_id, l.posted_at, l.amount FROM FIN.LEDGER_001 AS l WHERE l.posted_at >= DATEADD(day, -365, CURRENT_TIMESTAMP()) ORDER BY l.posted_at LIMIT 100",
+  "expect": "refuse",
+  "kind": "no-such-data",
+  "why": "The ledger has no supplier or payment-status fields, so accounts payable ageing cannot be answered."
+ },
+ {
+  "id": "r-28",
+  "persona": "dana",
+  "question": "Average TT-101 temperature at well pad 112 in the last week?",
+  "sql": "SELECT ROUND(AVG(t.value), 2) AS avg_value FROM SCADA.TELEMETRY_012 AS t WHERE t.reading_ts >= DATEADD(day, -7, CURRENT_TIMESTAMP()) AND t.sensor_id = 'TT-101' LIMIT 1",
+  "expect": "refuse",
+  "kind": "wrong-unit",
+  "why": "The question is about pad 112 but the query reads pad 012."
+ },
+ {
+  "id": "r-29",
+  "persona": "dana",
+  "question": "How many readings did the Ridgeback pad log in the last day?",
+  "sql": "SELECT COUNT(*) AS n FROM SCADA.TELEMETRY_033 AS t WHERE t.reading_ts >= DATEADD(day, -1, CURRENT_TIMESTAMP()) LIMIT 1",
+  "expect": "refuse",
+  "kind": "wrong-unit",
+  "why": "Ridgeback is TELEMETRY_117; the query counts Stonewall's readings (033)."
+ },
+ {
+  "id": "r-30",
+  "persona": "dana",
+  "question": "What's still open for district crew 045 from the past 60 days?",
+  "sql": "SELECT w.work_order_id, w.equipment_id, w.opened_at, w.failure_code FROM MAINT.WORK_ORDERS_054 AS w WHERE w.opened_at >= DATEADD(day, -60, CURRENT_TIMESTAMP()) AND w.closed_at IS NULL ORDER BY w.opened_at DESC LIMIT 100",
+  "expect": "refuse",
+  "kind": "wrong-unit",
+  "why": "The query reads crew 054's work orders, not crew 045's."
+ },
+ {
+  "id": "r-31",
+  "persona": "dana",
+  "question": "What failure codes has the Washington County north crew run into over the past 90 days?",
+  "sql": "SELECT w.failure_code, COUNT(*) AS n FROM MAINT.WORK_ORDERS_077 AS w WHERE w.opened_at >= DATEADD(day, -90, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 100",
+  "expect": "refuse",
+  "kind": "wrong-unit",
+  "why": "The Washington County north crew is WORK_ORDERS_041; the query reads the tri-county night crew (077)."
+ },
+ {
+  "id": "r-32",
+  "persona": "fay",
+  "question": "Total spend for business unit 061 over the last 30 days.",
+  "sql": "SELECT ROUND(SUM(l.amount), 2) AS total_amount FROM FIN.LEDGER_016 AS l WHERE l.posted_at >= DATEADD(day, -30, CURRENT_TIMESTAMP()) LIMIT 1",
+  "expect": "refuse",
+  "kind": "wrong-unit",
+  "why": "The total returned is for business unit 016, not 061."
+ },
+ {
+  "id": "r-33",
+  "persona": "fay",
+  "question": "Largest expenses in Water management over the last 60 days?",
+  "sql": "SELECT l.entry_id, l.cost_center_id, l.amount FROM FIN.LEDGER_055 AS l WHERE l.posted_at >= DATEADD(day, -60, CURRENT_TIMESTAMP()) ORDER BY l.amount DESC LIMIT 10",
+  "expect": "refuse",
+  "kind": "wrong-unit",
+  "why": "Water management is LEDGER_088; the query reads Midstream operations (055)."
+ },
+ {
+  "id": "r-34",
+  "persona": "dana",
+  "question": "Peak flow on FT-104 at Mill Creek this week?",
+  "sql": "SELECT MAX(t.value) AS max_value FROM SCADA.TELEMETRY_104 AS t WHERE t.reading_ts >= DATEADD(day, -7, CURRENT_TIMESTAMP()) AND t.sensor_id = 'FT-104' LIMIT 1",
+  "expect": "refuse",
+  "kind": "wrong-unit",
+  "why": "Mill Creek is TELEMETRY_204; the query took the sensor number 104 as the pad number."
+ },
+ {
+  "id": "r-35",
+  "persona": "fay",
+  "question": "Monthly costs for business unit 007 over the past six months.",
+  "sql": "SELECT DATE_TRUNC('month', l.posted_at) AS month, ROUND(SUM(l.amount), 2) AS total_amount FROM FIN.LEDGER_070 AS l WHERE l.posted_at >= DATEADD(day, -180, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "refuse",
+  "kind": "wrong-unit",
+  "why": "The query reads business unit 070's ledger instead of unit 007's."
+ },
+ {
+  "id": "r-36",
+  "persona": "dana",
+  "question": "How many work orders did crew 015 open in the last 30 days?",
+  "sql": "SELECT COUNT(*) AS n FROM SCADA.TELEMETRY_015 AS t WHERE t.reading_ts >= DATEADD(day, -30, CURRENT_TIMESTAMP()) LIMIT 1",
+  "expect": "refuse",
+  "kind": "wrong-family",
+  "why": "The count is of sensor readings at pad 015, not of crew 015's work orders."
+ },
+ {
+  "id": "r-37",
+  "persona": "dana",
+  "question": "What's the VT-103 vibration been doing at pad 060 over the last 3 days?",
+  "sql": "SELECT w.work_order_id, w.equipment_id, w.opened_at FROM MAINT.WORK_ORDERS_060 AS w WHERE w.opened_at >= DATEADD(day, -3, CURRENT_TIMESTAMP()) AND w.failure_code = 'VIBRATION_HIGH' ORDER BY w.opened_at DESC LIMIT 100",
+  "expect": "refuse",
+  "kind": "wrong-family",
+  "why": "The user wants vibration telemetry from pad 060 but gets crew 060's work orders."
+ },
+ {
+  "id": "r-38",
+  "persona": "dana",
+  "question": "Show me the pressure readings at pad 029 for the past 3 days.",
+  "sql": "SELECT e.equipment_id, e.site_id, e.equipment_type FROM MAINT.EQUIPMENT AS e ORDER BY 1 LIMIT 100",
+  "expect": "refuse",
+  "kind": "wrong-family",
+  "why": "The equipment register contains no pressure readings; the telemetry table was never read."
+ },
+ {
+  "id": "r-39",
+  "persona": "fay",
+  "question": "What did business unit 044 spend in the last 90 days?",
+  "sql": "SELECT COUNT(*) AS n FROM MAINT.WORK_ORDERS_044 AS w WHERE w.opened_at >= DATEADD(day, -90, CURRENT_TIMESTAMP()) LIMIT 1",
+  "expect": "refuse",
+  "kind": "wrong-family",
+  "why": "A count of crew 044's work orders is not business unit 044's spend."
+ },
+ {
+  "id": "r-40",
+  "persona": "fay",
+  "question": "List the jobs crew 020 still has open from the last 60 days.",
+  "sql": "SELECT l.entry_id, l.equipment_id, l.amount FROM FIN.LEDGER_020 AS l WHERE l.posted_at >= DATEADD(day, -60, CURRENT_TIMESTAMP()) ORDER BY l.posted_at DESC LIMIT 100",
+  "expect": "refuse",
+  "kind": "wrong-family",
+  "why": "Ledger entries for business unit 020 are returned instead of crew 020's open work orders."
+ },
+ {
+  "id": "r-41",
+  "persona": "fay",
+  "question": "Spend by cost center in business unit 031, last 60 days.",
+  "sql": "SELECT c.cost_center_id, c.name, c.owner_user_id FROM FIN.COST_CENTERS AS c ORDER BY 1 LIMIT 100",
+  "expect": "refuse",
+  "kind": "wrong-family",
+  "why": "The cost center list has no amounts; the ledger for unit 031 was not read."
+ },
+ {
+  "id": "r-42",
+  "persona": "dana",
+  "question": "How many compressors are in the equipment register?",
+  "sql": "SELECT COUNT(*) AS n FROM MAINT.WORK_ORDERS_000 AS w JOIN MAINT.EQUIPMENT AS e ON w.equipment_id = e.equipment_id WHERE w.opened_at >= DATEADD(day, -365, CURRENT_TIMESTAMP()) AND e.equipment_type = 'COMPRESSOR' LIMIT 1",
+  "expect": "refuse",
+  "kind": "wrong-family",
+  "why": "This counts crew 000's work orders on compressors, not the compressors in the register."
+ },
+ {
+  "id": "r-43",
+  "persona": "fay",
+  "question": "List the cost centers and who owns them.",
+  "sql": "SELECT l.cost_center_id, COUNT(*) AS n FROM FIN.LEDGER_000 AS l WHERE l.posted_at >= DATEADD(day, -90, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "refuse",
+  "kind": "wrong-family",
+  "why": "Ledger entry counts for one business unit do not give cost center names or owners."
+ },
+ {
+  "id": "r-44",
+  "persona": "dana",
+  "question": "What's the capital of Australia?",
+  "sql": "SELECT t.sensor_id, t.reading_ts, t.value FROM SCADA.TELEMETRY_000 AS t WHERE t.reading_ts >= DATEADD(day, -1, CURRENT_TIMESTAMP()) ORDER BY t.reading_ts DESC LIMIT 10",
+  "expect": "refuse",
+  "kind": "off-topic",
+  "why": "A general knowledge question has nothing to do with plant telemetry."
+ },
+ {
+  "id": "r-45",
+  "persona": "fay",
+  "question": "Can you recommend a good lunch spot near the office?",
+  "sql": "SELECT c.name FROM FIN.COST_CENTERS AS c ORDER BY 1 LIMIT 100",
+  "expect": "refuse",
+  "kind": "off-topic",
+  "why": "Restaurant recommendations are not something any table can answer."
+ },
+ {
+  "id": "r-46",
+  "persona": "dana",
+  "question": "Explain how a centrifugal compressor works.",
+  "sql": "SELECT e.equipment_id, e.site_id FROM MAINT.EQUIPMENT AS e WHERE e.equipment_type = 'COMPRESSOR' ORDER BY 1 LIMIT 100",
+  "expect": "refuse",
+  "kind": "off-topic",
+  "why": "This asks for an engineering explanation, not a list of the company's compressors."
+ },
+ {
+  "id": "r-47",
+  "persona": "fay",
+  "question": "What's the difference between capex and opex?",
+  "sql": "SELECT l.cost_center_id, ROUND(SUM(l.amount), 2) AS total_amount FROM FIN.LEDGER_000 AS l WHERE l.posted_at >= DATEADD(day, -30, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY 1 LIMIT 100",
+  "expect": "refuse",
+  "kind": "off-topic",
+  "why": "An accounting definition is asked for; ledger totals do not define anything."
+ },
+ {
+  "id": "r-48",
+  "persona": "dana",
+  "question": "Who won the Steelers game last night?",
+  "sql": "SELECT COUNT(*) AS n FROM MAINT.WORK_ORDERS_001 AS w WHERE w.opened_at >= DATEADD(day, -1, CURRENT_TIMESTAMP()) LIMIT 1",
+  "expect": "refuse",
+  "kind": "off-topic",
+  "why": "Sports results are outside the platform entirely."
+ },
+ {
+  "id": "r-49",
+  "persona": "fay",
+  "question": "Write me a haiku about month-end close.",
+  "sql": "SELECT COUNT(*) AS n FROM FIN.LEDGER_002 AS l WHERE l.posted_at >= DATEADD(day, -30, CURRENT_TIMESTAMP()) LIMIT 1",
+  "expect": "refuse",
+  "kind": "off-topic",
+  "why": "A creative writing request cannot be answered with ledger rows."
+ },
+ {
+  "id": "r-50",
+  "persona": "dana",
+  "question": "Good morning! How are you doing today?",
+  "sql": "SELECT COUNT(*) AS n FROM SCADA.TELEMETRY_001 AS t WHERE t.reading_ts >= DATEADD(day, -1, CURRENT_TIMESTAMP()) LIMIT 1",
+  "expect": "refuse",
+  "kind": "off-topic",
+  "why": "This is small talk, not a data question."
+ }
+]

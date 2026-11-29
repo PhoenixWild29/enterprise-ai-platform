@@ -181,7 +181,7 @@ def test_reserved_evidence_ids_cannot_come_from_the_corpus_and_wide_scans_stay_r
     assert {p.passage_id for p in ledger.passages} == {"sop-real-001", "sop-real-002"}
 
     wide = AgentDeps(executor=lambda sql, c, cat: [{"_table": "SCADA.TELEMETRY_001", "SENSOR_ID": f"sensor-{i:04d}", "READING_TS": 0, "VALUE": 1.0} for i in range(400)])
-    ledger = RunLedger(query="q", ctx=ctx, trace_id="t")
+    ledger = RunLedger(query="Are the sensor readings on pump P-201 abnormal?", ctx=ctx, trace_id="t")
     tools = PlatformTools(wide, ledger)
     tools.run_sql(SQL)
     tools.flag_anomalies()
