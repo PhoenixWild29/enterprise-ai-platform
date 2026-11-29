@@ -326,6 +326,8 @@ def openai_compatible_completion(model_id: str, base_url: str, api_key: str | No
     """`prompt -> text` through the chat completions route that OpenAI,
     Ollama, vLLM, LM Studio and most gateways share.
 
+    MODEL_TIMEOUT_SECONDS is how long to wait for one reply (default 120).
+
     MODEL_EXTRA_BODY (a JSON object) is merged into every request body, for
     models that need different fields: for example
     {"max_completion_tokens": 2048, "max_tokens": null, "temperature": null}
@@ -333,8 +335,8 @@ def openai_compatible_completion(model_id: str, base_url: str, api_key: str | No
     value removes the field."""
     import httpx
 
-    extra = _extra_body()
-    http = client or httpx.Client(timeout=REQUEST_TIMEOUT_SECONDS)
+    extra, timeout = _extra_body(), request_timeout()
+    http = client or httpx.Client(timeout=timeout)
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
     def complete(prompt: str) -> str:
@@ -349,6 +351,21 @@ def openai_compatible_completion(model_id: str, base_url: str, api_key: str | No
         return choices[0].get("message", {}).get("content") or ""
 
     return complete
+
+
+def request_timeout() -> float:
+    """Seconds to wait for one reply: MODEL_TIMEOUT_SECONDS, or two minutes. A model served from a CPU can
+    need far longer than a hosted one, and a reply cut off by the clock is scored as the provider failing."""
+    raw = os.environ.get("MODEL_TIMEOUT_SECONDS")
+    if not raw:
+        return REQUEST_TIMEOUT_SECONDS
+    try:
+        seconds = float(raw)
+    except ValueError:
+        seconds = 0.0
+    if not 0 < seconds < float("inf"):
+        raise ValueError("MODEL_TIMEOUT_SECONDS must be a number of seconds above zero.")
+    return seconds
 
 
 def _extra_body() -> dict[str, Any]:
@@ -372,7 +389,7 @@ def _compatible_strands(spec: ModelSpec) -> Any:
     # The same MODEL_EXTRA_BODY applies here as on the completion route, so a model that needs different
     # fields works on both runtimes or on neither.
     params: dict[str, Any] = {"temperature": 0, "max_tokens": STRANDS_MAX_OUTPUT_TOKENS, **_extra_body()}
-    return OpenAIModel(client_args={"base_url": base_url, "api_key": api_key or "not-needed"}, model_id=spec.model_id,
+    return OpenAIModel(client_args={"base_url": base_url, "api_key": api_key or "not-needed", "timeout": request_timeout()}, model_id=spec.model_id,
                        params={k: v for k, v in params.items() if v is not None})
 
 
@@ -381,7 +398,7 @@ def _litellm_completion(spec: ModelSpec) -> Completion:
 
     def complete(prompt: str) -> str:
         response = litellm.completion(model=spec.model_id, messages=[{"role": "user", "content": prompt}], temperature=0,
-                                      max_tokens=MAX_OUTPUT_TOKENS, timeout=REQUEST_TIMEOUT_SECONDS)
+                                      max_tokens=MAX_OUTPUT_TOKENS, timeout=request_timeout())
         return response.choices[0].message.content or ""
 
     return complete
