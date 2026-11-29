@@ -45,6 +45,12 @@ MIN_READINGS = 8
 _MAD_SCALE = 0.6745
 
 
+def _plain(text: Any) -> bool:
+    """Text that takes exactly as much room in a report as it has characters: not blank, not padded, every character
+    printable, and no quote or backslash, which JSON would have to escape. Any language is fine."""
+    return isinstance(text, str) and bool(text) and text == text.strip() and text.isprintable() and not set(text) & {'"', "\\"}
+
+
 def _number(value: Any) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
@@ -381,8 +387,9 @@ class ContextModel:
             model = cls(driver=data["driver"], targets=tuple(data["targets"]), window=data["window"], consecutive=data["consecutive"], limits=limits)
             weights, sigma, low, high = data["weights"], data["sigma"], *data["driver_range"]
             names = (model.driver, *model.targets)
-            if any(not isinstance(n, str) or n != n.strip() or not n or len(n) > MAX_NAME for n in names) or len(names) > MAX_SENSORS:
-                raise ValueError(f"a sensor name is blank, padded with spaces or over {MAX_NAME} characters, or there are over {MAX_SENSORS} sensors")
+            if any(not _plain(n) or len(n) > MAX_NAME for n in names) or len(names) > MAX_SENSORS:
+                raise ValueError(f"a sensor name is blank, padded with spaces, over {MAX_NAME} characters, or holds a quote, a backslash or "
+                                 f"a character that does not print; or there are over {MAX_SENSORS} sensors")
             if len({n.casefold() for n in names}) != len(names):
                 raise ValueError("two sensors have the same name (letter case ignored)")
             if set(weights) != set(model.targets) or set(sigma) != set(model.targets) or set(limits) != set(names):
@@ -436,11 +443,10 @@ class Baseline:
 
     def __post_init__(self) -> None:
         spaced = isinstance(self.interval_seconds, numbers.Real) and not isinstance(self.interval_seconds, bool) and _number(self.interval_seconds) and self.interval_seconds > 0
-        named = (all(isinstance(v, str) and v and v == v.strip() for v in (self.equipment_id, self.source))
-                 and len(self.equipment_id) <= MAX_NAME and len(self.source) <= MAX_SOURCE)
+        named = _plain(self.equipment_id) and _plain(self.source) and len(self.equipment_id) <= MAX_NAME and len(self.source) <= MAX_SOURCE
         if not (spaced and named and isinstance(self.model, ContextModel) and self.model.weights and self.model.threshold is not None):
             raise ValueError(f"A baseline needs an equipment id of at most {MAX_NAME} characters, where its healthy data came from in at most "
-                             f"{MAX_SOURCE}, neither padded with spaces, a sampling interval in seconds above zero, and a fitted and calibrated model.")
+                             f"{MAX_SOURCE}, neither padded with spaces nor holding a quote, a backslash or a character that does not print, a sampling interval in seconds above zero, and a fitted and calibrated model.")
 
     @property
     def sensors(self) -> tuple[str, ...]:
@@ -477,7 +483,12 @@ def _seconds(value: Any) -> float | None:
             return None
     if not isinstance(value, datetime):
         return None
-    return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).timestamp()
+    try:
+        seconds = (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).timestamp()
+        _stamp(seconds)   # a time at the very edge of the calendar can be read and then not written back
+    except (ValueError, OverflowError, OSError):
+        return None
+    return seconds
 
 
 def _reading(value: Any) -> float | None:
@@ -608,7 +619,7 @@ def baseline_scan(
     A report's status is one of:
         alarm          a target sensor ran above its healthy baseline for `consecutive` readings in a row
         no alarm       one unbroken run, judged throughout after warm-up, and nothing ran high
-        inconclusive   no alarm, but part of the readings could not be judged; the note says which
+        inconclusive   no alarm, but part of the readings could not be judged; the note says which, as far as its length allows
         not assessed   the readings could not be judged at all; the note says why
     Only the first two are verdicts. Rows of a machine that was not assessed are handed back, so they still
     get the z-score instead of nothing.

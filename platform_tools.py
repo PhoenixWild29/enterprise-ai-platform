@@ -41,13 +41,33 @@ MAX_ECHO = 40  # characters of a sensor id or a time from a row that a scan repo
 SCAN_SOURCE = "analysis://anomaly-scan"
 
 
+MIN_NOTE = 120  # a note is cut to fit a passage, but never below this: enough to say what was not judged
+
+
+def _dump(report: dict[str, Any]) -> str:
+    # Text is kept as written, not as \uXXXX escapes, so a name counts as many characters here as where its length was capped.
+    return json.dumps(report, sort_keys=True, default=str, ensure_ascii=False)
+
+
 def _fit(report: dict[str, Any], shorten: Any) -> str:
-    """The report as JSON no longer than a passage that can be released whole, cut down by `shorten` until it is."""
-    text = json.dumps(report, sort_keys=True, default=str)
+    """The report as JSON no longer than a passage that can be released whole, cut down by `shorten` until it is.
+    `shorten` must make it shorter every time. If it cannot, this raises: a loop that never ends, or a passage
+    nobody can cite, would both be worse than the tool saying it failed."""
+    text = _dump(report)
     while len(text) > MAX_SPAN_CHARS:
         shorten(report)
-        text = json.dumps(report, sort_keys=True, default=str)
+        shorter = _dump(report)
+        if len(shorter) >= len(text):
+            raise ValueError("A scan report could not be cut to a size that can be released.")
+        text = shorter
     return text
+
+
+def _shorten_note(report: dict[str, Any]) -> None:
+    note = report.get("note", "")
+    report["note"] = note[:max(MIN_NOTE, len(note) - 40)]
+
+
 # Evidence ids the tools mint themselves. A corpus passage may not use one.
 _RESERVED_EVIDENCE_ID = re.compile(r"^(?:row-\d+|anomaly-scan-\d+)$")
 REFUSED = "REFUSED"
@@ -69,7 +89,7 @@ class RunLedger:
     halted: str | None = None  # set by a security violation: the run ends REFUSED whatever happens next
     tool_calls: int = 0
     document_ids: set[str] = field(default_factory=set)  # passages that came from the document corpus
-    anomaly_scans: int = 0  # how many times flag_anomalies ran; only the latest scan stays citable
+    anomaly_scans: int = 0  # scan passages minted so far, for their ids; only the latest scan's passages stay citable
 
     def record(self, node: str, event_type: str, message: str, status: GateStatus | None = None, **detail: Any) -> None:
         self.audit.append(AuditEvent(node=node, event_type=event_type, status=status, message=message, detail=detail))  # type: ignore[arg-type]
@@ -93,7 +113,7 @@ class PlatformTools:
         entitled = [
             p for p in found
             if p.domain is not None and p.domain in self._ledger.ctx.allowed_domains
-            and not _RESERVED_EVIDENCE_ID.match(p.passage_id)
+            and not _RESERVED_EVIDENCE_ID.match(p.passage_id) and p.source != SCAN_SOURCE
         ]
         return sorted(entitled, key=lambda p: p.score, reverse=True)[:MAX_PASSAGES]
 
@@ -235,7 +255,8 @@ class PlatformTools:
                 anomaly["sensor"], anomaly["time"] = str(anomaly["sensor"])[:MAX_ECHO], str(anomaly["time"])[:MAX_ECHO]
             # Evidence is released whole or not at all, so every part of a scan must fit in one releasable passage.
             # The parts are cut down until they do: fewer readings listed, fewer machines named, a shorter note.
-            texts = [_fit(report, lambda r: r["anomalies"].pop() if r["anomalies"] else r["sensors_not_assessed"].pop())]
+            # Unassessed sensor names go before anomalous readings: the count of them stays, and a reading is the finding.
+            texts = [_fit(report, lambda r: r["sensors_not_assessed"].pop() if r["sensors_not_assessed"] else r["anomalies"].pop())]
             if self._deps.baselines:
                 order = ("alarm", "not assessed", "inconclusive", "no alarm")   # what most needs a person first; a clean verdict last
                 machines.sort(key=lambda m: order.index(m["status"]))
@@ -256,7 +277,7 @@ class PlatformTools:
                     r["other_machines_not_named"] += 1
 
                 texts.append(_fit(summary, name_one_fewer))
-                texts += [_fit(dict(m), lambda r: r.__setitem__("note", r["note"][:-40])) for m in machines[:MAX_MACHINES_LISTED]]
+                texts += [_fit(dict(m), _shorten_note) for m in machines[:MAX_MACHINES_LISTED]]
         except Exception as err:  # noqa: BLE001 - a reading no detector can take in is a refusal, not a crash and not a clean result
             logger.exception("flag_anomalies.failed")
             ledger.record("flag_anomalies", "tool_call", f"Detection failed ({type(err).__name__})", GateStatus.REFUSED)
