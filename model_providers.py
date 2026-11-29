@@ -20,7 +20,8 @@ without calling anything, so a run can refuse to start instead of failing
 halfway through. `register` adds a provider, which is how the tests plug in
 a scripted one and how a locally hosted model would be added.
 
-Nothing here has been run against a live provider. The request shapes for
+Only the ollama provider's completion route has been run against a live
+server, once, in the live-eval CI job. The request shapes for
 the OpenAI-compatible route are tested against a fake HTTP server; the
 Anthropic, Bedrock and LiteLLM routes delegate to their SDKs.
 """

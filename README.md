@@ -99,7 +99,7 @@ curl -s -X POST localhost:8000/v1/query -H "authorization: Bearer $TOKEN" \
 | `CHECKPOINT_BACKEND` | `sqlite` (default), `postgres`, `memory` | `CHECKPOINT_SQLITE_PATH` (default `.data/checkpoints.sqlite`) or `CHECKPOINT_DSN` |
 | `AGENT_BACKEND` | `simulated` (default), `llm` | `llm` needs `AGENT_MODEL`. With `MODEL_PROVIDER=bedrock` it must be a bare Bedrock model id or ARN (any provider prefix, including `bedrock:`, is refused at startup). With any other provider it is a model id for that provider, or `provider:model_id` |
 | `MODEL_PROVIDER` | `bedrock` (default), or any provider in `model_providers.py` (`anthropic`, `openai`, `ollama`, `compatible`, `litellm`) | Production requires `bedrock`, which also gives per-role models (`MODEL_ROUTER`, `MODEL_SQL`, `MODEL_SYNTH`, `MODEL_VERIFIER`), budgets and cost metering. The others use one model for every role, with one retry and no budget |
-| `MODEL_TIMEOUT_SECONDS` | seconds, up to 86400 | How long to wait for one model reply from an `openai`, `ollama` or `compatible` model on either runtime, or a `litellm` completion (default 120). Anthropic and Bedrock ignore it. A CPU-served model needs more |
+| `MODEL_TIMEOUT_SECONDS` | seconds, up to 86400 | How long to wait for one model reply from an `openai`, `ollama` or `compatible` model on either runtime, or a `litellm` completion. Unset, the completion routes wait 120 seconds and the Strands runtime keeps its SDK's own default. Anthropic and Bedrock ignore it. A CPU-served model needs more |
 | `MAX_TOKENS_PER_REQUEST` | integer (default 60000) | Token ceiling per request; a request over budget makes no further model calls |
 | `MODEL_PRICES_JSON` | JSON | Prices per million tokens by model id, for cost reporting. Unpriced models are metered in tokens only |
 | `WAREHOUSE_BACKEND` | `simulated` (default), `snowflake` | `snowflake` needs `pip install snowflake-connector-python`, `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_WAREHOUSE`; optional `SNOWFLAKE_DATABASE` |
@@ -218,7 +218,7 @@ because the current API version rejects sampling parameters, so their replies ar
 
 When one run executes several statements with different rows, the Strands agent's answer is graded on the statement whose rows it cited.
 
-A slow model needs a longer wait than the two-minute default for one reply: set `MODEL_TIMEOUT_SECONDS` (up to a day). It applies to
+A slow model needs a longer wait for one reply than the two-minute default of the completion routes: set `MODEL_TIMEOUT_SECONDS` (up to a day). It applies to
 the OpenAI-compatible providers on both runtimes and to the LiteLLM completion. Anthropic and Bedrock models ignore it.
 
 **Scoring a real model in CI.** The `live-eval` workflow runs this evaluation against a real model. It never runs on its own: start it

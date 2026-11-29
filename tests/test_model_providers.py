@@ -129,6 +129,8 @@ def test_the_openai_compatible_route_sends_the_expected_request(monkeypatch):
     monkeypatch.delenv("MODEL_EXTRA_BODY")
     # A slow model gets a longer wait; a setting that is not a time stops the model being built at all.
     assert mp.request_timeout() == 120.0
+    monkeypatch.setenv("MODEL_TIMEOUT_SECONDS", "86400")
+    assert mp.request_timeout() == 86400.0                                # a day is the most it takes
     monkeypatch.setenv("MODEL_TIMEOUT_SECONDS", "900")
     assert mp.request_timeout() == 900.0
     built = []
