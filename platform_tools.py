@@ -37,6 +37,7 @@ MAX_ROWS_SHOWN = 20
 MAX_ANOMALIES_CITED = 6
 MAX_SENSORS_LISTED = 10
 MAX_MACHINES_LISTED = 3
+MAX_ECHO = 64  # characters of a sensor id or a time from a row that a scan report repeats
 # Evidence ids the tools mint themselves. A corpus passage may not use one.
 _RESERVED_EVIDENCE_ID = re.compile(r"^(?:row-\d+|anomaly-scan-\d+)$")
 REFUSED = "REFUSED"
@@ -58,6 +59,7 @@ class RunLedger:
     halted: str | None = None  # set by a security violation: the run ends REFUSED whatever happens next
     tool_calls: int = 0
     document_ids: set[str] = field(default_factory=set)  # passages that came from the document corpus
+    anomaly_scans: int = 0  # how many times flag_anomalies ran; only the latest scan stays citable
 
     def record(self, node: str, event_type: str, message: str, status: GateStatus | None = None, **detail: Any) -> None:
         self.audit.append(AuditEvent(node=node, event_type=event_type, status=status, message=message, detail=detail))  # type: ignore[arg-type]
@@ -204,33 +206,40 @@ class PlatformTools:
         readings = [r for r in ledger.rows if "VALUE" in r]
         if not readings:
             return "No sensor readings have been fetched yet. Run a telemetry query first."
+        # A scan judges the readings fetched so far. Once there is a newer one, or a newer attempt failed, an older
+        # verdict is about a shorter run and must not stay citable.
+        ledger.passages[:] = [p for p in ledger.passages if not p.passage_id.startswith("anomaly-scan-")]
+        ledger.anomaly_scans += 1
+        scan_id = f"anomaly-scan-{ledger.anomaly_scans}"
         try:
             machines, rest = baseline_scan(readings, self._deps.baselines) if self._deps.baselines else ([], readings)
             report = robust_z_anomalies(rest)
+            if self._deps.baselines:
+                order = ("alarm", "not assessed", "inconclusive", "no alarm")   # what most needs a person first; a clean verdict last
+                machines.sort(key=lambda m: order.index(m["status"]))
+                unlisted = machines[MAX_MACHINES_LISTED:]
+                report["baseline"] = {
+                    "method": "readings against the machine's healthy baseline, given the recent history of its driving sensor",
+                    "machines_count": len(machines),
+                    "status_counts": {status: sum(m["status"] == status for m in machines) for status in order},
+                    "machines": machines[:MAX_MACHINES_LISTED],
+                    "other_machines": {m["equipment"]: m["status"] for m in unlisted[:MAX_SENSORS_LISTED]},
+                    "other_machines_not_named": max(0, len(unlisted) - MAX_SENSORS_LISTED),
+                    # A row is matched to its machine's baseline by EQUIPMENT_ID. Without one the row gets the z-score only.
+                    "readings_without_equipment_id": sum(r.get("EQUIPMENT_ID") is None for r in readings),
+                }
+            report["anomaly_count"] = len(report["anomalies"])
+            report["anomalies"] = report["anomalies"][:MAX_ANOMALIES_CITED]  # keep the evidence passage small enough to release whole
+            report["sensors_not_assessed_count"] = len(report["sensors_not_assessed"])
+            report["sensors_not_assessed"] = [str(name)[:MAX_ECHO] for name in report["sensors_not_assessed"][:MAX_SENSORS_LISTED]]
+            for anomaly in report["anomalies"]:   # a row's own text is repeated only up to a bound
+                anomaly["sensor"], anomaly["time"] = str(anomaly["sensor"])[:MAX_ECHO], str(anomaly["time"])[:MAX_ECHO]
+            text = json.dumps(report, sort_keys=True, default=str)
         except Exception as err:  # noqa: BLE001 - a reading no detector can take in is a refusal, not a crash and not a clean result
             logger.exception("flag_anomalies.failed")
             ledger.record("flag_anomalies", "tool_call", f"Detection failed ({type(err).__name__})", GateStatus.REFUSED)
             return f"{REFUSED}: anomaly detection failed on these readings ({type(err).__name__}). Nothing was judged."
-        if self._deps.baselines:
-            order = ("alarm", "not assessed", "inconclusive", "no alarm")   # what most needs a person first; a clean verdict last
-            machines.sort(key=lambda m: order.index(m["status"]))
-            unlisted = machines[MAX_MACHINES_LISTED:]
-            report["baseline"] = {
-                "method": "readings against the machine's healthy baseline, given the recent history of its driving sensor",
-                "machines_count": len(machines),
-                "status_counts": {status: sum(m["status"] == status for m in machines) for status in order},
-                "machines": machines[:MAX_MACHINES_LISTED],
-                "other_machines": {m["equipment"]: m["status"] for m in unlisted[:MAX_SENSORS_LISTED]},
-                "other_machines_not_named": max(0, len(unlisted) - MAX_SENSORS_LISTED),
-                # A row is matched to its machine's baseline by EQUIPMENT_ID. Without it the row gets the z-score only.
-                "readings_without_equipment_id": sum("EQUIPMENT_ID" not in r for r in readings),
-            }
-        report["anomaly_count"] = len(report["anomalies"])
-        report["anomalies"] = report["anomalies"][:MAX_ANOMALIES_CITED]  # keep the evidence passage small enough to release whole
-        report["sensors_not_assessed_count"] = len(report["sensors_not_assessed"])
-        report["sensors_not_assessed"] = report["sensors_not_assessed"][:MAX_SENSORS_LISTED]
-        scan_id = f"anomaly-scan-{sum(p.passage_id.startswith('anomaly-scan-') for p in ledger.passages) + 1}"
-        passage = Passage(passage_id=scan_id, source="analysis://anomaly-scan", text=json.dumps(report, sort_keys=True, default=str), score=1.0)
+        passage = Passage(passage_id=scan_id, source="analysis://anomaly-scan", text=text, score=1.0)
         ledger.add_passages([passage])
         alarms = sum(m["status"] == "alarm" for m in machines)
         ledger.record("flag_anomalies", "tool_call", f"{report['anomaly_count']} anomalous reading(s), {alarms} baseline alarm(s)", GateStatus.PASSED,

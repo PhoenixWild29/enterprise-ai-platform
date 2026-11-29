@@ -350,22 +350,25 @@ like its vibration. A baseline (`anomaly.Baseline`) names one machine's driving 
 where its healthy history came from, and carries a `ContextModel` fitted on that history. The service loads baselines at startup from
 `BASELINES_PATH`, and a file it cannot read whole stops it from starting. `flag_anomalies` then judges the fetched readings of any
 machine that has a baseline against it, and gives every other reading the z-score. The tool has no arguments, so the language model
-cannot name a detector. What it can do is fetch too little: a row without `EQUIPMENT_ID` cannot be matched to a baseline and gets the
-z-score only, and the report counts such rows. A fetch that leaves out the driving sensor or `QUALITY_FLAG` is `not assessed`.
+cannot name a detector. What it can do is fetch too little: a row with no `EQUIPMENT_ID` cannot be matched to a baseline and gets the
+z-score only, and the report counts such rows. A fetch that leaves out the driving sensor, or `QUALITY_FLAG` on every row, is
+`not assessed`. Each scan judges everything fetched so far in the request and replaces the one before it as evidence, so a verdict
+on part of a run cannot be cited once a later scan has run or failed.
 
 Each machine gets one of four statuses, and only the first two are verdicts:
 
 | Status | Meaning |
 |---|---|
-| `alarm` | At each of three readings in a row, a target sensor was above its healthy baseline. The report gives the time and the sensor that was highest |
+| `alarm` | At each of three readings in a row, a target sensor was above its healthy baseline. The report gives the time in UTC (a time with no offset is read as UTC) and the sensor that was highest |
 | `no alarm` | One unbroken run at the baseline's sampling interval, every reading usable, judged throughout after warm-up, and nothing ran high |
-| `inconclusive` | No alarm, but part of the readings could not be judged: a gap, a run too short, a different sampling rate, or a reading set aside |
+| `inconclusive` | No alarm, but part of the readings could not be judged: a gap, a run too short, spacing that drifts from the baseline's, or a reading set aside |
 | `not assessed` | No verdict was possible: the driving sensor or `QUALITY_FLAG` was not fetched, or no moment has a usable reading from every sensor. Those rows still get the z-score |
 
-A reading is set aside when the historian did not mark it `GOOD`, when it is not a number, when it is outside its sensor's declared
-range, when it contradicts another reading of the same sensor at the same time, or when its time cannot be read. Setting one aside cuts
-the run there. It never removes an alarm found in the rest, and it always rules out `no alarm`. With more than three machines the
-report lists the ones that most need a person first and gives the status of every other one by name.
+A reading is set aside when the historian did not mark it `GOOD` (or the row carries no flag), when it is not a number, when it is
+outside its sensor's declared range, when it contradicts another reading of the same sensor at the same time, or when its time cannot
+be read. Setting one aside cuts the run there. It does not remove an alarm found in the rest, and it always rules out `no alarm`.
+The report counts every machine by status, lists three in full and names up to ten more, alarms first and clean machines last; beyond
+thirteen the rest are counted but not named.
 
 `fit_baselines.py` fits the one baseline in the repository, `baselines/pump_station_sim.json`, for pump P-201 of the simulated station
 (speed ST-201, vibration VT-201, bearing temperature TT-201, one reading a minute). Judged through the tool's own code on simulated
@@ -377,11 +380,12 @@ It is not loaded by default, and its source line, repeated in every report, says
   On data with frequent flags most verdicts will be `inconclusive`. That is deliberate, and it may prove too strict to be useful.
 - A machine's sensors must carry the same timestamp to be read as one moment. A historian that stamps each tag a fraction of a second
   apart leaves no usable moment, and the machine is `not assessed`. Nothing here aligns readings to a grid.
-- Readings count as consecutive when they are within 5% of the sampling interval of each other, and a run whose total length drifts
-  from that interval by more than one interval is `inconclusive`.
+- Readings count as consecutive when they are within 5% of the sampling interval of each other, and a run in which any reading is
+  more than one interval from where that spacing puts it is `inconclusive`. So a short run slightly off-rate (up to about twenty
+  readings at 62.9 s against 60 s) is still judged, and a week-long run from a clock 0.01% off is not.
 - The agent has to fetch a machine's sensors together, unaggregated, with `EQUIPMENT_ID`, `SENSOR_ID`, `READING_TS`, `VALUE` and
   `QUALITY_FLAG` under those names. A query cut short by its `LIMIT` is judged only as far as it goes.
-- A baseline file with a very large threshold or spread loads and never alarms. Nothing can tell that from a legitimate one; checking
+- A baseline file with a very large threshold, spread or weights loads and never alarms. Nothing can tell that from a legitimate one; checking
   a baseline on runs it never saw, as `fit_baselines.py` does, is the defence.
 - No live model has been asked to do that. The path is tested with a scripted one.
 
@@ -406,7 +410,7 @@ the plant. The detector results are about this simulator's faults, which were wr
 | Model providers | Naming, readiness checks, retries, caching and the path through both runtimes are tested with a plugged-in scripted provider; the OpenAI-compatible request is tested against a fake server. No provider has been called live, and the Strands model classes for Anthropic, OpenAI and LiteLLM have not been constructed here because those packages are not installed |
 | Phase 4: plant, action gate, controllers | Tested in CI: each limit, each kind of malformed action and observation, sensor disagreement and a frozen transmitter, lockout, fail-closed on an internal error, the scenario matrix with the gate on and off, every corner of the stated envelope, a white-box adversarial search inside it, a regression test for each breach found in review, and pinned failures just outside it. Four reviews each found breaches inside what was then claimed, so treat "holds" as "no counterexample found yet". Simulation only; the limits come from the simulator's own model. No live model has driven the plant |
 | Phase 4: detector and its comparison | `anomaly.ContextModel` is tested on its own without PyTorch, and scored in CI against the network on simulated runs (CPU, a few seconds). The comparison is like for like and its conclusion is that the linear model matches the network. Simulated faults only |
-| Detector in the `flag_anomalies` tool | The scan is tested directly: faults alarm, healthy runs do not, and gaps, flagged or unflagged readings, wrong spacing, error codes, unreadable times and a missing driving sensor are never reported as healthy. Through the tool: the split between baseline and z-score, a missing driving sensor or quality flag, rows without an equipment id, and many machines. Through the Strands agent with a scripted model: citing an alarm, and not being able to reword it. The first review found a run flagged bad throughout reported as `no alarm` when the query left out the quality column; that and its other findings are fixed and pinned by tests. The only baseline is fitted on the simulator; none exists for real equipment, and no live model has used the tool |
+| Detector in the `flag_anomalies` tool | The scan is tested directly: faults alarm, healthy runs do not, and gaps, flagged or unflagged readings, wrong spacing, error codes, unreadable times and a missing driving sensor are never reported as healthy. Through the tool: the split between baseline and z-score, a missing driving sensor or quality flag, rows without an equipment id, and many machines. Through the Strands agent with a scripted model: citing an alarm, and not being able to reword it. Two reviews refused it: the first found a run flagged bad throughout reported as `no alarm` when the query left out the quality column, the second found a stale `no alarm` still citable after a later scan alarmed. Each finding acted on has a test; treat the property as "no counterexample found yet". Known and accepted: spacing within the 5% tolerance is judged as the baseline's own. The only baseline is fitted on the simulator; none exists for real equipment, and no live model has used the tool |
 | Terraform | Written from the AWS provider documentation. Never validated, planned or applied. IAM action names and resource ARNs for AgentCore Identity are unverified |
 | Entra provider | RS256 validation tested with a generated key pair; the JWKS download and MSAL calls are faked. Not yet run against a real tenant |
 | Model-backed agents and LLM judge | Logic tested with scripted completions. Not yet run against a live model. The API runtime, the judge and the quality evaluation now build every non-Bedrock model through `model_providers.py`; the separate Anthropic client, which sent a temperature the current API rejects, is gone |

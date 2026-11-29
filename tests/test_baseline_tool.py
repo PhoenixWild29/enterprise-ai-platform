@@ -237,7 +237,7 @@ def test_an_unusable_reading_never_removes_an_alarm_and_never_allows_a_clean_ver
         "outside the sensor's range": lambda rows: rows[:-1] + [dict(rows[-1], VALUE=9999.0)],
         "without a readable time": lambda rows: rows[:-1] + [dict(rows[-1], READING_TS="soon")],
         "contradicting another reading": lambda rows: rows + [dict(rows[4], VALUE=rows[4]["VALUE"] + 1.0)],
-        "flagged or not a number": lambda rows: rows[:-1] + [dict(rows[-1], VALUE=True)],
+        "flagged, unflagged or not a number": lambda rows: rows[:-1] + [dict(rows[-1], VALUE=True)],
     }
     for what, change in damage.items():
         report, rest = _scan(change(faulty), baseline)
@@ -249,6 +249,118 @@ def test_an_unusable_reading_never_removes_an_alarm_and_never_allows_a_clean_ver
     report, _ = _scan(coded, baseline)
     assert report["status"] == "inconclusive" and "2 stretch(es)" in report["note"] and "9999" not in report["note"]
     assert _scan(healthy + [dict(healthy[at])], baseline)[0]["status"] == "no alarm"     # the same reading twice is one reading
+
+
+def test_second_review_findings(baseline, runs):
+    faulty, healthy = fb.telemetry_rows(runs["bearing"][0]), fb.telemetry_rows(runs["healthy"][0])
+    clean_alarm = _scan(faulty, baseline)[0]["first_alarm_time"]
+    strip = lambda r: {k: v for k, v in r.items() if k != "QUALITY_FLAG"}
+
+    # One row without the historian's flag is one reading set aside. It does not remove an alarm.
+    report, _ = _scan([strip(r) if r["READING_ID"] == 10 else r for r in faulty], baseline)
+    assert report["status"] == "alarm" and report["first_alarm_time"] == clean_alarm and "1 flagged, unflagged" in report["note"]
+    assert _scan([strip(r) if r["READING_ID"] == 10 else r for r in healthy], baseline)[0]["status"] == "inconclusive"
+    # The agent fetched the machine without the flag, was told so, and fetched it again whole: the second fetch is judged.
+    for first in ([strip(r) for r in faulty], [strip(r) for r in faulty if r["SENSOR_ID"] == fb.VIBRATION]):
+        report, _ = _scan(first + faulty, baseline)
+        assert report["status"] == "alarm" and report["first_alarm_time"] == clean_alarm and "note" not in report
+        assert _scan(faulty + first, baseline)[0] == report
+    assert _scan([strip(r) for r in healthy] + healthy, baseline)[0]["status"] == "no alarm"
+    # ... but an unflagged row that says something different from the flagged one is not waved through.
+    report, _ = _scan(healthy + [dict(strip(healthy[30]), VALUE=healthy[30]["VALUE"] + 1)], baseline)
+    assert report["status"] == "inconclusive"
+
+    # A sensor missing at the end or the start of a run is a moment that could not be judged, with one stretch or several.
+    for cut in (lambda r: r["SENSOR_ID"] == fb.TEMPERATURE and r["READING_ID"] > 705, lambda r: r["SENSOR_ID"] == fb.TEMPERATURE and r["READING_ID"] < 15):
+        report, _ = _scan([r for r in healthy if not cut(r)], baseline)
+        assert report["status"] == "inconclusive" and "1 stretch(es)" in report["note"] and "without a usable reading from every sensor" in report["note"]
+
+    # The earliest alarm is reported, whichever stretch it is in.
+    onset_step = (datetime.fromisoformat(clean_alarm) - fb.START).seconds // 60
+    late_gap = [r for r in faulty if (r["READING_ID"] - 1) // 3 != onset_step + 20]
+    report, _ = _scan(late_gap, baseline)
+    assert report["status"] == "alarm" and report["first_alarm_time"] == clean_alarm and "2 stretch(es)" in report["note"]
+    assert report["first_reading_time"] == fb.START.isoformat() and report["last_reading_time"] == (fb.START + timedelta(minutes=239)).isoformat()
+
+    # A reading exactly at a declared limit is a reading; just past either limit it is not.
+    low, high = baseline.model.limits[fb.TEMPERATURE]
+    for value, status in ((high, "alarm"), (high + 0.001, "inconclusive"), (low - 0.001, "inconclusive")):
+        rows = [dict(r, VALUE=value) if r["READING_ID"] == 720 else r for r in healthy]
+        assert _scan(rows, baseline)[0]["status"] in (status, "no alarm" if value == high else status), value
+        assert ("outside the sensor's range" in _scan(rows, baseline)[0].get("note", "")) == (value != high), value
+
+    # A sensor the baseline does not name is the z-score's, even on a machine that has a baseline.
+    extra = [dict(healthy[0], SENSOR_ID="PT-201", READING_ID=9000 + i, VALUE=1.0) for i in range(5)]
+    reports, rest = baseline_scan(healthy + extra, {baseline.equipment_id: baseline})
+    assert rest == extra and reports[0]["status"] == "no alarm" and reports[0]["readings"] == 720
+
+    # Equipment ids match the way the loader compares them, and a NULL id is counted as missing.
+    assert _scan([dict(r, EQUIPMENT_ID=" p-201 ") for r in faulty], baseline)[0]["status"] == "alarm"
+    tools, ledger = _tools([dict(r, EQUIPMENT_ID=None) for r in faulty], baseline)
+    tools.flag_anomalies()
+    assert _report(ledger)["baseline"]["readings_without_equipment_id"] == 720
+
+    # Notes stay bounded however much is wrong.
+    mess = [dict(r, VALUE=9999.0) if r["READING_ID"] % 50 == 0 else dict(r, READING_TS="x" * 5000) if r["READING_ID"] % 70 == 0 else r for r in healthy]
+    assert len(_scan(mess, baseline)[0]["note"]) <= 320
+    assert len(_scan([dict(r, QUALITY_FLAG="BAD") for r in healthy], baseline)[0]["note"]) <= 320
+
+    # A run at another rate is not judged clean even when each gap is inside the tolerance and the total length is right.
+    def at(offsets):
+        return [dict(r, READING_TS=(fb.START + timedelta(seconds=offsets[(r["READING_ID"] - 1) // 3])).isoformat()) for r in healthy]
+    wave = [62 * i if i <= 120 else 62 * 120 + 58 * (i - 120) for i in range(240)]
+    report, _ = _scan(at(wave), baseline)
+    assert report["status"] == "inconclusive" and "drifts" in report["note"]
+    assert _scan(at([60 * i + (3 if i % 2 else 0) for i in range(240)]), baseline)[0]["status"] == "no alarm"   # jitter, not drift
+
+    # A file written by save_baselines always loads, even when the model was built from a shared table of limits.
+    shared = ContextModel.from_dict(baseline.model.to_dict())
+    shared.limits = dict(shared.limits) | {"PT-999": (0.0, 10.0)}
+    assert ContextModel.from_dict(shared.to_dict()) == baseline.model
+    twins = baseline.model.to_dict()
+    twins["targets"] = [fb.VIBRATION, fb.VIBRATION.lower()]
+    with pytest.raises(ValueError, match="Not a saved context model"):
+        ContextModel.from_dict(twins)
+
+
+def test_a_stretch_that_cannot_be_scored_does_not_remove_an_alarm_from_another(baseline, runs, monkeypatch):
+    rows = [r for r in fb.telemetry_rows(runs["bearing"][0]) if (r["READING_ID"] - 1) // 3 != 20]
+    real, calls = ContextModel.scan, []
+
+    def first_stretch_fails(self, run):
+        calls.append(len(run[fb.SPEED]))
+        if len(calls) == 1:
+            raise ValueError("this stretch cannot be scored")
+        return real(self, run)
+
+    monkeypatch.setattr(ContextModel, "scan", first_stretch_fails)
+    report, _ = _scan(rows, baseline)
+    assert report["status"] == "alarm" and "this stretch cannot be scored" in report["note"]
+    monkeypatch.setattr(ContextModel, "scan", lambda self, run: (_ for _ in ()).throw(ValueError("nothing can be scored")))
+    assert _scan(rows, baseline)[0]["status"] == "not assessed"
+
+
+def test_only_the_latest_scan_can_be_cited(baseline, runs):
+    """Review finding: a 'no alarm' on the first hour stayed citable after a later scan of the whole run alarmed, or failed."""
+    rows = [dict(r, _table="SCADA.TELEMETRY_001") for r in fb.telemetry_rows(runs["bearing"][0])]
+    batches = iter([rows[:180], rows[180:], [dict(rows[0], READING_TS=10 ** 5000, SENSOR_ID="other", EQUIPMENT_ID="X")]])
+    ctx = authenticate_user(IDP.issue_user_token("dana.ops@contoso.com", "oid-1", ["Lakehouse.Operator"]), idp=IDP)
+    ledger = RunLedger(query="q", ctx=ctx, trace_id="t")
+    tools = PlatformTools(AgentDeps(executor=lambda sql, c, cat: next(batches), baselines={baseline.equipment_id: baseline}), ledger)
+    scans = lambda: {p.passage_id: json.loads(p.text)["baseline"]["machines"][0]["status"] for p in ledger.passages if p.passage_id.startswith("anomaly-scan-")}
+    tools.run_sql(SQL); tools.flag_anomalies()  # noqa: E702
+    assert scans() == {"anomaly-scan-1": "no alarm"}
+    tools.run_sql(SQL); tools.flag_anomalies()  # noqa: E702
+    assert scans() == {"anomaly-scan-2": "alarm"}
+    ledger.rows.append(dict(rows[0], SENSOR_ID=10 ** 5000))
+    assert tools.flag_anomalies().startswith("REFUSED") and scans() == {}
+
+    deps = AgentDeps(executor=lambda sql, c, cat, it=iter([rows[:180], rows[180:]]): next(it), baselines={baseline.equipment_id: baseline})
+    stale = {"tool": ("EvidenceAnswer", {"evidence": [{"passage_id": "anomaly-scan-1", "quote": '"status": "no alarm"'}]})}
+    model = ScriptedModel([{"tool": ("run_sql", {"sql": SQL})}, {"tool": ("flag_anomalies", {})}, {"tool": ("run_sql", {"sql": SQL})},
+                           {"tool": ("flag_anomalies", {})}, stale, {"text": "done"}])
+    out = run_strands_query("Is pump P-201 running abnormally?", ctx, deps, model)
+    assert out["gate_status"] != "PASSED" and "no alarm" not in out["final_response"]
 
 
 def test_a_machine_driven_outside_the_fitted_range_is_inconclusive(baseline, runs):
@@ -269,6 +381,16 @@ def test_the_alarm_names_the_highest_sensor_without_claiming_it_ran_high_alone(b
     assert report["status"] == "alarm" and report["highest_sensor"] == fb.VIBRATION
     assert "a target sensor was above" in report["meaning"] and "ran above" not in report["meaning"]
     assert report["first_alarm_time"] == (fb.START + timedelta(minutes=102)).isoformat()
+
+
+def test_a_scan_report_repeats_a_rows_own_text_only_up_to_a_bound():
+    values = [70, 71, 69, 70, 72, 71, 70, 140, 69, 70]
+    rows = [{"SENSOR_ID": "s" * 20000, "READING_TS": "t" * 20000, "VALUE": v} for v in values] + [{"SENSOR_ID": "f" * 20000, "READING_TS": 1, "VALUE": 1}]
+    ctx = authenticate_user(IDP.issue_user_token("dana.ops@contoso.com", "oid-1", ["Lakehouse.Operator"]), idp=IDP)
+    ledger = RunLedger(query="q", ctx=ctx, trace_id="t")
+    ledger.rows.extend(rows)
+    PlatformTools(AgentDeps(), ledger).flag_anomalies()
+    assert _report(ledger)["anomaly_count"] == 1 and len(next(p for p in ledger.passages if p.passage_id == "anomaly-scan-1").text) < 700
 
 
 def test_the_tool_refuses_instead_of_crashing_on_a_reading_nothing_can_take_in(baseline, runs):
@@ -307,6 +429,15 @@ def test_many_machines_keep_the_evidence_small_and_none_goes_unreported(baseline
     assert [(m["equipment"], m["status"]) for m in report["machines"]] == [("P-304", "alarm"), ("P-305", "alarm"), ("P-303", "not assessed")]
     assert report["other_machines"] == {"P-301": "inconclusive", "P-300": "no alarm", "P-302": "no alarm", "P-306": "no alarm"}
     assert report["other_machines_not_named"] == 0
+
+    big = {f"Q-{i:02d}": Baseline(equipment_id=f"Q-{i:02d}", interval_seconds=60, model=baseline.model, source=baseline.source) for i in range(20)}
+    ledger = RunLedger(query="q", ctx=ctx, trace_id="t")
+    for i, name in enumerate(big):
+        ledger.rows.extend(fb.telemetry_rows(runs["bearing" if i >= 16 else "healthy"][0], equipment=name)[:(600 if i >= 16 else 60)])
+    PlatformTools(AgentDeps(baselines=big), ledger).flag_anomalies()
+    report = _report(ledger)["baseline"]
+    assert report["status_counts"]["alarm"] == 4 and len(report["other_machines"]) == 10 and report["other_machines_not_named"] == 7
+    assert sorted(report["other_machines"].values()) == ["alarm"] + ["no alarm"] * 9 and sum(report["status_counts"].values()) == 20   # the fourth alarm is named before any clean machine
     assert len(next(p for p in ledger.passages if p.passage_id == "anomaly-scan-1").text) < 3200
 
 

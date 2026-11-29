@@ -25,8 +25,9 @@ sensor in the telemetry table (a pump's speed is one more SENSOR_ID), so a
 Baseline names the driving sensor and the target sensors of one machine and
 carries a ContextModel fitted on that machine's healthy history. Readings of
 a machine with a baseline are judged against it by `baseline_scan`; every
-other reading gets the z-score. Which detector judges a reading is decided
-by the baselines the service was started with, never by the language model.
+other reading gets the z-score. The tool takes no arguments, so the language
+model cannot name a detector; it can only fetch too little, and a fetch that
+leaves out what a baseline needs is reported as such, never as healthy.
 """
 
 import json
@@ -364,7 +365,7 @@ class ContextModel:
         if not self.weights or self.threshold is None or self.driver_range is None:
             raise ValueError("Only a fitted and calibrated model can be saved.")
         return {"driver": self.driver, "targets": list(self.targets), "window": self.window, "consecutive": self.consecutive,
-                "limits": {name: list(bounds) for name, bounds in self.limits.items()},
+                "limits": {name: list(self.limits[name]) for name in (self.driver, *self.targets)},
                 "weights": {name: list(values) for name, values in self.weights.items()}, "sigma": dict(self.sigma),
                 "threshold": self.threshold, "driver_range": list(self.driver_range), "calibrated_on": self.calibrated_on}
 
@@ -382,6 +383,8 @@ class ContextModel:
             names = (model.driver, *model.targets)
             if any(not isinstance(n, str) or n != n.strip() or not n or len(n) > MAX_NAME for n in names) or len(names) > MAX_SENSORS:
                 raise ValueError(f"a sensor name is blank, padded with spaces or over {MAX_NAME} characters, or there are over {MAX_SENSORS} sensors")
+            if len({n.casefold() for n in names}) != len(names):
+                raise ValueError("two sensors have the same name (letter case ignored)")
             if set(weights) != set(model.targets) or set(sigma) != set(model.targets) or set(limits) != set(names):
                 raise ValueError("the weights, spreads and limits must name exactly the model's sensors")
             shaped = all(isinstance(weights.get(name), list) and len(weights[name]) == 2 * model.window + 1 and all(map(finite, weights[name]))
@@ -496,23 +499,28 @@ def _scan_machine(baseline: Baseline, rows: list[dict[str, Any]], columns: dict[
     if absent:
         return stop(f"No readings from {', '.join(absent)} were fetched. Judging {baseline.equipment_id} needs {', '.join(sensors)} "
                     f"together, with {needed}.")
-    if any(columns["quality"] not in row for row in rows):
+    if all(columns["quality"] not in row for row in rows):
         # Without the historian's flag a reading it marked bad would be scored as real. Never assume it was good.
         return stop(f"{columns['quality']} was not fetched, so readings the historian marked bad cannot be told from good ones. "
                     f"Judging {baseline.equipment_id} needs {needed}.")
 
     steps: dict[float, dict[str, float]] = defaultdict(dict)
     broken: set[float] = set()   # moments with a reading that cannot be used; the run is cut there
-    aside = {"flagged or not a number": 0, "outside the sensor's range": 0, "contradicting another reading": 0, "without a readable time": 0}
-    for row in rows:
+    aside = {"flagged, unflagged or not a number": 0, "outside the sensor's range": 0, "contradicting another reading": 0, "without a readable time": 0}
+    # Rows that carry the historian's flag first. A request can fetch a machine twice, once without the flag;
+    # an unflagged row that repeats a reading already taken as good adds nothing and must not undo it.
+    for row in sorted(rows, key=lambda r: columns["quality"] not in r):
         when, value, sensor = _seconds(row.get(columns["time"])), _reading(row.get(columns["value"])), str(row.get(columns["sensor"]))
         if when is None:
             aside["without a readable time"] += 1   # it belongs somewhere in the run, and nobody can say where
             continue
         steps[when]   # the moment is counted even if nothing in it can be used
         low, high = model.limits[sensor]
-        if value is None or str(row[columns["quality"]]).upper() != GOOD_QUALITY:
-            aside["flagged or not a number"] += 1
+        unflagged = columns["quality"] not in row
+        if unflagged and value is not None and steps[when].get(sensor) == value:
+            continue
+        if value is None or unflagged or str(row[columns["quality"]]).upper() != GOOD_QUALITY:
+            aside["flagged, unflagged or not a number"] += 1
         elif not low <= value <= high:
             aside["outside the sensor's range"] += 1   # an error code or a failed sensor, not a reading
         elif steps[when].get(sensor, value) != value:
@@ -534,21 +542,27 @@ def _scan_machine(baseline: Baseline, rows: list[dict[str, Any]], columns: dict[
     judged = total = 0
     alarm: tuple[float, list[float], int] | None = None
     notes: list[str] = []
+    failed: list[str] = []
     for segment in segments:
         run = {s: [steps[when][s] for when in segment] for s in sensors}
         try:
             scan = model.scan(run)
         except ValueError as err:
-            return stop(str(err))
+            failed.append(str(err))   # this stretch could not be scored; an alarm found in another still stands
+            continue
         judged, total = judged + scan["judged_steps"], total + scan["steps"]
         if scan["first_alarm"] is not None and (alarm is None or segment[scan["first_alarm"]] < alarm[0]):
             alarm = (segment[scan["first_alarm"]], segment, scan["first_alarm"])
         if scan["note"] and scan["note"] not in notes:
             notes.append(scan["note"])
-        if abs(segment[-1] - segment[0] - (len(segment) - 1) * interval) > interval and "drift" not in " ".join(notes):
-            notes.append(f"The spacing drifts from the baseline's {interval:g} s: a stretch of {len(segment)} readings spans "
-                         f"{segment[-1] - segment[0]:g} s. That is a different sampling rate, and the baseline was not fitted for it.")
-    report |= {"steps": total, "judged_steps": judged}
+        drift = max(abs(when - segment[0] - i * interval) for i, when in enumerate(segment))
+        if drift > interval and "drift" not in " ".join(notes):
+            notes.append(f"The spacing drifts from the baseline's {interval:g} s: in a stretch of {len(segment)} readings one is {drift:g} s "
+                         "from where that spacing puts it. The baseline was not fitted for another sampling rate.")
+    if failed and alarm is None:
+        return stop(failed[0])
+    notes = failed[:1] + notes
+    report |= {"steps": total, "judged_steps": judged, "first_reading_time": _stamp(min(steps)), "last_reading_time": _stamp(max(steps))}
     if len(segments) > 1 or len(whole) != len(steps):
         notes.insert(0, f"The readings are not one unbroken run at {interval:g} s spacing: {len(segments)} stretch(es), "
                         f"{len(steps) - len(whole)} moment(s) without a usable reading from every sensor. Each stretch starts with "
@@ -559,7 +573,7 @@ def _scan_machine(baseline: Baseline, rows: list[dict[str, Any]], columns: dict[
         when, segment, step = alarm
         scores = model.by_target({s: [steps[w][s] for w in segment] for s in sensors}, step)
         worst = max(scores, key=lambda name: scores[name])
-        report |= {"status": "alarm", "first_alarm_time": datetime.fromtimestamp(when, timezone.utc).isoformat(), "highest_sensor": worst,
+        report |= {"status": "alarm", "first_alarm_time": _stamp(when), "highest_sensor": worst,
                    "meaning": f"at each of {model.consecutive} readings in a row a target sensor was above its healthy baseline; "
                               f"the highest at the alarm was {worst}"}
     else:
@@ -567,6 +581,11 @@ def _scan_machine(baseline: Baseline, rows: list[dict[str, Any]], columns: dict[
     if notes:
         report["note"] = " ".join(notes)[:MAX_NOTE]
     return report
+
+
+def _stamp(seconds: float) -> str:
+    """A time as ISO 8601 in UTC. A reading whose time carried no offset was read as UTC."""
+    return datetime.fromtimestamp(seconds, timezone.utc).isoformat()
 
 
 def _aside_note(aside: dict[str, int]) -> str:
@@ -597,19 +616,21 @@ def baseline_scan(
     A reading that cannot be used (flagged by the historian, not a number, outside its sensor's declared
     range, contradicting another, or with no readable time) is set aside and cuts the run where it stood. It
     never removes an alarm found in the rest, and it always rules out "no alarm". A row is matched to a
-    baseline by its equipment column; a row without one cannot be matched and is the z-score's."""
+    baseline by its equipment column (letter case and surrounding spaces ignored); a row without one cannot
+    be matched and is the z-score's. A time with no offset is read as UTC."""
     columns = {"equipment": equipment_column, "sensor": sensor_column, "time": time_column, "value": value_column, "quality": quality_column}
     by_machine: dict[str, list[dict[str, Any]]] = defaultdict(list)
     rest: list[dict[str, Any]] = []
+    known = {name.casefold(): baseline for name, baseline in baselines.items()}   # the loader treats letter case as the same machine; so does this
     for row in rows:
-        baseline = baselines.get(str(row.get(equipment_column)))
+        baseline = known.get(str(row.get(equipment_column)).strip().casefold())
         if baseline is not None and str(row.get(sensor_column)) in baseline.sensors:
             by_machine[baseline.equipment_id].append(row)
         else:
             rest.append(row)
     reports = []
     for equipment, mine in sorted(by_machine.items()):
-        report = _scan_machine(baselines[equipment], mine, columns)
+        report = _scan_machine(known[equipment.casefold()], mine, columns)
         reports.append(report)
         if report["status"] == "not assessed":
             rest.extend(mine)
