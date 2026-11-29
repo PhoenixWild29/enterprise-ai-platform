@@ -33,9 +33,6 @@ jobs:
       MODEL: ${{ inputs.model || 'ollama:qwen2.5-coder:7b' }}
       RUNTIME: ${{ inputs.runtime || 'langgraph' }}
       REPEATS: ${{ inputs.repeats || '1' }}
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
       MODEL_BASE_URL: ${{ vars.MODEL_BASE_URL }}
       MODEL_EXTRA_BODY: ${{ vars.MODEL_EXTRA_BODY }}
     steps:
@@ -57,8 +54,9 @@ jobs:
         run: |
           curl -fsSL https://ollama.com/install.sh | sh
           sudo systemctl stop ollama || true
-          # 8192 tokens holds the longest prompt (about 1,200 tokens) plus the longest reply (1,024) with room to
-          # spare. At the default of 4096 a longer prompt would be cut short without an error.
+          # On the LangGraph runtime the longest prompt is about 1,400 tokens and a reply at most 1,024, which
+          # the default of 4096 would also hold. 8192 is headroom: a prompt that does not fit is cut short
+          # without an error. Whether it is enough for the Strands runtime's longer exchanges is not yet known.
           OLLAMA_CONTEXT_LENGTH=8192 OLLAMA_KEEP_ALIVE=-1 nohup ollama serve > ollama.log 2>&1 &
           for i in $(seq 1 30); do curl -fsS http://localhost:11434/api/version && break; sleep 2; done
           ollama pull "${MODEL#ollama:}"
@@ -74,6 +72,10 @@ jobs:
           echo "MODEL_TIMEOUT_SECONDS=1500" >> "$GITHUB_ENV"
 
       - name: One request, before spending an hour
+        env:   # keys go only to the steps that call the model, not to the installers
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
         run: |
           python - <<'PY'
           import os, time
@@ -86,6 +88,10 @@ jobs:
 
       - name: Quality evaluation
         id: eval
+        env:   # keys go only to the steps that call the model, not to the installers
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
         run: |
           set -o pipefail
           python quality_eval.py --model "$MODEL" --runtime "$RUNTIME" --repeats "$REPEATS" 2>&1 | tee eval_output.txt

@@ -42,6 +42,7 @@ MAX_OUTPUT_TOKENS = 1024
 STRANDS_MAX_OUTPUT_TOKENS = 4096   # a tool-calling turn carries a tool call or the structured answer, not just one query
 PROTECTED_BODY_FIELDS = ("model", "messages")
 REQUEST_TIMEOUT_SECONDS = 120.0
+MAX_TIMEOUT_SECONDS = 86400.0   # a day; anything longer is a mistake, and far larger values overflow in the HTTP client
 OPENAI_BASE_URL = "https://api.openai.com/v1"
 OLLAMA_BASE_URL = "http://localhost:11434/v1"
 
@@ -363,8 +364,8 @@ def request_timeout() -> float:
         seconds = float(raw)
     except ValueError:
         seconds = 0.0
-    if not 0 < seconds < float("inf"):
-        raise ValueError("MODEL_TIMEOUT_SECONDS must be a number of seconds above zero.")
+    if not 0 < seconds <= MAX_TIMEOUT_SECONDS:
+        raise ValueError(f"MODEL_TIMEOUT_SECONDS must be a number of seconds above zero and at most {MAX_TIMEOUT_SECONDS:g}.")
     return seconds
 
 
@@ -389,16 +390,20 @@ def _compatible_strands(spec: ModelSpec) -> Any:
     # The same MODEL_EXTRA_BODY applies here as on the completion route, so a model that needs different
     # fields works on both runtimes or on neither.
     params: dict[str, Any] = {"temperature": 0, "max_tokens": STRANDS_MAX_OUTPUT_TOKENS, **_extra_body()}
-    return OpenAIModel(client_args={"base_url": base_url, "api_key": api_key or "not-needed", "timeout": request_timeout()}, model_id=spec.model_id,
+    # The SDK's own timeout stands unless MODEL_TIMEOUT_SECONDS is set.
+    waits = {"timeout": request_timeout()} if os.environ.get("MODEL_TIMEOUT_SECONDS") else {}
+    return OpenAIModel(client_args={"base_url": base_url, "api_key": api_key or "not-needed", **waits}, model_id=spec.model_id,
                        params={k: v for k, v in params.items() if v is not None})
 
 
 def _litellm_completion(spec: ModelSpec) -> Completion:
     import litellm
 
+    timeout = request_timeout()   # read once, here, so a bad setting stops the run before the first case
+
     def complete(prompt: str) -> str:
         response = litellm.completion(model=spec.model_id, messages=[{"role": "user", "content": prompt}], temperature=0,
-                                      max_tokens=MAX_OUTPUT_TOKENS, timeout=request_timeout())
+                                      max_tokens=MAX_OUTPUT_TOKENS, timeout=timeout)
         return response.choices[0].message.content or ""
 
     return complete
