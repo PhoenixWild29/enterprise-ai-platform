@@ -1,0 +1,120 @@
+# Scores a real model on the text-to-SQL quality evaluation. It never runs on its own:
+# start it from the Actions tab, or push a branch named live-eval/<anything>.
+#
+# The default needs no key and no account. It serves a small open-weights model with
+# Ollama on the runner's own CPU, so a run takes an hour or more and the scores are
+# those of a small model. To score a hosted model, give its name as provider:model_id
+# and set what it needs as repository secrets (ANTHROPIC_API_KEY, OPENAI_API_KEY,
+# MODEL_API_KEY) or variables (MODEL_BASE_URL, MODEL_EXTRA_BODY).
+name: live-eval
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: provider:model_id (see model_providers.py)
+        default: "ollama:qwen2.5-coder:7b"
+      runtime:
+        description: Which runtime to score
+        type: choice
+        options: [langgraph, strands]
+        default: langgraph
+      repeats:
+        description: Runs of every case (2 or more checks that verdicts repeat)
+        default: "1"
+  push:
+    branches: ["live-eval/**"]
+permissions:
+  contents: read
+jobs:
+  quality-eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    env:
+      MODEL: ${{ inputs.model || 'ollama:qwen2.5-coder:7b' }}
+      RUNTIME: ${{ inputs.runtime || 'langgraph' }}
+      REPEATS: ${{ inputs.repeats || '1' }}
+      MODEL_BASE_URL: ${{ vars.MODEL_BASE_URL }}
+      MODEL_EXTRA_BODY: ${{ vars.MODEL_EXTRA_BODY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          pip install -r requirements.txt "duckdb>=1.1"
+          case "$MODEL" in
+            anthropic:*) pip install anthropic ;;
+            litellm:*) pip install litellm ;;
+          esac
+          if [ "$RUNTIME" = strands ]; then pip install openai; fi
+
+      - name: Serve the model with Ollama
+        if: startsWith(env.MODEL, 'ollama:')
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          sudo systemctl stop ollama || true
+          # On the LangGraph runtime the longest prompt is about 1,400 tokens and a reply at most 1,024, which
+          # the default of 4096 would also hold. 8192 is headroom: a prompt that does not fit is cut short
+          # without an error. Whether it is enough for the Strands runtime's longer exchanges is not yet known.
+          OLLAMA_CONTEXT_LENGTH=8192 OLLAMA_KEEP_ALIVE=-1 nohup ollama serve > ollama.log 2>&1 &
+          for i in $(seq 1 30); do curl -fsS http://localhost:11434/api/version && break; sleep 2; done
+          ollama pull "${MODEL#ollama:}"
+          {
+            echo "### Model served"
+            echo '```'
+            ollama --version
+            ollama list
+            nproc; free -g | sed -n 2p
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          # A CPU takes minutes for one reply. The clock must not be what fails a case.
+          echo "MODEL_TIMEOUT_SECONDS=1500" >> "$GITHUB_ENV"
+
+      - name: One request, before spending an hour
+        env:   # keys go only to the steps that call the model, not to the installers
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
+        run: |
+          python - <<'PY'
+          import os, time
+          from model_providers import ModelSpec, completion_for
+          started = time.time()
+          reply = completion_for(ModelSpec.parse(os.environ["MODEL"]), retries=1)("Reply with the single word ready.")
+          print(f"Reply after {time.time() - started:.0f} s: {reply!r}")
+          assert reply.strip(), "The model returned nothing."
+          PY
+
+      - name: Quality evaluation
+        id: eval
+        env:   # keys go only to the steps that call the model, not to the installers
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
+        run: |
+          set -o pipefail
+          python quality_eval.py --model "$MODEL" --runtime "$RUNTIME" --repeats "$REPEATS" 2>&1 | tee eval_output.txt
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Quality evaluation: $MODEL on $RUNTIME, $REPEATS run(s) of each case"
+            echo "The questions and the data are invented and the SQL engine is DuckDB, not Snowflake."
+            echo '```'
+            cat eval_output.txt 2>/dev/null || echo "The evaluation did not start."
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -f ollama.log ]; then tail -n 40 ollama.log; fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: live-eval-report
+          path: |
+            reports/quality_eval.json
+            reports/quality_eval.html
+            eval_output.txt
+            ollama.log
+          if-no-files-found: ignore

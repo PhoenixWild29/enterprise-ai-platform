@@ -127,6 +127,21 @@ def test_the_openai_compatible_route_sends_the_expected_request(monkeypatch):
             mp.openai_compatible_completion("my-model", "http://gateway.test/v1", None, client=client)
     failing = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(429, json={"error": "slow down"})))
     monkeypatch.delenv("MODEL_EXTRA_BODY")
+    # A slow model gets a longer wait; a setting that is not a time stops the model being built at all.
+    assert mp.request_timeout() == 120.0
+    monkeypatch.setenv("MODEL_TIMEOUT_SECONDS", "86400")
+    assert mp.request_timeout() == 86400.0                                # a day is the most it takes
+    monkeypatch.setenv("MODEL_TIMEOUT_SECONDS", "900")
+    assert mp.request_timeout() == 900.0
+    built = []
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: built.append(kwargs) or client)
+    mp.openai_compatible_completion("my-model", "http://gateway.test/v1", None)
+    assert built == [{"timeout": 900.0}]                                   # the setting reaches the HTTP client
+    for bad in ("soon", "0", "-5", "inf", "nan", "1e12", "86401"):
+        monkeypatch.setenv("MODEL_TIMEOUT_SECONDS", bad)
+        with pytest.raises(ValueError, match="MODEL_TIMEOUT_SECONDS"):
+            mp.openai_compatible_completion("my-model", "http://gateway.test/v1", None, client=client)
+    monkeypatch.delenv("MODEL_TIMEOUT_SECONDS")
     with pytest.raises(httpx.HTTPStatusError):
         mp.openai_compatible_completion("my-model", "http://gateway.test/v1", None, client=failing)("x")
 
@@ -250,6 +265,18 @@ def test_the_strands_models_are_built_the_way_the_installed_sdk_expects(monkeypa
     mp.strands_model_for(ModelSpec.parse("compatible:local"))
     assert built["OpenAIModel"] == {"client_args": {"base_url": "http://vllm:8000/v1", "api_key": "secret"}, "model_id": "local",
                                     "params": {"max_completion_tokens": 2048}}       # the same extra body as the completion route
+    monkeypatch.setenv("MODEL_TIMEOUT_SECONDS", "900")
+    built.clear()
+    mp.strands_model_for(ModelSpec.parse("compatible:local"))
+    assert built["OpenAIModel"]["client_args"]["timeout"] == 900.0           # set, it reaches the Strands client too
+    sent = {}
+    monkeypatch.setitem(sys.modules, "litellm", types.SimpleNamespace(completion=lambda **kw: sent.update(kw) or types.SimpleNamespace(
+        choices=[types.SimpleNamespace(message=types.SimpleNamespace(content="SELECT 1"))])))
+    assert mp._litellm_completion(ModelSpec.parse("litellm:gemini/x"))("hi") == "SELECT 1" and sent["timeout"] == 900.0
+    monkeypatch.setenv("MODEL_TIMEOUT_SECONDS", "soon")
+    with pytest.raises(ValueError, match="MODEL_TIMEOUT_SECONDS"):
+        mp._litellm_completion(ModelSpec.parse("litellm:gemini/x"))          # refused when the model is built, not on the first case
+    monkeypatch.delenv("MODEL_TIMEOUT_SECONDS")
     mp.strands_model_for(ModelSpec.parse("litellm:gemini/x"))
     assert built["LiteLLMModel"]["model_id"] == "gemini/x"
     assert mp._settings(ModelSpec.parse("compatible:local")) != mp._settings(ModelSpec.parse("ollama:local")) and mp._settings(ModelSpec.parse("bedrock:m")) == ""
@@ -419,6 +446,10 @@ def test_a_bad_setting_stops_the_run_before_any_case(scripted_provider, monkeypa
     err = capsys.readouterr().err
     assert "could not be set up" in err and "MODEL_EXTRA_BODY must be a JSON object" in err and not (tmp_path / "reports").exists()
     monkeypatch.delenv("MODEL_EXTRA_BODY")
+    monkeypatch.setenv("MODEL_TIMEOUT_SECONDS", "soon")
+    assert qe.main(["--model", "compatible:m", "--runtime", "langgraph", "--repeats", "1"]) == 2
+    assert "MODEL_TIMEOUT_SECONDS must be a number" in capsys.readouterr().err and not (tmp_path / "reports").exists()
+    monkeypatch.delenv("MODEL_TIMEOUT_SECONDS")
     blocked = tmp_path / "cache-is-a-file"
     blocked.write_text("x")
     assert qe.main(["--model", "scripted:good", "--runtime", "langgraph", "--cache-dir", str(blocked)]) == 2
