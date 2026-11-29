@@ -124,7 +124,7 @@ def build_tools(tools: PlatformTools, ledger: RunLedger, memory: MemoryService |
 
     @tool
     def flag_anomalies() -> str:
-        """Run statistical anomaly detection over the sensor readings already fetched by run_sql in this request. A machine with a healthy baseline is judged against it when its rows carry EQUIPMENT_ID, SENSOR_ID, READING_TS and VALUE."""
+        """Run statistical anomaly detection over the sensor readings already fetched by run_sql in this request. A machine with a healthy baseline is judged against it when its rows carry EQUIPMENT_ID, SENSOR_ID, READING_TS, VALUE and QUALITY_FLAG."""
         return tools.flag_anomalies()
 
     built = [search_manuals, find_tables, run_sql, flag_anomalies]

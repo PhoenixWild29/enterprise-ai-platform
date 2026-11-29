@@ -197,19 +197,33 @@ class PlatformTools:
 
         Readings of a machine the service holds a healthy baseline for are judged
         against that baseline, given what was driving the machine. Everything else
-        gets the per-sensor z-score. The caller does not choose between them."""
+        gets the per-sensor z-score. The caller has no argument to choose with; what
+        it fetched decides, and a fetch that leaves out what a baseline needs is
+        reported as not assessed, never as healthy."""
         ledger = self._ledger
         readings = [r for r in ledger.rows if "VALUE" in r]
         if not readings:
             return "No sensor readings have been fetched yet. Run a telemetry query first."
-        machines, rest = baseline_scan(readings, self._deps.baselines) if self._deps.baselines else ([], readings)
-        report = robust_z_anomalies(rest)
-        if machines:
+        try:
+            machines, rest = baseline_scan(readings, self._deps.baselines) if self._deps.baselines else ([], readings)
+            report = robust_z_anomalies(rest)
+        except Exception as err:  # noqa: BLE001 - a reading no detector can take in is a refusal, not a crash and not a clean result
+            logger.exception("flag_anomalies.failed")
+            ledger.record("flag_anomalies", "tool_call", f"Detection failed ({type(err).__name__})", GateStatus.REFUSED)
+            return f"{REFUSED}: anomaly detection failed on these readings ({type(err).__name__}). Nothing was judged."
+        if self._deps.baselines:
+            order = ("alarm", "not assessed", "inconclusive", "no alarm")   # what most needs a person first; a clean verdict last
+            machines.sort(key=lambda m: order.index(m["status"]))
+            unlisted = machines[MAX_MACHINES_LISTED:]
             report["baseline"] = {
                 "method": "readings against the machine's healthy baseline, given the recent history of its driving sensor",
                 "machines_count": len(machines),
-                "alarm_count": sum(m["status"] == "alarm" for m in machines),
-                "machines": sorted(machines, key=lambda m: m["status"] != "alarm")[:MAX_MACHINES_LISTED],
+                "status_counts": {status: sum(m["status"] == status for m in machines) for status in order},
+                "machines": machines[:MAX_MACHINES_LISTED],
+                "other_machines": {m["equipment"]: m["status"] for m in unlisted[:MAX_SENSORS_LISTED]},
+                "other_machines_not_named": max(0, len(unlisted) - MAX_SENSORS_LISTED),
+                # A row is matched to its machine's baseline by EQUIPMENT_ID. Without it the row gets the z-score only.
+                "readings_without_equipment_id": sum("EQUIPMENT_ID" not in r for r in readings),
             }
         report["anomaly_count"] = len(report["anomalies"])
         report["anomalies"] = report["anomalies"][:MAX_ANOMALIES_CITED]  # keep the evidence passage small enough to release whole
@@ -220,5 +234,5 @@ class PlatformTools:
         ledger.add_passages([passage])
         alarms = sum(m["status"] == "alarm" for m in machines)
         ledger.record("flag_anomalies", "tool_call", f"{report['anomaly_count']} anomalous reading(s), {alarms} baseline alarm(s)", GateStatus.PASSED,
-                      readings_scanned=len(readings), machines_with_baseline=len(machines), baseline_alarms=alarms)
+                      readings_fetched=len(readings), machines_with_baseline=len(machines), baseline_alarms=alarms)
         return f'<passage id="{scan_id}">{as_data(passage.text)}</passage>'
