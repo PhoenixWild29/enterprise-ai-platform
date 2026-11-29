@@ -1,6 +1,7 @@
 """runtime.py - Assemble the workflow's dependencies from the environment.
 
   CATALOG_PATH        JSON catalog exported by snowflake_backend.py (default: demo catalog)
+  BASELINES_PATH      healthy baselines for flag_anomalies (default: none, every reading gets the z-score)
   AGENT_BACKEND       simulated (default) | llm            needs AGENT_MODEL
   MODEL_PROVIDER      bedrock (default) | any provider in model_providers.py
                       bedrock uses bedrock_models.py for per-role models and budgets, and AGENT_MODEL must be a
@@ -138,6 +139,11 @@ def build_agent_deps(config: RuntimeConfig | None = None) -> AgentDeps:
             )
         case other:
             raise RuntimeError(f"Unknown AGENT_BACKEND '{other}' (use simulated or llm).")
+
+    if os.environ.get("BASELINES_PATH"):
+        from anomaly import load_baselines
+
+        deps = replace(deps, baselines=load_baselines(os.environ["BASELINES_PATH"]))  # unreadable file: startup fails
 
     match config.warehouse_backend:
         case "simulated":

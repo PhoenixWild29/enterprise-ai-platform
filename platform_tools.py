@@ -14,7 +14,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any
 
-from anomaly import robust_z_anomalies
+from anomaly import CUT_MARK, baseline_scan, robust_z_anomalies
 from auth import AuthContext, apply_row_level_security, authorize_sql
 from gates import (
     GATE_PAYLOAD,
@@ -28,7 +28,7 @@ from gates import (
     thin_set_refusal_gate,
 )
 from graph import MAX_PASSAGES, AgentDeps, _rows_to_passages
-from llm_agents import as_data, describe_table, select_schema_context
+from llm_agents import MAX_SPAN_CHARS, as_data, describe_table, select_schema_context
 from schemas import AuditEvent, GateResult, GateStatus, Passage
 
 logger = logging.getLogger("platform.tools")
@@ -36,6 +36,39 @@ logger = logging.getLogger("platform.tools")
 MAX_ROWS_SHOWN = 20
 MAX_ANOMALIES_CITED = 6
 MAX_SENSORS_LISTED = 10
+MAX_MACHINES_LISTED = 3
+MAX_ECHO = 40  # characters of a sensor id or a time from a row that a scan report repeats
+SCAN_SOURCE = "analysis://anomaly-scan"
+
+
+MIN_NOTE = 120  # a note is cut to fit a passage forty characters at a time, and a word at a time once it is this short
+
+
+def _dump(report: dict[str, Any]) -> str:
+    # Text is kept as written, not as \uXXXX escapes, so a name counts as many characters here as where its length was capped.
+    return json.dumps(report, sort_keys=True, default=str, ensure_ascii=False)
+
+
+def _fit(report: dict[str, Any], shorten: Any) -> str:
+    """The report as JSON no longer than a passage that can be released whole, cut down by `shorten` until it is.
+    `shorten` must make it shorter every time. If it cannot, this raises: a loop that never ends, or a passage
+    nobody can cite, would both be worse than the tool saying it failed."""
+    text = _dump(report)
+    while len(text) > MAX_SPAN_CHARS:
+        shorten(report)
+        shorter = _dump(report)
+        if len(shorter) >= len(text):
+            raise ValueError("A scan report could not be cut to a size that can be released.")
+        text = shorter
+    return text
+
+
+def _shorten_note(report: dict[str, Any]) -> None:
+    """Cut the note back by about forty characters, at a word, and mark it as cut so half a number is never read as a whole one."""
+    note = report.get("note", "").removesuffix(CUT_MARK)
+    report["note"] = note[:max(MIN_NOTE, len(note) - 40)].rsplit(" ", 1)[0] + CUT_MARK
+
+
 # Evidence ids the tools mint themselves. A corpus passage may not use one.
 _RESERVED_EVIDENCE_ID = re.compile(r"^(?:row-\d+|anomaly-scan-\d+)$")
 REFUSED = "REFUSED"
@@ -57,6 +90,7 @@ class RunLedger:
     halted: str | None = None  # set by a security violation: the run ends REFUSED whatever happens next
     tool_calls: int = 0
     document_ids: set[str] = field(default_factory=set)  # passages that came from the document corpus
+    anomaly_scans: int = 0  # scan passages minted so far, for their ids; only the latest scan's passages stay citable
 
     def record(self, node: str, event_type: str, message: str, status: GateStatus | None = None, **detail: Any) -> None:
         self.audit.append(AuditEvent(node=node, event_type=event_type, status=status, message=message, detail=detail))  # type: ignore[arg-type]
@@ -80,7 +114,7 @@ class PlatformTools:
         entitled = [
             p for p in found
             if p.domain is not None and p.domain in self._ledger.ctx.allowed_domains
-            and not _RESERVED_EVIDENCE_ID.match(p.passage_id)
+            and not _RESERVED_EVIDENCE_ID.match(p.passage_id) and p.source != SCAN_SOURCE
         ]
         return sorted(entitled, key=lambda p: p.score, reverse=True)[:MAX_PASSAGES]
 
@@ -177,6 +211,8 @@ class PlatformTools:
             p.model_copy(update={"passage_id": f"row-{offset + i + 1}"}) for i, p in enumerate(_rows_to_passages(rows))
         ]
         ledger.rows.extend(rows)
+        if any("VALUE" in row for row in rows):
+            self._retire_scans()   # a scan made before these readings arrived no longer covers what was fetched
         ledger.result_sets.append(list(rows))
         ledger.executed_sql.append(secured)
         ledger.add_passages(evidence)
@@ -192,19 +228,72 @@ class PlatformTools:
 
     def flag_anomalies(self) -> str:
         """Run classical anomaly detection over the sensor readings already
-        fetched in this request. The result is evidence that can be cited."""
+        fetched in this request. The result is evidence that can be cited: one
+        passage for the z-score report and, where baselines are loaded, one for
+        the count of machines by status and one for each machine reported in
+        full. Each is cut to fit the size that can be released whole.
+
+        Readings of a machine the service holds a healthy baseline for are judged
+        against that baseline, given what was driving the machine. Everything else
+        gets the per-sensor z-score. The caller has no argument to choose with; what
+        it fetched decides, and a fetch that leaves out what a baseline needs is
+        reported as not assessed, never as healthy."""
         ledger = self._ledger
         readings = [r for r in ledger.rows if "VALUE" in r]
         if not readings:
             return "No sensor readings have been fetched yet. Run a telemetry query first."
-        report = robust_z_anomalies(readings)
-        report["anomaly_count"] = len(report["anomalies"])
-        report["anomalies"] = report["anomalies"][:MAX_ANOMALIES_CITED]  # keep the evidence passage small enough to release whole
-        report["sensors_not_assessed_count"] = len(report["sensors_not_assessed"])
-        report["sensors_not_assessed"] = report["sensors_not_assessed"][:MAX_SENSORS_LISTED]
-        scan_id = f"anomaly-scan-{sum(p.passage_id.startswith('anomaly-scan-') for p in ledger.passages) + 1}"
-        passage = Passage(passage_id=scan_id, source="analysis://robust-z", text=json.dumps(report, sort_keys=True, default=str), score=1.0)
-        ledger.add_passages([passage])
-        ledger.record("flag_anomalies", "tool_call", f"{report['anomaly_count']} anomalous reading(s)", GateStatus.PASSED,
-                      readings_scanned=report["readings_scanned"])
-        return f'<passage id="{scan_id}">{as_data(passage.text)}</passage>'
+        # A scan judges the readings fetched so far. Once there is a newer one, or a newer attempt failed, an older
+        # verdict is about a shorter run and must not stay citable.
+        self._retire_scans()
+        try:
+            machines, rest = baseline_scan(readings, self._deps.baselines) if self._deps.baselines else ([], readings)
+            report = robust_z_anomalies(rest)
+            report["anomaly_count"] = len(report["anomalies"])
+            report["anomalies"] = report["anomalies"][:MAX_ANOMALIES_CITED]
+            report["sensors_not_assessed_count"] = len(report["sensors_not_assessed"])
+            report["sensors_not_assessed"] = [str(name)[:MAX_ECHO] for name in report["sensors_not_assessed"][:MAX_SENSORS_LISTED]]
+            for anomaly in report["anomalies"]:   # a row's own text is repeated only up to a bound
+                anomaly["sensor"], anomaly["time"] = str(anomaly["sensor"])[:MAX_ECHO], str(anomaly["time"])[:MAX_ECHO]
+            # Evidence is released whole or not at all, so every part of a scan must fit in one releasable passage.
+            # The parts are cut down until they do: fewer readings listed, fewer machines named, a shorter note.
+            # Unassessed sensor names go before anomalous readings: the count of them stays, and a reading is the finding.
+            texts = [_fit(report, lambda r: r["sensors_not_assessed"].pop() if r["sensors_not_assessed"] else r["anomalies"].pop())]
+            if self._deps.baselines:
+                order = ("alarm", "not assessed", "inconclusive", "no alarm")   # what most needs a person first; a clean verdict last
+                machines.sort(key=lambda m: order.index(m["status"]))
+                unlisted = machines[MAX_MACHINES_LISTED:]
+                summary = {
+                    "method": "readings against each machine's healthy baseline, given the recent history of its driving sensor",
+                    "machines_with_baseline": len(machines),
+                    "status_counts": {status: sum(m["status"] == status for m in machines) for status in order},
+                    "reported_in_full": [m["equipment"] for m in machines[:MAX_MACHINES_LISTED]],
+                    "other_machines": [[m["equipment"], m["status"]] for m in unlisted[:MAX_SENSORS_LISTED]],   # worst first
+                    # A row is matched to its machine's baseline by EQUIPMENT_ID. Without one the row gets the z-score only.
+                    "readings_without_equipment_id": sum(r.get("EQUIPMENT_ID") is None for r in readings),
+                }
+                summary["other_machines_not_named"] = len(unlisted) - len(summary["other_machines"])
+
+                def name_one_fewer(r: dict[str, Any]) -> None:
+                    r["other_machines"].pop()
+                    r["other_machines_not_named"] += 1
+
+                texts.append(_fit(summary, name_one_fewer))
+                texts += [_fit(dict(m), _shorten_note) for m in machines[:MAX_MACHINES_LISTED]]
+            # Still inside the try: text that a passage cannot hold, or that cannot be shown, is a failed scan like any other.
+            passages = [Passage(passage_id=f"anomaly-scan-{ledger.anomaly_scans + i}", source=SCAN_SOURCE, text=text, score=1.0)
+                        for i, text in enumerate(texts, start=1)]
+            shown = "\n".join(f'<passage id="{p.passage_id}">{as_data(p.text)}</passage>' for p in passages)
+            shown.encode("utf-8")
+        except Exception as err:  # noqa: BLE001 - a reading no detector can take in is a refusal, not a crash and not a clean result
+            logger.exception("flag_anomalies.failed")
+            ledger.record("flag_anomalies", "tool_call", f"Detection failed ({type(err).__name__})", GateStatus.REFUSED)
+            return f"{REFUSED}: anomaly detection failed on these readings ({type(err).__name__}). Nothing was judged."
+        ledger.anomaly_scans += len(passages)
+        ledger.add_passages(passages)
+        alarms = sum(m["status"] == "alarm" for m in machines)
+        ledger.record("flag_anomalies", "tool_call", f"{report['anomaly_count']} anomalous reading(s), {alarms} baseline alarm(s)", GateStatus.PASSED,
+                      readings_fetched=len(readings), machines_with_baseline=len(machines), baseline_alarms=alarms)
+        return shown
+
+    def _retire_scans(self) -> None:
+        self._ledger.passages[:] = [p for p in self._ledger.passages if p.source != SCAN_SOURCE]

@@ -30,6 +30,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import interrupt
 from sqlglot import exp
 
+from anomaly import Baseline
 from auth import (
     GATE_AUTHZ,
     AuthContext,
@@ -266,6 +267,7 @@ class AgentDeps:
     sql_generator: SQLGenerator = template_sql_generator
     executor: SQLExecutor = simulated_executor
     synthesizer: Synthesizer = extractive_synthesizer
+    baselines: dict[str, Baseline] = field(default_factory=dict)  # healthy behaviour per equipment id, for flag_anomalies
 
 
 # ---------------------------------------------------------------------------

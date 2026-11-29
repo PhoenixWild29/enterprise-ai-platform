@@ -30,7 +30,7 @@ from schemas import AuditEvent, GateStatus
 _SAFE_DETAIL_KEYS = frozenset({
     "auth_path", "snowflake_role", "service_account_id", "airflow_dag_id", "airflow_dag_run_id", "route",
     "passage_count", "avg_confidence", "tables", "sensor_tables", "limit", "citations_checked", "rls_applied",
-    "security_violation", "ticket", "retrieved", "dropped_by_entitlement", "readings_scanned", "tool", "call_id",
+    "security_violation", "ticket", "retrieved", "dropped_by_entitlement", "readings_scanned", "readings_fetched", "machines_with_baseline", "baseline_alarms", "tool", "call_id",
 })
 
 
