@@ -415,10 +415,10 @@ class ContextModel:
 
 GOOD_QUALITY = "GOOD"
 SPACING_TOLERANCE = 0.05  # share of the sampling interval two readings may be off by and still be consecutive
-MAX_NOTE = 320
-MAX_NAME = 64             # characters in an equipment or sensor id
-MAX_SOURCE = 200          # characters in a baseline's source line, which is repeated in every report
-MAX_SENSORS = 9           # one driving sensor and up to eight targets
+MAX_NOTE = 280
+MAX_NAME = 32             # characters in an equipment or sensor id
+MAX_SOURCE = 160          # characters in a baseline's source line, which is repeated in every report
+MAX_SENSORS = 7           # one driving sensor and up to six targets
 
 
 @dataclass(frozen=True)
@@ -613,24 +613,28 @@ def baseline_scan(
     Only the first two are verdicts. Rows of a machine that was not assessed are handed back, so they still
     get the z-score instead of nothing.
 
-    A reading that cannot be used (flagged by the historian, not a number, outside its sensor's declared
-    range, contradicting another, or with no readable time) is set aside and cuts the run where it stood. It
+    A reading that cannot be used (flagged by the historian or carrying no flag, not a number, outside its
+    sensor's declared range, contradicting another, or with no readable time) is set aside and cuts the run
+    where it stood. The one exception: a row with no flag that repeats, value for value, a reading already
+    taken from a row flagged GOOD is the same reading fetched twice and is ignored. It
     never removes an alarm found in the rest, and it always rules out "no alarm". A row is matched to a
     baseline by its equipment column (letter case and surrounding spaces ignored); a row without one cannot
     be matched and is the z-score's. A time with no offset is read as UTC."""
     columns = {"equipment": equipment_column, "sensor": sensor_column, "time": time_column, "value": value_column, "quality": quality_column}
-    by_machine: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_machine: dict[str, tuple[Baseline, list[dict[str, Any]]]] = {}
     rest: list[dict[str, Any]] = []
-    known = {name.casefold(): baseline for name, baseline in baselines.items()}   # the loader treats letter case as the same machine; so does this
+    # The loader treats letter case as the same machine; so does this. A machine is known by its baseline's own id.
+    known = {baseline.equipment_id.casefold(): baseline for baseline in baselines.values()}
     for row in rows:
-        baseline = known.get(str(row.get(equipment_column)).strip().casefold())
+        equipment = row.get(equipment_column)
+        baseline = None if equipment is None else known.get(str(equipment).strip().casefold())
         if baseline is not None and str(row.get(sensor_column)) in baseline.sensors:
-            by_machine[baseline.equipment_id].append(row)
+            by_machine.setdefault(baseline.equipment_id, (baseline, []))[1].append(row)
         else:
             rest.append(row)
     reports = []
-    for equipment, mine in sorted(by_machine.items()):
-        report = _scan_machine(known[equipment.casefold()], mine, columns)
+    for _, (baseline, mine) in sorted(by_machine.items()):
+        report = _scan_machine(baseline, mine, columns)
         reports.append(report)
         if report["status"] == "not assessed":
             rest.extend(mine)

@@ -14,7 +14,9 @@ import telemetry_model as tm
 from anomaly import Baseline, ContextModel, baseline_scan, load_baselines, robust_z_anomalies, save_baselines
 from auth import IDP, authenticate_user
 from graph import AgentDeps
+from llm_agents import MAX_SPAN_CHARS
 from platform_tools import PlatformTools, RunLedger
+from schemas import DataDomain, Passage
 from scripted_model import ScriptedModel
 from strands_agent import run_strands_query
 
@@ -48,8 +50,22 @@ def _tools(rows, baseline=None):
     return tools, ledger
 
 
+def _scan_passages(ledger):
+    return [p for p in ledger.passages if p.source == "analysis://anomaly-scan"]
+
+
 def _report(ledger):
-    return json.loads(next(p for p in ledger.passages if p.passage_id == "anomaly-scan-1").text)
+    """The latest scan put back together: the z-score report, with the baseline summary and the machines reported in full under "baseline"."""
+    parts = _scan_passages(ledger)
+    assert parts and all(len(p.text) <= MAX_SPAN_CHARS for p in parts)       # every part can be released whole
+    report = json.loads(parts[0].text)
+    if len(parts) > 1:
+        summary = json.loads(parts[1].text)
+        machines = [json.loads(p.text) for p in parts[2:]]
+        assert summary["reported_in_full"] == [m["equipment"] for m in machines]
+        report["baseline"] = summary | {"machines": machines, "machines_count": summary["machines_with_baseline"],
+                                        "other_machines": dict(summary["other_machines"]), "other_machines_in_order": summary["other_machines"]}
+    return report
 
 
 # -- the reason this exists -------------------------------------------------------------------------
@@ -96,7 +112,8 @@ def test_the_tool_judges_a_machine_with_a_baseline_and_gives_everything_else_the
     assert report["baseline"]["status_counts"] == {"alarm": 1, "not assessed": 0, "inconclusive": 0, "no alarm": 0}
     assert report["baseline"]["machines"][0]["equipment"] == "P-201" and report["baseline"]["readings_without_equipment_id"] == 0
     assert [(a["sensor"], a["value"]) for a in report["anomalies"]] == [("s-1", 140.0)] and report["readings_scanned"] == 10
-    assert out.startswith('<passage id="anomaly-scan-1">') and len(next(p for p in ledger.passages if p.passage_id == "anomaly-scan-1").text) < 1800
+    assert out.startswith('<passage id="anomaly-scan-1">') and [p.passage_id for p in _scan_passages(ledger)] == ["anomaly-scan-1", "anomaly-scan-2", "anomaly-scan-3"]
+    assert all(f'<passage id="{p.passage_id}">' in out for p in _scan_passages(ledger))
     event = ledger.audit[-1]
     assert event.detail == {"readings_fetched": 730, "machines_with_baseline": 1, "baseline_alarms": 1} and "1 baseline alarm" in event.message
 
@@ -119,18 +136,55 @@ def test_the_model_cannot_choose_the_detector():
 
 
 def test_the_agent_cites_the_alarm_and_cannot_reword_it(baseline, runs):
-    rows = [dict(r, _table="SCADA.TELEMETRY_001") for r in fb.telemetry_rows(runs["bearing"][0])]
-    deps = AgentDeps(executor=lambda sql, c, cat: rows, baselines={baseline.equipment_id: baseline})
+    """Review finding: any alarm with a note, and any report on two machines, was too long to release, so it could never be cited."""
     ctx = authenticate_user(IDP.issue_user_token("dana.ops@contoso.com", "oid-1", ["Lakehouse.Operator"]), idp=IDP)
+    faulty = fb.telemetry_rows(runs["bearing"][0])
+    flagged = [dict(r, QUALITY_FLAG="BAD") if r["READING_ID"] == 40 else r for r in faulty]
+    fleet = {name: Baseline(equipment_id=name, interval_seconds=60, model=baseline.model, source=baseline.source) for name in ("P-201", "P-202", "P-203")}
+    three = flagged + fb.telemetry_rows(runs["healthy"][0], equipment="P-202")[:150] + fb.telemetry_rows(runs["cooling"][0], equipment="P-203")
 
-    def ask(quote):
-        answer = {"tool": ("EvidenceAnswer", {"evidence": [{"passage_id": "anomaly-scan-1", "quote": quote}]})}
+    def ask(rows, *cited, baselines=fleet):
+        rows = [dict(r, _table="SCADA.TELEMETRY_001") for r in rows]
+        deps = AgentDeps(executor=lambda sql, c, cat: rows, baselines=baselines)
+        answer = {"tool": ("EvidenceAnswer", {"evidence": [{"passage_id": pid, "quote": quote} for pid, quote in cited]})}
         model = ScriptedModel([{"tool": ("run_sql", {"sql": SQL})}, {"tool": ("flag_anomalies", {})}, answer, {"text": "done"}])
         return run_strands_query("Is pump P-201 running abnormally?", ctx, deps, model)
 
-    out = ask('"status": "alarm"')
+    out = ask(faulty, ("anomaly-scan-3", '"status": "alarm"'))
     assert out["gate_status"] == "PASSED" and "above its healthy baseline" in out["final_response"] and "not real equipment" in out["final_response"]
-    assert ask('"status": "no alarm"')["gate_status"] != "PASSED"
+    assert ask(faulty, ("anomaly-scan-3", '"status": "no alarm"'))["gate_status"] != "PASSED"
+    out = ask(flagged, ("anomaly-scan-3", '"status": "alarm"'))                       # an alarm with a reading set aside
+    assert out["gate_status"] == "PASSED" and "Readings set aside: 1 flagged" in out["final_response"]
+    out = ask(three, ("anomaly-scan-2", '"status_counts"'), ("anomaly-scan-3", '"status": "alarm"'), ("anomaly-scan-5", '"equipment": "P-202"'))
+    assert out["gate_status"] == "PASSED" and out["final_response"].count("baseline_source") == 2 and '"alarm": 2' in out["final_response"]
+
+
+def test_every_part_of_a_scan_fits_the_release_cap_at_the_longest_legal_names(baseline, runs):
+    names = [f"S{i}-" + "x" * 29 for i in range(7)]
+    data = baseline.model.to_dict()
+    data |= {"driver": names[0], "targets": names[1:], "limits": {n: [0.0, 250.0] for n in names},
+             "weights": {n: data["weights"][fb.VIBRATION] for n in names[1:]}, "sigma": {n: 1.0 for n in names[1:]}}
+    model = ContextModel.from_dict(data)
+    fleet = {}
+    ctx = authenticate_user(IDP.issue_user_token("dana.ops@contoso.com", "oid-1", ["Lakehouse.Operator"]), idp=IDP)
+    ledger = RunLedger(query="q", ctx=ctx, trace_id="t")
+    for i in range(16):
+        name = f"M{i:02d}-" + "y" * 28
+        fleet[name] = Baseline(equipment_id=name, interval_seconds=60, model=model, source="z" * 160)
+        for step in range(40):
+            when = (fb.START + timedelta(minutes=step if step < 20 else step + 3)).isoformat()
+            ledger.rows.extend({"EQUIPMENT_ID": name, "SENSOR_ID": n, "READING_TS": when, "VALUE": 9999.0 if (step, n) == (30, names[2]) else 0.5 + j,
+                                "QUALITY_FLAG": "BAD" if step == 5 else "GOOD"} for j, n in enumerate(names))
+    spikes = [70, 71, 69, 70, 72, 71, 70, 140, 69, 70, 139, 141, 142, 143]
+    ledger.rows.extend({"SENSOR_ID": f"{k}" + "s" * 500, "READING_TS": "t" * 500 + str(i), "VALUE": v} for k in range(12) for i, v in enumerate(spikes if k < 6 else [1] * 9))
+    PlatformTools(AgentDeps(baselines=fleet), ledger).flag_anomalies()
+    parts = _scan_passages(ledger)
+    report = _report(ledger)
+    assert len(parts) == 5 and max(len(p.text) for p in parts) <= MAX_SPAN_CHARS and min(len(p.text) for p in parts[2:]) > 900
+    assert report["anomaly_count"] > len(report["anomalies"]) >= 1                       # fewer listed, none uncounted
+    assert sum(report["baseline"]["status_counts"].values()) == 16
+    assert len(report["baseline"]["other_machines"]) + report["baseline"]["other_machines_not_named"] == 13
+    assert all(m["status"] in ("alarm", "inconclusive") and m["note"] for m in report["baseline"]["machines"])
 
 
 # -- what it will not call healthy -------------------------------------------------------------------
@@ -300,10 +354,24 @@ def test_second_review_findings(baseline, runs):
     tools.flag_anomalies()
     assert _report(ledger)["baseline"]["readings_without_equipment_id"] == 720
 
+    # A contradiction cuts the run where it stands: the moment is not judged on either reading.
+    twice = healthy + [dict(healthy[301], VALUE=healthy[301]["VALUE"] + 1.0)]
+    report, _ = _scan(twice, baseline)
+    assert "2 stretch(es)" in report["note"] and report["judged_steps"] == tm.STEPS - 1 - 2 * (tm.WINDOW - 1)
+    # A baseline is known by its own id, whatever key a caller filed it under, and a row with no id belongs to no machine.
+    reports, rest = baseline_scan(faulty, {"filed-under-another-name": baseline})
+    assert reports[0]["status"] == "alarm" and not rest
+    nameless = Baseline(equipment_id="None", interval_seconds=60, model=baseline.model, source="s")
+    orphans = [dict(r, EQUIPMENT_ID=None) for r in faulty]
+    assert baseline_scan(orphans, {"None": nameless}) == ([], orphans)
+    # One interval of drift is allowed and no more: 60 readings a second slow are judged, 62 are not.
+    slow = lambda n: [dict(r, READING_TS=(fb.START + timedelta(seconds=61 * ((r["READING_ID"] - 1) // 3))).isoformat()) for r in healthy[:3 * n]]
+    assert _scan(slow(60), baseline)[0]["status"] == "no alarm" and "drifts" in _scan(slow(62), baseline)[0]["note"]
+
     # Notes stay bounded however much is wrong.
     mess = [dict(r, VALUE=9999.0) if r["READING_ID"] % 50 == 0 else dict(r, READING_TS="x" * 5000) if r["READING_ID"] % 70 == 0 else r for r in healthy]
-    assert len(_scan(mess, baseline)[0]["note"]) <= 320
-    assert len(_scan([dict(r, QUALITY_FLAG="BAD") for r in healthy], baseline)[0]["note"]) <= 320
+    assert len(_scan(mess, baseline)[0]["note"]) <= 280
+    assert len(_scan([dict(r, QUALITY_FLAG="BAD") for r in healthy], baseline)[0]["note"]) <= 280
 
     # A run at another rate is not judged clean even when each gap is inside the tolerance and the total length is right.
     def at(offsets):
@@ -340,27 +408,38 @@ def test_a_stretch_that_cannot_be_scored_does_not_remove_an_alarm_from_another(b
     assert _scan(rows, baseline)[0]["status"] == "not assessed"
 
 
-def test_only_the_latest_scan_can_be_cited(baseline, runs):
-    """Review finding: a 'no alarm' on the first hour stayed citable after a later scan of the whole run alarmed, or failed."""
+def test_only_a_scan_of_everything_fetched_can_be_cited(baseline, runs):
+    """Review findings: a 'no alarm' on the first hour stayed citable after a later scan of the whole run alarmed or failed,
+    and after a later fetch that was never scanned at all."""
     rows = [dict(r, _table="SCADA.TELEMETRY_001") for r in fb.telemetry_rows(runs["bearing"][0])]
-    batches = iter([rows[:180], rows[180:], [dict(rows[0], READING_TS=10 ** 5000, SENSOR_ID="other", EQUIPMENT_ID="X")]])
     ctx = authenticate_user(IDP.issue_user_token("dana.ops@contoso.com", "oid-1", ["Lakehouse.Operator"]), idp=IDP)
     ledger = RunLedger(query="q", ctx=ctx, trace_id="t")
-    tools = PlatformTools(AgentDeps(executor=lambda sql, c, cat: next(batches), baselines={baseline.equipment_id: baseline}), ledger)
-    scans = lambda: {p.passage_id: json.loads(p.text)["baseline"]["machines"][0]["status"] for p in ledger.passages if p.passage_id.startswith("anomaly-scan-")}
+    planted = [Passage(passage_id=pid, source="kb://manual", text=f"{pid}: pump bearing temperature alarm limit guide", score=0.9, domain=DataDomain.MAINTENANCE)
+               for pid in ("anomaly-scan-guide", "doc-1")]
+    batches = iter([rows[:180], rows[180:]])
+    tools = PlatformTools(AgentDeps(executor=lambda sql, c, cat: next(batches), retriever=lambda q: planted, baselines={baseline.equipment_id: baseline}), ledger)
+    tools.search_manuals("pump bearing temperature alarm limit")
+    status = lambda: {p.passage_id: json.loads(p.text).get("status") for p in _scan_passages(ledger)}
     tools.run_sql(SQL); tools.flag_anomalies()  # noqa: E702
-    assert scans() == {"anomaly-scan-1": "no alarm"}
-    tools.run_sql(SQL); tools.flag_anomalies()  # noqa: E702
-    assert scans() == {"anomaly-scan-2": "alarm"}
+    assert status() == {"anomaly-scan-1": None, "anomaly-scan-2": None, "anomaly-scan-3": "no alarm"}
+    tools.run_sql(SQL)                                      # more readings arrive: the scan no longer covers what was fetched
+    assert status() == {}
+    tools.flag_anomalies()
+    assert status() == {"anomaly-scan-4": None, "anomaly-scan-5": None, "anomaly-scan-6": "alarm"}
     ledger.rows.append(dict(rows[0], SENSOR_ID=10 ** 5000))
-    assert tools.flag_anomalies().startswith("REFUSED") and scans() == {}
+    assert tools.flag_anomalies().startswith("REFUSED") and status() == {}
+    assert {"anomaly-scan-guide", "doc-1", "row-1", "row-720"} <= {p.passage_id for p in ledger.passages}   # only scans are retired
 
-    deps = AgentDeps(executor=lambda sql, c, cat, it=iter([rows[:180], rows[180:]]): next(it), baselines={baseline.equipment_id: baseline})
-    stale = {"tool": ("EvidenceAnswer", {"evidence": [{"passage_id": "anomaly-scan-1", "quote": '"status": "no alarm"'}]})}
-    model = ScriptedModel([{"tool": ("run_sql", {"sql": SQL})}, {"tool": ("flag_anomalies", {})}, {"tool": ("run_sql", {"sql": SQL})},
-                           {"tool": ("flag_anomalies", {})}, stale, {"text": "done"}])
-    out = run_strands_query("Is pump P-201 running abnormally?", ctx, deps, model)
-    assert out["gate_status"] != "PASSED" and "no alarm" not in out["final_response"]
+    def ask(*turns):
+        deps = AgentDeps(executor=lambda sql, c, cat, it=iter([rows[:180], rows[180:]]): next(it), baselines={baseline.equipment_id: baseline})
+        stale = {"tool": ("EvidenceAnswer", {"evidence": [{"passage_id": "anomaly-scan-3", "quote": '"status": "no alarm"'}]})}
+        return run_strands_query("Is pump P-201 running abnormally?", ctx, deps, ScriptedModel([*turns, stale, {"text": "done"}]))
+
+    sql, scan = {"tool": ("run_sql", {"sql": SQL})}, {"tool": ("flag_anomalies", {})}
+    assert ask(sql, scan)["gate_status"] == "PASSED"                       # the control: the same citation is released while it is current
+    for turns in ((sql, scan, sql), (sql, scan, sql, scan)):
+        out = ask(*turns)
+        assert out["gate_status"] != "PASSED" and "no alarm" not in out["final_response"]
 
 
 def test_a_machine_driven_outside_the_fitted_range_is_inconclusive(baseline, runs):
@@ -390,7 +469,7 @@ def test_a_scan_report_repeats_a_rows_own_text_only_up_to_a_bound():
     ledger = RunLedger(query="q", ctx=ctx, trace_id="t")
     ledger.rows.extend(rows)
     PlatformTools(AgentDeps(), ledger).flag_anomalies()
-    assert _report(ledger)["anomaly_count"] == 1 and len(next(p for p in ledger.passages if p.passage_id == "anomaly-scan-1").text) < 700
+    assert _report(ledger)["anomaly_count"] == 1 and len(_scan_passages(ledger)[0].text) < 700
 
 
 def test_the_tool_refuses_instead_of_crashing_on_a_reading_nothing_can_take_in(baseline, runs):
@@ -399,7 +478,7 @@ def test_the_tool_refuses_instead_of_crashing_on_a_reading_nothing_can_take_in(b
     ledger = RunLedger(query="q", ctx=ctx, trace_id="t")
     ledger.rows.extend(rows + [dict(rows[0], EQUIPMENT_ID=10 ** 5000)])
     out = PlatformTools(AgentDeps(baselines={baseline.equipment_id: baseline}), ledger).flag_anomalies()
-    assert out.startswith("REFUSED") and "Nothing was judged" in out and not any(p.passage_id.startswith("anomaly-scan") for p in ledger.passages)
+    assert out.startswith("REFUSED") and "Nothing was judged" in out and not _scan_passages(ledger)
 
 
 def test_warehouse_decimals_are_readings(baseline, runs):
@@ -427,7 +506,7 @@ def test_many_machines_keep_the_evidence_small_and_none_goes_unreported(baseline
     report = _report(ledger)["baseline"]
     assert report["machines_count"] == 7 and report["status_counts"] == {"alarm": 2, "not assessed": 1, "inconclusive": 1, "no alarm": 3}
     assert [(m["equipment"], m["status"]) for m in report["machines"]] == [("P-304", "alarm"), ("P-305", "alarm"), ("P-303", "not assessed")]
-    assert report["other_machines"] == {"P-301": "inconclusive", "P-300": "no alarm", "P-302": "no alarm", "P-306": "no alarm"}
+    assert report["other_machines_in_order"] == [["P-301", "inconclusive"], ["P-300", "no alarm"], ["P-302", "no alarm"], ["P-306", "no alarm"]]
     assert report["other_machines_not_named"] == 0
 
     big = {f"Q-{i:02d}": Baseline(equipment_id=f"Q-{i:02d}", interval_seconds=60, model=baseline.model, source=baseline.source) for i in range(20)}
@@ -437,8 +516,7 @@ def test_many_machines_keep_the_evidence_small_and_none_goes_unreported(baseline
     PlatformTools(AgentDeps(baselines=big), ledger).flag_anomalies()
     report = _report(ledger)["baseline"]
     assert report["status_counts"]["alarm"] == 4 and len(report["other_machines"]) == 10 and report["other_machines_not_named"] == 7
-    assert sorted(report["other_machines"].values()) == ["alarm"] + ["no alarm"] * 9 and sum(report["status_counts"].values()) == 20   # the fourth alarm is named before any clean machine
-    assert len(next(p for p in ledger.passages if p.passage_id == "anomaly-scan-1").text) < 3200
+    assert [status for _, status in report["other_machines_in_order"]] == ["alarm"] + ["no alarm"] * 9 and sum(report["status_counts"].values()) == 20   # the fourth alarm is named before any clean machine
 
 
 def test_what_a_baseline_file_can_put_into_the_evidence_is_bounded(baseline):
