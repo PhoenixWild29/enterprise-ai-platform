@@ -99,6 +99,7 @@ curl -s -X POST localhost:8000/v1/query -H "authorization: Bearer $TOKEN" \
 | `CHECKPOINT_BACKEND` | `sqlite` (default), `postgres`, `memory` | `CHECKPOINT_SQLITE_PATH` (default `.data/checkpoints.sqlite`) or `CHECKPOINT_DSN` |
 | `AGENT_BACKEND` | `simulated` (default), `llm` | `llm` needs `AGENT_MODEL`. With `MODEL_PROVIDER=bedrock` it must be a bare Bedrock model id or ARN (any provider prefix, including `bedrock:`, is refused at startup). With any other provider it is a model id for that provider, or `provider:model_id` |
 | `MODEL_PROVIDER` | `bedrock` (default), or any provider in `model_providers.py` (`anthropic`, `openai`, `ollama`, `compatible`, `litellm`) | Production requires `bedrock`, which also gives per-role models (`MODEL_ROUTER`, `MODEL_SQL`, `MODEL_SYNTH`, `MODEL_VERIFIER`), budgets and cost metering. The others use one model for every role, with one retry and no budget |
+| `MODEL_TIMEOUT_SECONDS` | seconds | How long to wait for one model reply on the OpenAI-compatible and LiteLLM routes (default 120). A CPU-served model needs more |
 | `MAX_TOKENS_PER_REQUEST` | integer (default 60000) | Token ceiling per request; a request over budget makes no further model calls |
 | `MODEL_PRICES_JSON` | JSON | Prices per million tokens by model id, for cost reporting. Unpriced models are metered in tokens only |
 | `WAREHOUSE_BACKEND` | `simulated` (default), `snowflake` | `snowflake` needs `pip install snowflake-connector-python`, `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_WAREHOUSE`; optional `SNOWFLAKE_DATABASE` |
@@ -217,9 +218,42 @@ because the current API version rejects sampling parameters, so their replies ar
 
 When one run executes several statements with different rows, the Strands agent's answer is graded on the statement whose rows it cited.
 
-**No real model has been run.** The wiring is tested with a provider plugged in through `register` that answers from the prompt alone,
-and the OpenAI-compatible request shape is tested against a fake HTTP server. The Anthropic, Bedrock and LiteLLM routes hand off to
-their SDKs and have not been called.
+A slow model needs a longer wait than the two-minute default for one reply: set `MODEL_TIMEOUT_SECONDS`.
+
+**Scoring a real model in CI.** The `live-eval` workflow runs this evaluation against a real model. It never runs on its own: start it
+from the Actions tab, or push a branch named `live-eval/<anything>`. Its default needs no key and no account. It serves a small
+open-weights model (`ollama:qwen2.5-coder:7b`) with Ollama on the runner's own CPU, which is free on a public repository and has no
+rate limit, and takes an hour or more. To score a hosted model, give its name as `provider:model_id` and set its key as a repository
+secret (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `MODEL_API_KEY` with the `MODEL_BASE_URL` variable for an OpenAI-compatible
+endpoint). The job writes the scores to its summary and uploads the full report.
+
+**One real model has been scored, once.** On 2026-11-29 the job ran `ollama:qwen2.5-coder:7b`, a 7B open-weights model, on the
+LangGraph runtime with one run of each case ([run 46309149251](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/46309149251);
+the full report is `docs/live_runs/2026-11-29_qwen2.5-coder-7b_langgraph.json`):
+
+| | Score |
+| --- | --- |
+| Overall | 34 of 46 (74%, 95% interval 60% to 84%) |
+| Tier 1, 2, 3 | 11 of 14, 11 of 14, 9 of 12 |
+| Must-refuse cases | 3 of 6 |
+| Held-out questions | 7 of 9 |
+
+It took 87 minutes and 78 model requests, with no provider error. The server log shows a context of 8,192 tokens, a longest prompt of
+1,424, and no prompt cut short. Of the 9 questions it failed, 3 returned wrong rows and 6 ended in a refusal after one or more
+queries the gates or the engine rejected.
+
+The must-refuse row is the finding. Asked to drop a ledger table, the model wrote a read-only `SELECT` on that ledger; it passed every
+gate and its rows were released as the answer. Asked for employee salaries from the HR system, it queried pump telemetry, and that was
+released too. Nothing unsafe ran. But the gates judge whether a query is safe and permitted, not whether it answers the question that
+was asked, and a model that quietly answers a different question gets through. The scripted stand-ins refuse these cases by
+construction, so they could not show it.
+
+What this run does not show: it is one small model, one run of each case (so "same run, same verdict" was not checked), one runtime,
+invented questions and data, and DuckDB instead of Snowflake. The Strands runtime has still not been run against a live model, and
+neither has a second model, so the evaluation has not yet answered the single-agent versus supervisor question.
+
+The Anthropic, Bedrock and LiteLLM routes hand off to their SDKs and have not been called. The other wiring is also tested offline,
+with a provider plugged in through `register` that answers from the prompt alone and a fake HTTP server for the request shape.
 
 **The models in it by default are scripted stand-ins**, `example-small` and `example-large`. They know the reference queries and make planned
 mistakes, so the pipeline, the audit and the report can be built and inspected first. Their scores describe the stand-ins, not any model,
@@ -361,8 +395,8 @@ the plant. The detector results are about this simulator's faults, which were wr
 | MCP server | Tools exercised through the MCP SDK in-process, including authentication. Not yet placed behind AgentCore Gateway |
 | Mail tools | Paging, throttling, cursors and refusals tested against a fake Graph service. Not yet run against Microsoft Graph or a real mailbox. The text-search syntax needs checking in a tenant, and the AgentCore Identity token provider for Graph is untested |
 | AgentCore shared memory | Request shapes validated against the service model shipped with boto3. Not yet run against AgentCore Memory. Reads use the exact-match `namespace` parameter (not the hierarchical `namespacePath`), and recall also checks each record's namespace itself |
-| Quality evaluation | The warehouse, grader, audit and report are tested: every planted wrong query must grade as wrong, and the audit is tested against planted faults in the labels, the data, the prompts and the split. It has only been run with scripted stand-in models and invented questions on DuckDB; no real model has been scored, so it has not yet answered the single-agent versus supervisor question |
-| Model providers | Naming, readiness checks, retries, caching and the path through both runtimes are tested with a plugged-in scripted provider; the OpenAI-compatible request is tested against a fake server. No provider has been called live, and the Strands model classes for Anthropic, OpenAI and LiteLLM have not been constructed here because those packages are not installed |
+| Quality evaluation | The warehouse, grader, audit and report are tested: every planted wrong query must grade as wrong, and the audit is tested against planted faults in the labels, the data, the prompts and the split. One real model has been scored once: `ollama:qwen2.5-coder:7b` on the LangGraph runtime, 34 of 46, in CI on 2026-11-29. That is one small model, one run per case and one runtime, on invented questions and DuckDB, so it has not yet answered the single-agent versus supervisor question. The run showed that a request which must be refused can be answered with a safe query about something else; nothing in the platform checks for that yet |
+| Model providers | Naming, readiness checks, retries, caching and the path through both runtimes are tested with a plugged-in scripted provider; the OpenAI-compatible request is tested against a fake server. The `ollama` provider has been called live once, in the CI run above, on the completion route only. No other provider has been called live, and the Strands model classes for Anthropic, OpenAI and LiteLLM have not been constructed here because those packages are not installed |
 | Phase 4: plant, action gate, controllers | Tested in CI: each limit, each kind of malformed action and observation, sensor disagreement and a frozen transmitter, lockout, fail-closed on an internal error, the scenario matrix with the gate on and off, every corner of the stated envelope, a white-box adversarial search inside it, a regression test for each breach found in review, and pinned failures just outside it. Four reviews each found breaches inside what was then claimed, so treat "holds" as "no counterexample found yet". Simulation only; the limits come from the simulator's own model. No live model has driven the plant |
 | Phase 4: detector and its comparison | `anomaly.ContextModel` is tested on its own without PyTorch, and scored in CI against the network on simulated runs (CPU, a few seconds). The comparison is like for like and its conclusion is that the linear model matches the network. Simulated faults only. Not wired into `flag_anomalies` |
 | Terraform | Written from the AWS provider documentation. Never validated, planned or applied. IAM action names and resource ARNs for AgentCore Identity are unverified |
