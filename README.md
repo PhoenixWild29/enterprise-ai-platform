@@ -371,7 +371,7 @@ nothing else. No reply, or a reply that explains itself, adds a field, gives an 
 answer", which refuses when enforcing and is noted when observing. Reading replies generously was tried first, and two reviews
 each found replies holding a refusal and something else that were read as a pass. It follows the same mode as the rest of the gate and is off unless a
 model is named. It costs one model call for each query that passes the word matching, on the Strands runtime for each query the
-agent makes, and a call that fails is tried once more. Observing still waits for the model's reply, so it adds the model's
+agent makes, and a call that fails is tried once more unless the provider rejected it outright. Observing still waits for the model's reply, so it adds the model's
 latency to every such query even though it refuses nothing. When the model check got no reply at all, the probe scorer and the
 quality evaluation still print and write their figures, then say so and exit with an error (3 and 4), so an outage is flagged
 and not passed off as a score.

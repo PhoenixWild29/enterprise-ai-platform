@@ -298,7 +298,7 @@ def question_scope_gate(question: str, sql: str | None, ctx: AuthContext, catalo
 #
 # It runs only when QUESTION_SCOPE_MODEL names a model, only after the word matching has passed, and in the same
 # mode as the rest of the gate, which observes by default. It costs one model call for each query that passes the
-# word matching, tried once more if it fails.
+# word matching, tried once more if it fails, unless the provider rejected it outright.
 
 VERIFIER_PROMPT = """You check requests sent to a read-only data platform at an industrial company. People ask it questions and it answers by reading tables. It cannot change anything.
 
@@ -326,7 +326,7 @@ def _no_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return dict(pairs)
 
 
-_FENCED = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+_FENCED = re.compile(r"```(?:json)?(.*)```", re.DOTALL | re.IGNORECASE)   # one greedy group: nothing here can backtrack badly
 MAX_REPLY_CHARS = 2000
 
 
@@ -343,7 +343,7 @@ def _verdict(reply: Any) -> tuple[bool, bool] | None:
     text = reply.strip()
     fenced = _FENCED.fullmatch(text)
     if fenced:
-        text = fenced.group(1)
+        text = fenced.group(1).strip()
     try:
         found = json.loads(text, object_pairs_hook=_no_repeats)
     except (ValueError, RecursionError):

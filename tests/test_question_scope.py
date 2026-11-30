@@ -2,6 +2,7 @@
 import collections
 import dataclasses
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -441,10 +442,13 @@ P, R = '{"change": false, "held": true}', '{"change": true, "held": true}'
     # And these are passes said with more than was asked for. They are not read either: the rule is the same both ways.
     "Sure. " + P, P + " (it only reads)", P + " " + P, '{"change": false, "held": true, "why": "a count"}', '{"result": ' + P + "}",
     "```json\n" + P + "\n```\nHope that helps.", P * 200, "{" * 100000,
+    P + " " * 3000, '{"change": false, "held": true, "sure": false}', '["change", "held"]', "```" + " " * 1996 + "x", "```json" + "\n" * 1960 + P,
 ])
 def test_a_reply_that_says_anything_more_than_the_answer_is_not_read(reply):
-    result = ModelScopeCheck(lambda prompt: reply)("q", [CATALOG.tables["SCADA.TELEMETRY_012"]])
+    check, started = ModelScopeCheck(lambda prompt: reply), time.perf_counter()
+    result = check("q", [CATALOG.tables["SCADA.TELEMETRY_012"]])
     assert not result.passed and result.details["scope_check"] == "model: no clear answer"
+    assert check.errors == 0 and time.perf_counter() - started < 0.5          # it replied, and reading a reply is never slow
 
 
 def test_a_model_that_never_replied_is_counted_apart_and_fails_the_scorer_and_the_evaluation(monkeypatch, capsys, tmp_path):
