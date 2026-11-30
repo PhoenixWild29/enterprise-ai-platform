@@ -64,7 +64,7 @@ from typing import Any, Callable, Literal
 from auth import IDP, AuthContext, apply_row_level_security, authenticate_user, authorize_sql
 from gates import TOOL_SNOWFLAKE_QUERY, Catalog, build_demo_catalog, payload_safety_gate, sql_ast_gate
 from graph import AgentDeps, build_graph, run_query
-from question_scope import GATE_QUESTION_SCOPE, scope_mode
+from question_scope import GATE_QUESTION_SCOPE, scope_mode, scope_verifier_from_env
 from local_warehouse import LocalWarehouse
 from model_providers import MeteredCompletion, ModelNotReady, ModelSpec, completion_for, readiness, strands_model_for, unchecked
 from schemas import DataDomain, GateStatus, Route, ToolPayload
@@ -1175,6 +1175,7 @@ def not_ready(models: list[str], runtimes: list[str], cache_dir: Path | None = N
             problems.append(f"--cache-dir {cache_dir} cannot be written ({type(err).__name__})")
     try:
         scope_mode()
+        scope_verifier_from_env()
     except ValueError as err:
         problems.append(str(err))
     for name in models:
@@ -1208,6 +1209,8 @@ def main(argv: list[str] | None = None) -> int:
     for name in args.model or []:
         if name not in EXAMPLE_SKILL and unchecked(ModelSpec.parse(name)):
             print(f"Note, {name}: {unchecked(ModelSpec.parse(name))}", file=sys.stderr)
+    verifier = scope_verifier_from_env()
+    asked_before, failed_before = (verifier.calls, verifier.errors) if verifier else (0, 0)
     try:
         results, checks, simulated = run(args.model, args.runtime, repeats=args.repeats, cache_dir=args.cache_dir)
     except ModelNotReady as err:
@@ -1225,11 +1228,17 @@ def main(argv: list[str] | None = None) -> int:
               f"{'':10} t1 {row['tier1']}  t2 {row['tier2']}  t3 {row['tier3']}  refuse {row['refusals']}  held-out {row['heldout']}"
               + (f"\n{'':10} model requests {row['model_calls']}" if row["model_calls"] is not None else "")
               + (f"\n{'':10} CASES WITH NO REPLY FROM THE MODEL: {row['model_errors']}" if row["model_errors"] else ""))
-    print(f"\nQuestion-scope gate: {scope_mode()}" + "".join(f"\n  {line}" for line in scope_summary(results)))
+    asked = (f", with a model check by {verifier.name} ({verifier.calls - asked_before} requests over every system in this run; not counted in the model requests "
+             f"above and not answered from --cache-dir)") if verifier else ", word matching only"
+    print(f"\nQuestion-scope gate: {scope_mode()}{asked}" + "".join(f"\n  {line}" for line in scope_summary(results)))
     print()
     for check in checks:
         print(f"[{check.status:^11}] {check.name}: {check.detail}")
     print(f"\nReport: {path}")
+    if verifier is not None and verifier.errors > failed_before:
+        print(f"The question-scope model check got no reply on {verifier.errors - failed_before} of {verifier.calls - asked_before} requests. The report was "
+              "written, but what the gate is reported to have done in it measures that failure, not the model.", file=sys.stderr)
+        return 4   # 3 means stopped with no report; this is a report that cannot be trusted on one point
     return 1 if any(c.status == "fail" for c in checks) else 0
 
 

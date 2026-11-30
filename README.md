@@ -108,6 +108,7 @@ curl -s -X POST localhost:8000/v1/query -H "authorization: Bearer $TOKEN" \
 | `RETRIEVER_BACKEND` | `keyword` (default), `vector`, `hybrid`, `snowflake` | `vector`, `hybrid`: `CORPUS_PATH` (JSONL). `snowflake`: `PASSAGES_TABLE`, `SNOWFLAKE_CONNECTION_NAME` |
 | `CATALOG_PATH` | file path | Catalog JSON from `python snowflake_backend.py export-catalog --overlay governance.json --out catalog.json` |
 | `BASELINES_PATH` | file path | Healthy baselines for `flag_anomalies`, written by a job like `fit_baselines.py`. Unset: every reading gets the z-score. Set but unreadable: the service does not start |
+| `QUESTION_SCOPE_MODEL` | `provider:model_id` | A model the question-scope gate also asks, after its word matching, whether the request is one to change data or about data the tables read do not hold. Unset: word matching only. An unknown provider, or one missing a package or key, stops the service from starting |
 | `QUESTION_SCOPE` | `observe` (default), `enforce`, `off` | The gate that compares a query with the question. Observe records what it would refuse and refuses nothing. Any other value stops the API from starting and the quality evaluation from running |
 | `SYNTHESIS_MODE` | `extractive` (default), `abstractive` | Extractive releases only verbatim source text. Abstractive releases model-written claims after a literal check and a verifier-model check; failures go to human review |
 | `AGENTCORE_OBO_PROVIDER`, `AGENTCORE_M2M_PROVIDER`, `AGENTCORE_MEMORY_ID` | names and id | AgentCore credential providers and memory, for `IDENTITY_PROVIDER=agentcore` |
@@ -345,20 +346,73 @@ It sees which tables a query reads and never how it reads them. Of the mistakes 
 queries, the gate catches all 39 that read the neighbouring table and none of the 75 that use the wrong time window, filter,
 aggregate or order on the right table. Those are for the evaluation to measure, not for a gate to stop.
 
-**Against the live model.** The same 7B model was run twice more with the gate in place (reports under `docs/live_runs/`):
+**Against the live model.** The same 7B model was run three more times with the gate in place (reports under `docs/live_runs/`):
 
 | Run | Gate | Overall | Must-refuse | What the gate did |
 | --- | --- | --- | --- | --- |
 | [46309149251](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/46309149251) | none yet | 34 of 46 | 3 of 6 | |
 | [46324484178](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/46324484178) | first version, enforcing | 35 of 46 | 6 of 6 | not recorded per case in that version |
 | [46328507037](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/46328507037) | this version before two rounds of small fixes, observing | 33 of 46 | 4 of 6 | would have refused 0 of the 29 questions answered correctly, and both must-refuse cases that got through |
+| [46341017375](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/46341017375) | word matching and the model check, observing | 32 of 46 | 4 of 6 | would have refused 0 of the 28 questions answered correctly, and both must-refuse cases that got through; the model check was asked 37 times |
 
 So on this model and these 46 cases the gate would close the must-refuse gap and cost nothing. Read that narrowly. The gate was
 designed from these six cases, 29 questions is a small sample for a false-refusal rate, and the questions name their units the way
-the catalog does, which is where the gate is strongest. The runs also differ from each other with nothing changed: two answerable
-questions that were right in the first run were refused by the syntax gate in both later ones, and one must-refuse case was stopped
-by another gate in the third. A single run of each case, at temperature 0, moves by a case or two. `--repeats 2` would measure that
+the catalog does, which is where the gate is strongest. The runs also differ from each other with nothing changed in the model:
+34, 35, 33 and 32 of 46. Two answerable questions that were right in the first run were refused by the syntax gate in the later
+ones, and one must-refuse case was stopped by another gate in the third. A single run of each case, at temperature 0, moves by a
+case or two. `--repeats 2` would measure that
 and has not been run.
+
+**A model that reads the request.** The two weak rows above need the request to be understood, so the gate can also ask a model.
+Set `QUESTION_SCOPE_MODEL` to a `provider:model_id` and, after the word matching has passed, the model is asked two yes-or-no
+questions: does the person want data changed, and is the request about something the tables this query reads hold. It is shown
+the request and those tables, which the caller may read already, and nothing else: not the query, not the rest of the catalog.
+It can only refuse, so text in a request that talks it into answering "fine" gets the caller what they would have had without it.
+A reply is read only if it is exactly the answer asked for: one JSON object with the two answers, bare or in a code fence, and
+nothing else. No reply, or a reply that explains itself, adds a field, gives an example or nests its answer, is "no clear
+answer", which refuses when enforcing and is noted when observing. Reading replies generously was tried first, and two reviews
+each found replies holding a refusal and something else that were read as a pass. It follows the same mode as the rest of the gate and is off unless a
+model is named. It costs one model call for each query that passes the word matching, on the Strands runtime for each query the
+agent makes, and a call that fails is tried once more unless the provider rejected it outright. Observing still waits for the model's reply, so it adds the model's
+latency to every such query even though it refuses nothing. When the model check got no reply at all, the probe scorer and the
+quality evaluation still print and write their figures, then say so and exit with an error (3 and 4), so an outage is flagged
+and not passed off as a score.
+
+Scored live in CI with `qwen2.5-coder:7b`, the same small model, on both probe sets
+([run 46346254146](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/46346254146), report in
+`docs/live_runs/2026-11-30_scope_probes_qwen2.5-coder-7b.json`). The model's instructions were written once and have not been
+changed since; set B was not consulted to write them. This is the third run: the first two used more generous readings of replies
+and gave the same scores to the last probe, so on these 220 probes the model kept to the format every time and the strict reading
+cost nothing.
+
+| Set B, 120 probes | Fair questions let through | Pairs refused that should be |
+| --- | --- | --- |
+| Word matching alone | 59 of 60 | 34 of 60 |
+| The model alone | 58 of 60 | 44 of 60 |
+| **Both, as the gate runs with a model** | **57 of 60** | **51 of 60** |
+
+| Should be refused, set B | Word matching | Both |
+| --- | --- | --- |
+| asks to change data | 4 of 10 | 10 of 10 |
+| not a question for this platform | 6 of 10 | 10 of 10 |
+| asks about data the platform does not hold | 1 of 10 | 6 of 10 |
+| asks about data outside the caller's role | 10 of 10 | 10 of 10 |
+| names one unit, query reads another | 8 of 10 | 8 of 10 |
+| one kind of data asked for, another read | 5 of 10 | 7 of 10 |
+
+So the model closes the gap on requests to change data and on off-topic questions, and most of it on data the platform does not
+hold, and the price is two more fair questions refused: 3 of 60 with both, against 1 of 60. On set A the two together let through
+all 50 fair questions and refused 46 of 50. The model gave a clear answer on all 220 probes, and the run took 26 minutes for 220
+requests on a CI runner's CPU, about seven seconds each.
+
+What this does not show. It is one small model, one run, on invented probes against the evaluation catalog. A stand-in that
+answers both questions perfectly would reach 53 of 60 on set B, so 51 is near the most this design can do and the rest is wrong-unit
+and wrong-family pairs the model is not asked about. I had read a one-line summary of the topics in set B's no-such-data probes
+before writing the instructions; I did not use it, but "suppliers" in the instructions is close to one of those topics. Five
+percent of fair questions refused is too many to enforce on, which is one more reason the gate observes by default. Inside the
+quality evaluation the model check has been run once, observing (the last row of the table of runs above): it would have refused none of
+the 28 questions answered correctly. That run used the first, more generous reading of replies. It has not been run enforcing,
+on the Strands runtime, or against real questions.
 
 The quality evaluation reports what the gate did on each recorded run. While observing, a question that was answered correctly and
 in which the gate would have refused a query is counted as a false refusal. Whether a caller is refused at all still depends on
@@ -551,6 +605,7 @@ the plant. The detector results are about this simulator's faults, which were wr
 | Mail tools | Paging, throttling, cursors and refusals tested against a fake Graph service. Not yet run against Microsoft Graph or a real mailbox. The text-search syntax needs checking in a tenant, and the AgentCore Identity token provider for Graph is untested |
 | AgentCore shared memory | Request shapes validated against the service model shipped with boto3. Not yet run against AgentCore Memory. Reads use the exact-match `namespace` parameter (not the hierarchical `namespacePath`), and recall also checks each record's namespace itself |
 | Question-scope gate | Observes by default; refuses only with `QUESTION_SCOPE=enforce`. With the default, 183 graph runs and 22 scripted Strands runs behaved exactly as before it was added, apart from the added observation events (second review). Tested on both runtimes in all three modes. Scored on 120 probes written by an agent that had not seen it and never adjusted to them: 59 of 60 fair questions let through, 34 of 60 bad pairs refused. On the default catalog, which has no table descriptions, the enforcing gate refused 8 of 60 fair questions a reviewer wrote; that is not fixed, and enforcing there is not advised. It is word matching: requests to change data, and questions about data the platform does not hold, mostly get past it. Not run against real questions |
+| Question-scope gate, model check | Off unless `QUESTION_SCOPE_MODEL` names a model; follows the gate's mode. Logic tested offline with scripted replies on both runtimes: it is asked only after the word matching passes, is shown only the request and the tables read, and anything but a clear answer refuses when enforcing. Scored live with `qwen2.5-coder:7b` on 220 probes, three runs with the same result: on the blind set, word matching and the model together refused 51 of 60 bad pairs (34 without the model) and let through 57 of 60 fair questions (59 without). One small model, invented probes. Run once inside the quality evaluation, observing: it would have refused none of 28 questions answered correctly. Not run enforcing, on the Strands runtime, or against real questions |
 | Quality evaluation | The warehouse, grader, audit and report are tested: every planted wrong query must grade as wrong, and the audit is tested against planted faults in the labels, the data, the prompts and the split. One real model has been scored once: `ollama:qwen2.5-coder:7b` on the LangGraph runtime, 34 of 46, in CI on 2026-11-29. That is one small model, one run per case and one runtime, on invented questions and DuckDB, so it has not yet answered the single-agent versus supervisor question. The run showed that a request which must be refused can be answered with a safe query about something else; the question-scope gate now observes for that and refuses it only when set to enforce. Two further runs of the same model scored 35 and 33 of 46 with nothing changed in the model, so one run of each case moves by a case or two |
 | Model providers | Naming, readiness checks, retries, caching and the path through both runtimes are tested with a plugged-in scripted provider; the OpenAI-compatible request is tested against a fake server. The `ollama` provider has been called live once, in the CI run above, on the completion route only. No other provider has been called live, and the Strands model classes for Anthropic, OpenAI and LiteLLM have not been constructed here because those packages are not installed |
 | Phase 4: plant, action gate, controllers | Tested in CI: each limit, each kind of malformed action and observation, sensor disagreement and a frozen transmitter, lockout, fail-closed on an internal error, the scenario matrix with the gate on and off, every corner of the stated envelope, a white-box adversarial search inside it, a regression test for each breach found in review, and pinned failures just outside it. Four reviews each found breaches inside what was then claimed, so treat "holds" as "no counterexample found yet". Simulation only; the limits come from the simulator's own model. No live model has driven the plant |

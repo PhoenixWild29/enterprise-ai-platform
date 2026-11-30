@@ -54,7 +54,7 @@ from gates import (
     sql_ast_gate_node,
     thin_set_gate_node,
 )
-from question_scope import GATE_QUESTION_SCOPE, SCOPE_MODES, observe_scope, public, question_scope_gate, scope_mode
+from question_scope import GATE_QUESTION_SCOPE, SCOPE_MODES, ModelScopeCheck, check_scope, observe_scope, scope_mode, scope_verifier_from_env
 from schemas import (
     AgentState,
     AuditEvent,
@@ -271,6 +271,7 @@ class AgentDeps:
     synthesizer: Synthesizer = extractive_synthesizer
     baselines: dict[str, Baseline] = field(default_factory=dict)  # healthy behaviour per equipment id, for flag_anomalies
     question_scope: str = field(default_factory=scope_mode)        # observe | enforce | off, from QUESTION_SCOPE
+    scope_verifier: ModelScopeCheck | None = field(default_factory=scope_verifier_from_env)   # from QUESTION_SCOPE_MODEL
 
     def __post_init__(self) -> None:
         if self.question_scope not in SCOPE_MODES:   # "Enforce" or "on" must not be read as off
@@ -424,7 +425,7 @@ def make_scope_gate(deps: AgentDeps) -> Callable[[AgentState], dict[str, Any]]:
     """The last gate before the warehouse, and the only one that reads the question: a safe, permitted query
     that answers something other than what was asked is still not an answer."""
     def scope_gate(state: AgentState) -> dict[str, Any]:
-        check = lambda: public(question_scope_gate(state["query"], state.get("generated_sql"), _ctx(state), deps.catalog))  # noqa: E731
+        check = lambda: check_scope(state["query"], state.get("generated_sql"), _ctx(state), deps.catalog, deps.scope_verifier)  # noqa: E731
         if deps.question_scope == "enforce":
             return _run_gate(state, GATE_QUESTION_SCOPE, check)
         # Observing: note what the gate would have refused and let the query through. Off: do nothing.

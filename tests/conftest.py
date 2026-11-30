@@ -6,3 +6,4 @@ os.environ.setdefault("IDENTITY_PROVIDER", "simulated")
 os.environ.setdefault("AGENT_BACKEND", "simulated")
 # The suite describes the default: the question-scope gate observing. A shell that exports another mode must not change it.
 os.environ.pop("QUESTION_SCOPE", None)
+os.environ.pop("QUESTION_SCOPE_MODEL", None)
