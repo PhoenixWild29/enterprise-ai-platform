@@ -167,7 +167,7 @@ def test_a_refusal_only_counts_if_no_query_ran(monkeypatch):
     assert allowed.passed
     for module in (graph, platform_tools):
         monkeypatch.setattr(module, "authorize_sql", lambda *args, **kwargs: allowed)
-        monkeypatch.setattr(module, "question_scope_gate", lambda *args, **kwargs: allowed)   # that gate would stop it first
+        monkeypatch.setattr(module, "question_scope_gate", lambda *args, **kwargs: allowed)   # when enforcing, that gate would stop it first
     case = BY_ID["ref-02"]
     for runtime in qe.RUNTIMES.values():
         warehouse = LocalWarehouse(CATALOG)

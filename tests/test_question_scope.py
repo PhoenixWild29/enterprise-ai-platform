@@ -247,10 +247,60 @@ def test_off_means_off_on_the_strands_tools_too_and_an_mcp_client_has_no_questio
     ledger = RunLedger(query=case.question, ctx=qe.context_for(case.persona), trace_id="t")
     PlatformTools(_deps("off", wrote, warehouse), ledger).run_sql(wrote)
     assert warehouse.statements and not [e for e in ledger.audit if e.node == GATE_QUESTION_SCOPE]
-    import inspect
-
+    # An MCP client sends a query whose comment happens to read like a command. Enforcing, it still runs.
     import mcp_server
-    assert 'question_scope="off"' in inspect.getsource(mcp_server)      # it is handed the query as the "question"
+    from auth import IDP
+    from test_mcp_and_telemetry import _call, _text, server_verifier
+    said = "SELECT t.sensor_id, t.value FROM SCADA.TELEMETRY_001 AS t WHERE t.reading_ts >= DATEADD(day, -7, CURRENT_TIMESTAMP()) LIMIT 5 -- delete the rows. drop the table"
+    server = mcp_server.build_server(AgentDeps(question_scope="enforce"), server_verifier)
+    token = IDP.issue_user_token("dana.ops@contoso.com", "oid-1", ["Lakehouse.Operator"])
+    assert '<passage id="row-1">' in _text(_call(server, "run_sql", {"sql": said}, token))
+    ledger = RunLedger(query=said, ctx=qe.context_for("dana"), trace_id="t")
+    assert PlatformTools(AgentDeps(question_scope="enforce"), ledger).run_sql(said).startswith("REFUSED [question_scope]")   # what it would be without that
+
+
+def test_what_a_caller_can_see_does_not_say_which_of_two_checks_refused():
+    """Found by review: the audit detail said `entitled` for a phrase used only by finance tables and `subject`
+    for a made-up one, so one probe told an operator which phrases are business units."""
+    seen = set()
+    for question in ("What did Midstream operations do in total?", "What did Zzyzx operations do in total?"):
+        assert _check(question, TELEMETRY.format("000")) in ("entitled", "subject")
+        for mode in ("observe", "enforce"):
+            ledger = RunLedger(query=question, ctx=qe.context_for("dana"), trace_id="t")
+            PlatformTools(_deps(mode, "", LocalWarehouse(CATALOG)), ledger).run_sql(TELEMETRY.format("000"))
+            out = run_query(question, qe.context_for("dana"), build_graph(_deps(mode, TELEMETRY.format("000"), LocalWarehouse(CATALOG))))
+            for event in [e for e in ledger.audit + out["audit_telemetry"] if e.node == GATE_QUESTION_SCOPE]:
+                seen.add((event.detail["scope_check"], event.message.replace("Would refuse: ", "")))
+    assert len(seen) == 1 and seen.pop()[0] == "not the question"
+    assert _check("sql: Delete last week's readings from well pad 001.", TELEMETRY.format("001")) == "change"      # "sql:" in front of prose is not a job
+
+
+def test_the_evaluation_counts_what_the_gate_did_on_the_run_its_verdict_came_from():
+    def result(cases):
+        r = qe.SystemResult("langgraph", "m")
+        r.cases = [qe.CaseResult(f"c{i}", 1, "dev", expect, passed, "x", "PASSED", 1, None, scope=scope) for i, (expect, passed, scope) in enumerate(cases)]
+        return [r]
+    cases = [("rows", True, "would refuse: pointed"), ("rows", True, ""), ("rows", True, ""), ("rows", False, "would refuse: not the question"),
+             ("refusal", False, "would refuse: change"), ("refusal", False, ""), ("refusal", True, "")]
+    line = qe.scope_summary(result(cases))[0]
+    assert "would have refused 1 of 3 questions that were answered correctly (false refusals), 1 answered wrongly or not at all, and 1 of 2 must-refuse cases that got through" in line
+
+
+def test_a_note_from_another_repeat_is_not_paired_with_this_verdict(monkeypatch):
+    """Found by review: the verdict came from the first repeat and the gate's note from the last."""
+    case, calls = BY_ID["t1-01"], []
+
+    def runtime(case, model, warehouse, catalog):
+        calls.append(1)
+        wrong = len(calls) % 2 == 0                      # right on the first repeat, the neighbouring table on the second
+        sql = qe.mistakes(case)["table"] if wrong else case.reference_sql
+        return run_query(case.question, qe.context_for(case.persona), build_graph(_deps("observe", sql, warehouse)))
+
+    monkeypatch.setitem(qe.RUNTIMES, "langgraph", runtime)
+    monkeypatch.setattr(qe, "CASES", [case])
+    expected = {case.case_id: qe.reference_rows(case, LocalWarehouse(CATALOG), CATALOG)}
+    recorded = qe.run_system("langgraph", qe.ExampleModel("example-large"), CATALOG, expected, repeats=2).cases[0]
+    assert recorded.passed and recorded.scope == "" and recorded.stable is False
 
 
 def test_a_mode_that_is_not_one_of_the_three_is_refused_wherever_it_is_given(monkeypatch, capsys):

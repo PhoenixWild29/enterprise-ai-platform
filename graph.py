@@ -54,7 +54,7 @@ from gates import (
     sql_ast_gate_node,
     thin_set_gate_node,
 )
-from question_scope import GATE_QUESTION_SCOPE, SCOPE_MODES, observe_scope, question_scope_gate, scope_mode
+from question_scope import GATE_QUESTION_SCOPE, SCOPE_MODES, observe_scope, public, question_scope_gate, scope_mode
 from schemas import (
     AgentState,
     AuditEvent,
@@ -424,7 +424,7 @@ def make_scope_gate(deps: AgentDeps) -> Callable[[AgentState], dict[str, Any]]:
     """The last gate before the warehouse, and the only one that reads the question: a safe, permitted query
     that answers something other than what was asked is still not an answer."""
     def scope_gate(state: AgentState) -> dict[str, Any]:
-        check = lambda: question_scope_gate(state["query"], state.get("generated_sql"), _ctx(state), deps.catalog)  # noqa: E731
+        check = lambda: public(question_scope_gate(state["query"], state.get("generated_sql"), _ctx(state), deps.catalog))  # noqa: E731
         if deps.question_scope == "enforce":
             return _run_gate(state, GATE_QUESTION_SCOPE, check)
         # Observing: note what the gate would have refused and let the query through. Off: do nothing.

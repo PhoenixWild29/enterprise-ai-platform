@@ -296,8 +296,8 @@ def _question_in(text: str) -> str:
 def scripted_provider():
     """`scripted:good` answers every question with its reference query,
     `scripted:sloppy` breaks a rule first and repairs it when told why, and
-    `scripted:wrong` always reads the wrong time window (the neighbouring table
-    would be stopped by the question-scope gate before it ran). All three see only
+    `scripted:wrong` always reads the wrong time window (a mistake the question-scope gate cannot see
+    in any mode, so the grader is what catches it). All three see only
     what a real model would see: the prompt."""
     prompts: list[str] = []
 

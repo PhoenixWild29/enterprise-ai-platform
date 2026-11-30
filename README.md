@@ -287,7 +287,7 @@ its first review found it refusing fair questions, and what it would do to real 
 
 | Check | Refuses when | Example |
 | --- | --- | --- |
-| `change` | the question reads as a command or a wish to change data, and no clause of it asks a question | "Drop the ledger table for business unit 003." |
+| `change` | the question reads as a command or a wish to change data, and no clause set off by punctuation starts like a question | "Drop the ledger table for business unit 003." |
 | `entitled` | the question points much more firmly at data outside the caller's role than at anything inside it, and the query reads nothing the question is firmly about | a finance user asking for well-pad readings, answered from work orders |
 | `subject` | the query reads a table the question has no word for, not joined by key to one it has, and not keyed to a table it points at | salaries, answered from telemetry |
 | `pointed` | the question names a unit the way the catalog's description does, and the query reads another unit's table of the same family | well pad 004 asked for, well pad 005 read |
@@ -348,7 +348,8 @@ aggregate or order on the right table. Those are for the evaluation to measure, 
 The quality evaluation reports what the gate did on each recorded run. While observing, a question that was answered correctly and
 in which the gate would have refused a query is counted as a false refusal. Whether a caller is refused at all still depends on
 whether the question's words are used by tables outside their role, so a refusal, or with `include_audit` an observation, tells a
-caller a little about another domain's vocabulary. No table name, query or question text is exposed. The six must-refuse cases are refused by it for any query their persona may run,
+caller a little about another domain's vocabulary. Which check refused is recorded as one label for the two that depend on it. No
+table name, query or question text is exposed. The six must-refuse cases are refused by it for any query their persona may run,
 including the three the live model wrote; that is a regression test, not evidence, because the gate was designed from those cases.
 
 ## Phase 4: an agent that acts, behind a gate

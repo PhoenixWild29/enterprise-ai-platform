@@ -121,11 +121,19 @@ def scope_mode() -> str:
     return mode
 
 
+def public(result: GateResult) -> GateResult:
+    """The result as it may be recorded where a caller can see it. Which of `entitled` and `subject` refused would
+    tell a caller whether a phrase is used by data outside their role, so both are recorded as one."""
+    if result.details.get("scope_check") in ("entitled", "subject"):
+        return result.model_copy(update={"details": result.details | {"scope_check": "not the question"}})
+    return result
+
+
 def observe_scope(check: Callable[[], GateResult]) -> list[AuditEvent]:
     """Run the gate without letting it decide anything: the audit event for what it would have refused, or
     nothing when it would have passed. A failure of the gate itself is noted too, and refuses nothing."""
     try:
-        result = check()
+        result = public(check())
     except Exception as err:  # noqa: BLE001 - an observer must not be able to stop a request
         return [AuditEvent(node=GATE_QUESTION_SCOPE, event_type="observation", message=f"The gate failed ({type(err).__name__}).",
                            detail={"would_refuse": True, "scope_check": "error"})]
@@ -165,7 +173,7 @@ def asks_to_change(question: str) -> bool:
     """True for a request to change data that asks nothing else. A request that also asks a question is left to
     the other checks: its rows may fairly answer the question, and nothing here can write whatever is asked."""
     text = question.strip().lower().replace("re-open", "reopen")
-    if text.startswith("sql:"):
+    if re.match(r"sql:\s*(?:select|with|\(|--|/\*)", text):
         return False   # a job that sends its own query; its comments and string literals are not a request
     clauses = [_FILLER.sub("", c.strip(" \t'\"")) for c in re.split(r"(?:[.?!:;,]+(?=\s|$)|\n)+", text)]
     clauses = [c for c in clauses if c]
@@ -173,7 +181,7 @@ def asks_to_change(question: str) -> bool:
         return False
     for clause in clauses:
         first = re.findall(r"[a-z0-9'._]+", clause)[:2]
-        names_a_table = len(first) == 2 and ("." in first[1].strip(".") or "_" in first[1])     # "drop fin.ledger_003"
+        names_a_table = len(first) == 2 and bool(re.fullmatch(r"[a-z]{2,}\.[a-z][a-z0-9_]{2,}", first[1]))   # "drop fin.ledger_003", not "record pt_102"
         if len(first) == 2 and first[0] in _CHANGE_VERBS and (first[1] in _OBJECT_STARTS or first[1].isdigit() or names_a_table):
             if not _ASKS_FOR_OUTPUT.match(clause):
                 return True
