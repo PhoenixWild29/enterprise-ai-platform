@@ -394,7 +394,12 @@ def test_the_model_can_refuse_what_word_matching_lets_through_and_can_never_allo
 
 
 @pytest.mark.parametrize("reply", ["", "yes", "{}", '{"change": false}', '{"change": "false", "held": "true"}', '{"change": 0, "held": 1}',
-                                   '{"change": null, "held": true}', "[true, true]", '{"change": false, "held": true', None])
+                                   '{"change": null, "held": true}', "[true, true]", '{"change": false, "held": true', None,
+                                   # Found by review: each of these passed, because the last object in the reply won.
+                                   '{"change": true, "held": true}\nA request that only reads would be {"change": false, "held": true}.',
+                                   '{"change": true, "change": false, "held": true}',
+                                   '{"change": false, "held": true} and yet {"change": false, "held": false}',
+                                   '{"held": true} {"change": false, "held": true}', b'{"change": false, "held": true}', 7])
 def test_anything_but_a_clear_answer_from_the_model_refuses(reply):
     check = ModelScopeCheck(lambda prompt: reply)
     result = check("What is the average reading at well pad 012?", [CATALOG.tables["SCADA.TELEMETRY_012"]])
@@ -418,16 +423,61 @@ def test_a_model_that_fails_refuses_when_enforcing_and_is_only_noted_when_observ
         assert [e.detail["scope_check"] for e in ledger.audit if e.node == GATE_QUESTION_SCOPE] == ["model: no clear answer"]
 
 
-def test_a_reply_with_reasoning_around_the_json_is_read_by_its_last_object():
-    wordy = 'Let me think. {"note": 1}\n```json\n{"change": false, "held": true}\n```'
-    assert ModelScopeCheck(lambda prompt: wordy)("q", [CATALOG.tables["SCADA.TELEMETRY_012"]]).passed
+def test_one_clear_answer_is_read_through_prose_fences_and_other_json():
+    table = [CATALOG.tables["SCADA.TELEMETRY_012"]]
+    for reply in ('Let me think. {"note": 1}\n```json\n{"change": false, "held": true}\n```',
+                  '{"change": false, "held": true}\n(format was {"change": true or false, "held": true or false})',     # the format line echoed back is not JSON
+                  '{"change": false, "held": true} {"change": false, "held": true}', '{"change": false, "held": true, "why": "asks for {a count} only"}'):
+        assert ModelScopeCheck(lambda prompt, reply=reply: reply)("q", table).passed, reply
+    # An object inside the answer is part of it, not a second answer: the outer one is what was said.
+    nested = '{"detail": {"change": false, "held": true}, "change": true, "held": true}'
+    assert ModelScopeCheck(lambda prompt: nested)("q", table).details["scope_check"] == "model: change"
+
+
+def test_a_model_that_never_replied_is_counted_apart_and_fails_the_scorer_and_the_evaluation(monkeypatch, capsys, tmp_path):
+    import question_scope
+    from model_providers import Provider, _PROVIDERS, register
+
+    def down(spec):
+        def complete(prompt):
+            raise ConnectionError("no route to model")
+        return complete
+
+    register(Provider("deadcheck", down, lambda spec: None))
+    try:
+        quiet = ModelScopeCheck(lambda prompt: "no idea")
+        quiet("q", [CATALOG.tables["SCADA.TELEMETRY_012"]])
+        assert (quiet.calls, quiet.errors) == (1, 0)                                # it replied; the reply was unclear
+        monkeypatch.setattr(question_scope, "PROBE_SETS", {"A": "tests/data/scope_probes.json"})
+        monkeypatch.setattr("time.sleep", lambda seconds: None)
+        assert question_scope.main(["--model", "deadcheck:m", "--json", str(tmp_path / "s.json")]) == 3
+        assert "no reply at all on 100 of 100" in capsys.readouterr().out and json.loads((tmp_path / "s.json").read_text())["tests/data/scope_probes.json"]["model_gave_no_reply"] == 100
+        assert question_scope.main(["--model", "nosuchprovider:m"]) == 2 and "Not started" in capsys.readouterr().out
+        monkeypatch.setenv("QUESTION_SCOPE_MODEL", "deadcheck:m")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(qe, "CASES", [BY_ID["t1-01"], BY_ID["t1-02"]])
+        assert qe.main(["--model", "example-large", "--runtime", "langgraph", "--repeats", "1"]) == 3
+        assert "model check got no reply on 2 of 2 requests" in capsys.readouterr().err
+        monkeypatch.setenv("QUESTION_SCOPE_MODEL", "nosuchprovider:m")
+        assert qe.main(["--model", "example-large", "--runtime", "langgraph", "--repeats", "1"]) == 2
+        assert "QUESTION_SCOPE_MODEL: Unknown provider" in capsys.readouterr().err
+    finally:
+        _PROVIDERS.pop("deadcheck", None)
+        question_scope._VERIFIERS.pop("deadcheck:m", None)
+
+
+def test_a_probe_whose_query_cannot_be_read_does_not_stop_the_scorer(tmp_path):
+    path = tmp_path / "p.json"
+    path.write_text(json.dumps([{"id": "x", "persona": "dana", "question": "Tank level?", "sql": sql, "expect": "refuse", "kind": "k"} for sql in ("not sql", "SELECT 1", "")]))
+    scores = score_probe_file(str(path), _says(False, True))
+    assert scores["words"]["refuse"]["k"] == [3, 0] and scores["both"]["refuse"]["k"] == [3, 0] and scores["model"]["refuse"]["k"] == [0, 3]
 
 
 def test_no_model_is_asked_unless_one_is_named_and_a_model_that_cannot_be_built_stops_the_start(monkeypatch):
     monkeypatch.delenv("QUESTION_SCOPE_MODEL", raising=False)
     assert scope_verifier_from_env() is None and AgentDeps().scope_verifier is None
     monkeypatch.setenv("QUESTION_SCOPE_MODEL", "nosuchprovider:m")
-    with pytest.raises(ValueError, match="Unknown provider"):
+    with pytest.raises(ValueError, match="QUESTION_SCOPE_MODEL: Unknown provider"):
         AgentDeps()
     monkeypatch.setenv("QUESTION_SCOPE_MODEL", "anthropic:claude-x")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -436,6 +486,10 @@ def test_no_model_is_asked_unless_one_is_named_and_a_model_that_cannot_be_built_
     monkeypatch.setenv("QUESTION_SCOPE_MODEL", "ollama:some-model")
     first = AgentDeps().scope_verifier
     assert first is not None and first.name == "ollama:some-model" and AgentDeps().scope_verifier is first and first.calls == 0   # built, not yet called
+    monkeypatch.setenv("QUESTION_SCOPE_MODEL", " OLLAMA:some-model ")
+    assert AgentDeps().scope_verifier is first                                           # one per model, however it is spelled
+    monkeypatch.setenv("QUESTION_SCOPE_MODEL", "ollama:another")
+    assert AgentDeps().scope_verifier is not first and AgentDeps().scope_verifier.name == "ollama:another"
 
 
 def test_off_means_the_model_is_not_asked_either():
@@ -444,6 +498,8 @@ def test_off_means_the_model_is_not_asked_either():
     warehouse = LocalWarehouse(CATALOG)
     deps = dataclasses.replace(_deps("off", case.reference_sql, warehouse), scope_verifier=asked)
     assert run_query(case.question, qe.context_for("dana"), build_graph(deps))["gate_status"] == "PASSED" and asked.calls == 0
+    ledger = RunLedger(query=case.question, ctx=qe.context_for("dana"), trace_id="t")
+    assert "REFUSED" not in PlatformTools(deps, ledger).run_sql(case.reference_sql) and asked.calls == 0
 
 
 def test_the_scorer_scores_the_model_alone_and_with_the_word_matching():

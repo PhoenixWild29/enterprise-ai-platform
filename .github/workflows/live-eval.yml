@@ -29,7 +29,7 @@ on:
         options: [quality, probes]
         default: quality
       scope_model:
-        description: Model for the question-scope gate's model check in the quality task (blank for none; "same" for the model above)
+        description: Model for the question-scope gate's model check in the quality task ("same" for the model above; blank for none, except on a live-eval/scope-model branch, where blank means same)
         default: ""
       scope:
         description: Question-scope gate (observe records what it would refuse; enforce refuses)
@@ -78,6 +78,7 @@ jobs:
           OLLAMA_CONTEXT_LENGTH=8192 OLLAMA_KEEP_ALIVE=-1 nohup ollama serve > ollama.log 2>&1 &
           for i in $(seq 1 30); do curl -fsS http://localhost:11434/api/version && break; sleep 2; done
           ollama pull "${MODEL#ollama:}"
+          case "$SCOPE_MODEL" in ollama:*) ollama pull "${SCOPE_MODEL#ollama:}" ;; esac   # the model check's own model, if it is another one
           {
             echo "### Model served"
             echo '```'

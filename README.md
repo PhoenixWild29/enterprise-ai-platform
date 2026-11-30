@@ -366,13 +366,19 @@ Set `QUESTION_SCOPE_MODEL` to a `provider:model_id` and, after the word matching
 questions: does the person want data changed, and is the request about something the tables this query reads hold. It is shown
 the request and those tables, which the caller may read already, and nothing else: not the query, not the rest of the catalog.
 It can only refuse, so text in a request that talks it into answering "fine" gets the caller what they would have had without it.
-Anything but a clear answer, including no reply, refuses when enforcing and is noted when observing. It follows the same mode as the
-rest of the gate, costs one more model call for each query, and is off unless a model is named.
+Anything but one clear answer refuses when enforcing and is noted when observing: no reply, a reply that is not the two answers
+asked for, or a reply that gives two answers that disagree. It follows the same mode as the rest of the gate and is off unless a
+model is named. It costs one model call for each query that passes the word matching, on the Strands runtime for each query the
+agent makes, and a call that fails is tried once more. Observing still waits for the model's reply, so it adds the model's
+latency to every such query even though it refuses nothing. The quality evaluation and the probe scorer exit with an error when
+the model check got no reply at all, so an outage is not reported as a score.
 
 Scored live in CI with `qwen2.5-coder:7b`, the same small model, on both probe sets
 ([run 46338242306](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/46338242306), report in
 `docs/live_runs/2026-11-30_scope_probes_qwen2.5-coder-7b.json`). The model's instructions were written once and have not been
-changed since; set B was not consulted to write them.
+changed since; set B was not consulted to write them. The run was scored by an earlier reading of replies, which took the last
+JSON object in a reply; the stricter reading above came from review afterwards. All 220 replies were counted as clear then, but
+the replies themselves were not kept, so whether any would now be read differently is not known.
 
 | Set B, 120 probes | Fair questions let through | Pairs refused that should be |
 | --- | --- | --- |

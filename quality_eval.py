@@ -1227,12 +1227,17 @@ def main(argv: list[str] | None = None) -> int:
               + (f"\n{'':10} model requests {row['model_calls']}" if row["model_calls"] is not None else "")
               + (f"\n{'':10} CASES WITH NO REPLY FROM THE MODEL: {row['model_errors']}" if row["model_errors"] else ""))
     verifier = scope_verifier_from_env()
-    asked = f", with a model check by {verifier.name} ({verifier.calls} requests, not counted in the model requests above)" if verifier else ", word matching only"
+    asked = (f", with a model check by {verifier.name} ({verifier.calls} requests over every system in this run; not counted in the model requests "
+             f"above and not answered from --cache-dir)") if verifier else ", word matching only"
     print(f"\nQuestion-scope gate: {scope_mode()}{asked}" + "".join(f"\n  {line}" for line in scope_summary(results)))
     print()
     for check in checks:
         print(f"[{check.status:^11}] {check.name}: {check.detail}")
     print(f"\nReport: {path}")
+    if verifier is not None and verifier.errors:
+        print(f"The question-scope model check got no reply on {verifier.errors} of {verifier.calls} requests. What it is reported to have "
+              "done above measures that failure, not the model.", file=sys.stderr)
+        return 3
     return 1 if any(c.status == "fail" for c in checks) else 0
 
 
