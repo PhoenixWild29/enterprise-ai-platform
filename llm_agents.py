@@ -36,6 +36,7 @@ from gates import (
     sql_ast_gate,
 )
 from graph import AgentDeps
+from question_scope import DOMAIN_HINTS as _DOMAIN_HINTS
 from schemas import Catalog, Citation, DataDomain, Passage, Route, TableSpec
 
 type Completion = Callable[[str], str]
@@ -43,11 +44,6 @@ type Completion = Callable[[str], str]
 MAX_SQL_REPAIRS = 2
 SCHEMA_CONTEXT_TABLES = 8
 
-_DOMAIN_HINTS: dict[DataDomain, frozenset[str]] = {
-    DataDomain.SCADA: frozenset("scada telemetry sensor sensors reading readings temperature vibration pressure signal".split()),
-    DataDomain.MAINTENANCE: frozenset("maintenance work order orders equipment failure failures repair technician asset".split()),
-    DataDomain.FINANCE: frozenset("finance cost costs spend spending ledger amount budget capex invoice".split()),
-}
 
 
 def extract_json(raw: str) -> dict[str, Any] | None:

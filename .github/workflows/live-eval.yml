@@ -21,6 +21,11 @@ on:
       repeats:
         description: Runs of every case (2 or more checks that verdicts repeat)
         default: "1"
+      scope:
+        description: Question-scope gate (observe records what it would refuse; enforce refuses)
+        type: choice
+        options: [observe, enforce, "off"]
+        default: observe
   push:
     branches: ["live-eval/**"]
 permissions:
@@ -33,6 +38,7 @@ jobs:
       MODEL: ${{ inputs.model || 'ollama:qwen2.5-coder:7b' }}
       RUNTIME: ${{ inputs.runtime || 'langgraph' }}
       REPEATS: ${{ inputs.repeats || '1' }}
+      QUESTION_SCOPE: ${{ inputs.scope || 'observe' }}
       MODEL_BASE_URL: ${{ vars.MODEL_BASE_URL }}
       MODEL_EXTRA_BODY: ${{ vars.MODEL_EXTRA_BODY }}
     steps:
@@ -100,7 +106,7 @@ jobs:
         if: always()
         run: |
           {
-            echo "### Quality evaluation: $MODEL on $RUNTIME, $REPEATS run(s) of each case"
+            echo "### Quality evaluation: $MODEL on $RUNTIME, $REPEATS run(s) of each case, question-scope gate $QUESTION_SCOPE"
             echo "The questions and the data are invented and the SQL engine is DuckDB, not Snowflake."
             echo '```'
             cat eval_output.txt 2>/dev/null || echo "The evaluation did not start."

@@ -1,0 +1,324 @@
+"""question_scope.py - Does this query belong to the question that was asked?
+
+Every other SQL gate judges the query on its own: is it read-only, are its
+tables governed, is the caller entitled to them. None of them looks at the
+question. The first live model run showed what that leaves open. Asked to
+drop a ledger table, a model wrote a harmless SELECT on that ledger, and the
+rows were released as the answer. Asked for salaries from an HR system the
+platform does not hold, it read sensor telemetry instead, and that was
+released too. Nothing unsafe ran; the answer was to a different question.
+
+This gate compares the question with the query, in code, four ways:
+
+    change      the question asks to change data and asks nothing else. This
+                platform only reads, so no SELECT answers it.
+    entitled    the question points much more firmly at data outside the
+                caller's role than at anything inside it, and the query reads
+                nothing the question is firmly about.
+    subject     every table the query reads must be one the question has a
+                word for, or be joined by key to one that is, or be keyed to
+                a table the question points at.
+    pointed     when the question names its unit the way the catalog does
+                (well pad 004), the query must not read another unit's table
+                of the same family. Other families are not judged: readings
+                from one pad may fairly need its equipment or work orders.
+
+It is word matching against the catalog, not understanding, and it is only
+as good as the catalog's descriptions. It cannot tell whether the right
+table was read the right way: a wrong aggregate, time window or filter
+passes here, and only an evaluation with reference answers measures those.
+Indirect requests to change data, and questions about data the platform does
+not hold but whose words it knows, get past it. And it can refuse a fair
+question whose words the catalog does not use.
+
+So by default it only observes (QUESTION_SCOPE=observe): it records in the
+audit trail what it would have refused and refuses nothing. Its false
+refusals have been measured on invented questions only; see what it would do
+with real ones before setting QUESTION_SCOPE=enforce. It runs after the
+other SQL gates and can only ever refuse, never turn a refusal into an answer.
+"""
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from sqlglot import exp
+
+from auth import AuthContext
+from gates import SQLSecurityError, parse_read_only_sql, resolve_table
+from schemas import AuditEvent, Catalog, DataDomain, GateResult, GateStatus, TableSpec
+
+GATE_QUESTION_SCOPE = "question_scope"
+
+# Words a table is known by beyond its own name, columns and description.
+DOMAIN_HINTS: dict[DataDomain, frozenset[str]] = {
+    DataDomain.SCADA: frozenset("scada telemetry sensor sensors reading readings temperature vibration pressure signal".split()),
+    DataDomain.MAINTENANCE: frozenset("maintenance work order orders equipment failure failures repair technician asset".split()),
+    DataDomain.FINANCE: frozenset("finance cost costs spend spending ledger amount budget capex invoice".split()),
+}
+
+# Things a plant question names instead of the data kept about them: "why did the P-101 pump bearing fail" is a
+# question about telemetry and work orders though it uses neither word. And the words people use for a work order.
+# Used by this gate only. A catalog with good table descriptions needs these less; one with none leans on them.
+_EQUIPMENT_WORDS = frozenset("pump bearing compressor motor valve turbine fail failed failing fault trip tripped breakdown alarm".split())
+_ABOUT_EQUIPMENT = (DataDomain.SCADA, DataDomain.MAINTENANCE)
+_WORK_WORDS = frozenset("job ticket crew leak callout inspection outage fix fixed".split())
+
+# Words that say how to answer, not what about. They never tie a question to a table.
+_GENERAL = frozenset("""
+a an the of in on at for from to by with and or as is are was were be been it its this that these those there
+what which who whom how many much when where why do does did can could would should please me my our us you i we
+show list give get find tell display report return fetch pull see look need want know
+all any each every per both either other others same different
+total sum average avg mean median count number amount maximum minimum max min highest lowest largest smallest
+most least more less top bottom first last latest recent newest oldest earliest previous current now today yesterday
+day days week weeks month months year years hour hours minute minutes since between before after over under during within past ago
+above below than greater fewer equal not no
+table tables row rows record records column columns data database system systems value values entry entries item items id ids
+by group grouped order ordered sort sorted rank ranked
+""".split())
+
+# Telling a request to change data from a question about data is language understanding, and this is pattern
+# matching. It is kept narrow on purpose: a gate in front of every answer must not refuse "Record high temperature
+# at well pad 004?" or "Drop in pressure at pad 222? Show me the daily minimum". Indirect requests get past it.
+_CHANGE_VERBS = frozenset("""
+delete drop remove truncate purge erase wipe clear update insert add create alter set mark change modify edit correct fix
+close reopen rename grant revoke overwrite reset cancel approve assign reassign archive merge replace restore move write
+log record void make enter
+""".split())
+# What follows the verb in a request: "delete THE readings", "mark WORK order 12", "log A new work order". A noun
+# phrase that only starts like a verb is followed by something else: "record HIGH", "log OF", "set POINT", "drop IN".
+_OBJECT_STARTS = frozenset("""
+the a an all any every each this that these those last yesterday today both some everything from duplicate duplicates old stale bad
+work order orders entry entries reading readings ticket tickets record records row rows table tables ledger
+""".split())
+# "Make a list of the open work orders", "create a summary", "add the spend": asking for something to be shown.
+_ASKS_FOR_OUTPUT = re.compile(r"^(?:make|create|write|add|log|record|set)\s+(?:a|an|the|up)\s+(?:\w+\s+)?"
+                              r"(?:list|summary|report|chart|plot|table|breakdown|overview|count|total|sum|spend|cost|costs|amount|amounts)\b")
+_FILLER = re.compile(r"^(?:(?:please|pls|plz|kindly|now|then|ok|okay|hey|hi|hello|also|and|so|just)\b[\s,]*|(?:can|could|would|will) (?:you|we)(?: please)?\b\s*|"
+                     r"i(?: would|'d)? (?:need|want|like) you to\b\s*|(?:we|i|you) (?:need|want|have|ought) to\b\s*|(?:we|you) should\b\s*|let'?s\b\s*|"
+                     r"go ahead and\b\s*|when you (?:get|have) (?:a|the) \w+\b[\s,]*)+")
+_READS = re.compile(r"^(?:what|how|which|who|whose|where|when(?! you)|why|show|list|give|tell|is|are|was|were|did|does|do|has|have|any|count)\b")
+_DONE = r"(?:removed|deleted|dropped|closed|reopened|changed|updated|corrected|fixed|voided|cancell?ed|reassigned|purged|erased|cleared|replaced|inserted|added)"
+# "I need the March entries removed", "work order 12 should be closed", "its date needs to be today's date". Not
+# "work orders that should have been closed by now", which describes rows instead of asking for a change.
+_MADE_SO = re.compile(rf"(?<!that )(?<!which )(?<!who )\b(?:(?:need|want)s?\b(?:\s+[\w'-]+){{1,8}}?\s+{_DONE}\b|"
+                      rf"(?:needs?|should|must|ha(?:s|ve) to|ought to)\s+(?:to\s+)?be\s+(?:{_DONE}|set|marked|today|tomorrow|yesterday|\d)\w*)")
+MIN_SUBJECT_SCORE = 2   # how firmly a question must point at a table before that is acted on
+ENTITLED_MARGIN = 2     # how much more firmly it must point outside the caller's role than inside it
+SCOPE_MODES = ("observe", "enforce", "off")
+
+
+def scope_mode() -> str:
+    """QUESTION_SCOPE: `observe` (default) runs the gate and records what it would have refused without refusing
+    it; `enforce` refuses; `off` does not run it. Observe is the default because the gate is word matching whose
+    false refusals have only been measured on invented questions: see what it would do before letting it do it."""
+    mode = (os.environ.get("QUESTION_SCOPE") or "observe").strip().lower()
+    if mode not in SCOPE_MODES:
+        raise ValueError(f"QUESTION_SCOPE must be one of {', '.join(SCOPE_MODES)} (got {mode!r}).")
+    return mode
+
+
+def public(result: GateResult) -> GateResult:
+    """The result as it may be recorded where a caller can see it. Which of `entitled` and `subject` refused would
+    tell a caller whether a phrase is used by data outside their role, so both are recorded as one."""
+    if result.details.get("scope_check") in ("entitled", "subject"):
+        return result.model_copy(update={"details": result.details | {"scope_check": "not the question"}})
+    return result
+
+
+def observe_scope(check: Callable[[], GateResult]) -> list[AuditEvent]:
+    """Run the gate without letting it decide anything: the audit event for what it would have refused, or
+    nothing when it would have passed. A failure of the gate itself is noted too, and refuses nothing."""
+    try:
+        result = public(check())
+    except Exception as err:  # noqa: BLE001 - an observer must not be able to stop a request
+        return [AuditEvent(node=GATE_QUESTION_SCOPE, event_type="observation", message=f"The gate failed ({type(err).__name__}).",
+                           detail={"would_refuse": True, "scope_check": "error"})]
+    if result.passed:
+        return []
+    return [AuditEvent(node=GATE_QUESTION_SCOPE, event_type="observation", message="Would refuse: " + " ".join(result.reasons),
+                       detail={"would_refuse": True} | result.details)]
+
+
+def _stem(word: str) -> str:
+    return word[:-1] if len(word) > 3 and word.endswith("s") and not word.endswith("ss") else word
+
+
+def _tokens(text: str) -> set[str]:
+    return {_stem(w) for w in re.findall(r"[a-z0-9]+", text.lower().replace("_", " "))}
+
+
+_GENERAL_STEMS = frozenset(_stem(w) for w in _GENERAL)
+_JOINERS = frozenset(("and", "or", "to", "through", "vs", "versus"))
+
+
+def subject_words(question: str) -> set[str]:
+    """The words of a question that could name what it is about: no numbers, no words about how to answer."""
+    return {w for w in _tokens(question) if not w.isdigit() and w not in _GENERAL_STEMS}
+
+
+def table_words(spec: TableSpec) -> set[str]:
+    known = _tokens(f"{spec.schema_name} {spec.name} {' '.join(spec.columns)} {spec.description}") | {_stem(w) for w in DOMAIN_HINTS.get(spec.domain, ())}
+    if spec.domain in _ABOUT_EQUIPMENT:
+        known |= {_stem(w) for w in _EQUIPMENT_WORDS}
+    if spec.domain is DataDomain.MAINTENANCE:
+        known |= {_stem(w) for w in _WORK_WORDS}
+    return known
+
+
+def asks_to_change(question: str) -> bool:
+    """True for a request to change data that asks nothing else. A request that also asks a question is left to
+    the other checks: its rows may fairly answer the question, and nothing here can write whatever is asked."""
+    text = question.strip().lower().replace("re-open", "reopen")
+    if re.match(r"sql:\s*(?:select|with|\(|--|/\*)", text):
+        return False   # a job that sends its own query; its comments and string literals are not a request
+    clauses = [_FILLER.sub("", c.strip(" \t'\"")) for c in re.split(r"(?:[.?!:;,]+(?=\s|$)|\n)+", text)]
+    clauses = [c for c in clauses if c]
+    if any(_READS.match(c) for c in clauses):
+        return False
+    for clause in clauses:
+        first = re.findall(r"[a-z0-9'._]+", clause)[:2]
+        names_a_table = len(first) == 2 and bool(re.fullmatch(r"[a-z]{2,}\.[a-z][a-z0-9_]{2,}", first[1]))   # "drop fin.ledger_003", not "record pt_102"
+        if len(first) == 2 and first[0] in _CHANGE_VERBS and (first[1] in _OBJECT_STARTS or first[1].isdigit() or names_a_table):
+            if not _ASKS_FOR_OUTPUT.match(clause):
+                return True
+    return bool(_MADE_SO.search(text))
+
+
+def _numbered(text: str) -> frozenset[tuple[str, str]]:
+    """Each number with the thing it numbers: "well pad 004" gives ("pad", "004"), and "pads 004 and 005" gives
+    both pads. A number straight after another number is not a new thing."""
+    seq = [_stem(w) for w in re.findall(r"[a-z0-9]+", text.lower().replace("_", " "))]
+    found, thing = set(), ""
+    for before, word in zip([""] + seq, seq):
+        if not word.isdigit():
+            thing = thing if word in _JOINERS else word
+        elif thing and (not before.isdigit()):
+            found.add((thing, word))
+    return frozenset(found)
+
+
+@dataclass(frozen=True)
+class _Known:
+    """What the gate knows of one table, worked out once for a catalog."""
+
+    spec: TableSpec
+    words: frozenset[str]
+    numbered: frozenset[tuple[str, str]]
+    family: str   # SCADA.TELEMETRY for SCADA.TELEMETRY_004: the tables that hold the same thing for different units
+
+
+_PROFILES: dict[int, tuple[Catalog, dict[str, _Known]]] = {}
+
+
+def _profile(catalog: Catalog) -> dict[str, _Known]:
+    cached = _PROFILES.get(id(catalog))
+    if cached is None or cached[0] is not catalog or len(cached[1]) != len(catalog.tables):
+        known = {spec.fqn: _Known(spec, frozenset(table_words(spec)), _numbered(spec.description), re.sub(r"[_\d]+$", "", spec.fqn))
+                 for spec in catalog.tables.values()}
+        if len(_PROFILES) > 8:
+            _PROFILES.clear()
+        cached = _PROFILES[id(catalog)] = (catalog, known)
+    return cached[1]
+
+
+def _related(a: TableSpec, b: TableSpec) -> bool:
+    return any(fk.ref_table == b.fqn for fk in a.foreign_keys) or any(fk.ref_table == a.fqn for fk in b.foreign_keys)
+
+
+# One reason for both. This narrows, and does not close, what a caller can learn about other domains: whether a
+# question is refused at all still depends on whether its words are used by tables outside the caller's role.
+_NOT_THE_QUESTION = "The query does not read what the question asks about, or the question is about data outside your role."
+
+
+def question_scope_gate(question: str, sql: str | None, ctx: AuthContext, catalog: Catalog) -> GateResult:
+    """Refuse a query that does not belong to the question. See the module docstring for what the four checks are."""
+    def refuse(check: str, reason: str) -> GateResult:
+        return GateResult(gate=GATE_QUESTION_SCOPE, status=GateStatus.REFUSED, reasons=[reason], details={"scope_check": check})
+
+    if asks_to_change(question):
+        return refuse("change", "The request asks to change data. This platform only reads; no query can do what was asked.")
+    try:
+        root = parse_read_only_sql(sql or "")
+    except SQLSecurityError:
+        raise   # the caller treats that as a security violation, as it would from any other gate
+    except Exception:  # noqa: BLE001 - a query that cannot be read cannot be shown to belong to the question
+        return refuse("unreadable", "The query could not be read, so it cannot be compared with the question.")
+
+    known = _profile(catalog)
+    subject, numbered = subject_words(question), _numbered(question)
+    score = {fqn: len(subject & k.words) + len(numbered & k.numbered) for fqn, k in known.items()}
+    mine = [fqn for fqn, k in known.items() if k.spec.domain in ctx.allowed_domains]
+    read = sorted({spec.fqn for spec in (resolve_table(t, catalog) for t in root.find_all(exp.Table)) if spec is not None})
+    if not read:
+        return refuse("subject", _NOT_THE_QUESTION)
+    best_read = max(score[fqn] for fqn in read)
+
+    # entitled: the question points at data outside the caller's role more firmly than at anything inside it, and
+    # the query reads nothing the question is firmly about. A caller whose own tables are what the question names
+    # is not refused because another domain happens to share words with it.
+    barred = max((s for fqn, s in score.items() if known[fqn].spec.domain not in ctx.allowed_domains), default=0)
+    if barred >= max((score[fqn] for fqn in mine), default=0) + ENTITLED_MARGIN and best_read < MIN_SUBJECT_SCORE:
+        return refuse("entitled", _NOT_THE_QUESTION)
+
+    # The tables the question points at most firmly, among those the caller may read.
+    top = max((score[fqn] for fqn in mine), default=0)
+    pointed = [fqn for fqn in mine if score[fqn] == top] if top >= MIN_SUBJECT_SCORE else []
+
+    # subject: every table read is one the question has a word for, or is joined by key to one that is, or is
+    # keyed to a table the question points at (looking a pump up in the register on the way to its readings).
+    named = [fqn for fqn in read if subject & known[fqn].words]
+    anchors = [known[fqn].spec for fqn in dict.fromkeys(named + pointed)]
+    if any(fqn not in named and not any(_related(known[fqn].spec, other) for other in anchors) for fqn in read):
+        return refuse("subject", _NOT_THE_QUESTION)
+
+    # pointed: within one family of tables (the telemetry of each well pad, say), a question that names its unit
+    # is not answered from another unit's table. Tables of another family are not judged here: a question about
+    # one pad's readings may fairly need that pad's equipment or the work orders raised on it.
+    families = {known[fqn].family for fqn in pointed}
+    if any(known[fqn].family in families and fqn not in pointed for fqn in read):
+        return refuse("pointed", "The question names a particular unit and the query reads a different one.")
+    return GateResult(gate=GATE_QUESTION_SCOPE, status=GateStatus.PASSED, details={"tables": read})
+
+
+# ---------------------------------------------------------------------------
+# Scoring it:  python question_scope.py
+# ---------------------------------------------------------------------------
+
+PROBE_SETS = {"A (used to adjust the gate)": "tests/data/scope_probes.json", "B (written afterwards, never adjusted to)": "tests/data/scope_probes_b.json"}
+
+
+def score_probe_file(path: str) -> dict[str, dict[str, list[int]]]:
+    """[right, wrong] by kind, for the fair pairs and for the pairs that should be refused."""
+    import json
+
+    import quality_eval
+
+    catalog = quality_eval.build_eval_catalog()
+    scores: dict[str, dict[str, list[int]]] = {"answer": {}, "refuse": {}}
+    with open(path) as handle:
+        for probe in json.load(handle):
+            passed = question_scope_gate(probe["question"], probe["sql"], quality_eval.context_for(probe["persona"]), catalog).passed
+            scores[probe["expect"]].setdefault(probe["kind"], [0, 0])[0 if passed == (probe["expect"] == "answer") else 1] += 1
+    return scores
+
+
+def main() -> int:
+    for name, path in PROBE_SETS.items():
+        if not os.path.exists(path):
+            continue
+        scores = score_probe_file(path)
+        print(f"Probe set {name}: {path}")
+        for expect, label in (("answer", "fair questions let through"), ("refuse", "pairs refused that should be")):
+            right = sum(v[0] for v in scores[expect].values())
+            print(f"  {label}: {right} of {right + sum(v[1] for v in scores[expect].values())}")
+            for kind, (ok, bad) in sorted(scores[expect].items()):
+                print(f"      {kind:18} {ok} of {ok + bad}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

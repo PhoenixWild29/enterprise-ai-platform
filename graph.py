@@ -54,6 +54,7 @@ from gates import (
     sql_ast_gate_node,
     thin_set_gate_node,
 )
+from question_scope import GATE_QUESTION_SCOPE, SCOPE_MODES, observe_scope, public, question_scope_gate, scope_mode
 from schemas import (
     AgentState,
     AuditEvent,
@@ -77,6 +78,7 @@ N_THIN = "thin_set_gate"
 N_AST = "sql_ast_gate"
 N_PAYLOAD = "payload_safety_gate"
 N_AUTHZ = "authz_gate"
+N_SCOPE = "question_scope_gate"
 N_EXEC = "sql_executor"
 N_SYNTH = "synthesizer"
 N_CITE = "citation_gate"
@@ -268,6 +270,11 @@ class AgentDeps:
     executor: SQLExecutor = simulated_executor
     synthesizer: Synthesizer = extractive_synthesizer
     baselines: dict[str, Baseline] = field(default_factory=dict)  # healthy behaviour per equipment id, for flag_anomalies
+    question_scope: str = field(default_factory=scope_mode)        # observe | enforce | off, from QUESTION_SCOPE
+
+    def __post_init__(self) -> None:
+        if self.question_scope not in SCOPE_MODES:   # "Enforce" or "on" must not be read as off
+            raise ValueError(f"question_scope must be one of {', '.join(SCOPE_MODES)} (got {self.question_scope!r}).")
 
 
 # ---------------------------------------------------------------------------
@@ -411,6 +418,19 @@ def make_authz_gate(deps: AgentDeps) -> Callable[[AgentState], dict[str, Any]]:
         )
 
     return authz_gate
+
+
+def make_scope_gate(deps: AgentDeps) -> Callable[[AgentState], dict[str, Any]]:
+    """The last gate before the warehouse, and the only one that reads the question: a safe, permitted query
+    that answers something other than what was asked is still not an answer."""
+    def scope_gate(state: AgentState) -> dict[str, Any]:
+        check = lambda: public(question_scope_gate(state["query"], state.get("generated_sql"), _ctx(state), deps.catalog))  # noqa: E731
+        if deps.question_scope == "enforce":
+            return _run_gate(state, GATE_QUESTION_SCOPE, check)
+        # Observing: note what the gate would have refused and let the query through. Off: do nothing.
+        return {"audit_telemetry": observe_scope(check)} if deps.question_scope == "observe" else {}
+
+    return scope_gate
 
 
 def make_sql_executor(deps: AgentDeps) -> Callable[[AgentState], dict[str, Any]]:
@@ -567,6 +587,7 @@ def build_graph(
     g.add_node(N_AST, partial(sql_ast_gate_node, catalog=deps.catalog))
     g.add_node(N_PAYLOAD, partial(payload_safety_gate_node, catalog=deps.catalog))
     g.add_node(N_AUTHZ, make_authz_gate(deps))
+    g.add_node(N_SCOPE, make_scope_gate(deps))
     g.add_node(N_EXEC, make_sql_executor(deps))
     g.add_node(N_SYNTH, make_synthesizer(deps))
     g.add_node(N_CITE, citation_gate_node)
@@ -585,7 +606,8 @@ def build_graph(
     g.add_edge(N_SQL, N_AST)
     g.add_conditional_edges(N_AST, _pass_or_refuse(N_PAYLOAD), [N_PAYLOAD, N_REFUSAL])
     g.add_conditional_edges(N_PAYLOAD, _pass_or_refuse(N_AUTHZ), [N_AUTHZ, N_REFUSAL])
-    g.add_conditional_edges(N_AUTHZ, _pass_or_refuse(N_EXEC), [N_EXEC, N_REFUSAL])
+    g.add_conditional_edges(N_AUTHZ, _pass_or_refuse(N_SCOPE), [N_SCOPE, N_REFUSAL])
+    g.add_conditional_edges(N_SCOPE, _pass_or_refuse(N_EXEC), [N_EXEC, N_REFUSAL])
     g.add_conditional_edges(N_EXEC, _pass_or_refuse(N_SYNTH), [N_SYNTH, N_REFUSAL])
 
     g.add_edge(N_SYNTH, N_CITE)

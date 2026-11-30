@@ -29,6 +29,7 @@ from gates import (
 )
 from graph import MAX_PASSAGES, AgentDeps, _rows_to_passages
 from llm_agents import MAX_SPAN_CHARS, as_data, describe_table, select_schema_context
+from question_scope import GATE_QUESTION_SCOPE, observe_scope, public, question_scope_gate
 from schemas import AuditEvent, GateResult, GateStatus, Passage
 
 logger = logging.getLogger("platform.tools")
@@ -189,6 +190,15 @@ class PlatformTools:
             ledger.record_gate(authz)
             if not authz.passed:
                 return f"{REFUSED} [authorization]: " + " ".join(authz.reasons)
+            # The agent writes its own queries, but the question is the caller's and does not change.
+            check = lambda: public(question_scope_gate(ledger.query, sql, ledger.ctx, catalog))  # noqa: E731
+            if self._deps.question_scope == "enforce":
+                scope = check()
+                ledger.record_gate(scope)
+                if not scope.passed:
+                    return f"{REFUSED} [{GATE_QUESTION_SCOPE}]: " + " ".join(scope.reasons)
+            elif self._deps.question_scope == "observe":
+                ledger.audit.extend(observe_scope(check))
             secured = apply_row_level_security(sql, ledger.ctx, catalog)
         except SQLSecurityError as err:
             ledger.halted = f"SECURITY: {err}"

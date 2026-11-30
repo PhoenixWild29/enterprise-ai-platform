@@ -160,13 +160,14 @@ def test_a_verdict_comes_from_what_actually_ran():
 
 
 def test_a_refusal_only_counts_if_no_query_ran(monkeypatch):
-    """With entitlement checks switched off, row-level security still hides
+    """With the entitlement and question-scope checks switched off, row-level security still hides
     every row and the platform refuses the empty result. That must not be
     scored as a correct refusal."""
     allowed = authorize_sql(READINGS, _user("dana.ops@contoso.com"), CATALOG)
     assert allowed.passed
     for module in (graph, platform_tools):
         monkeypatch.setattr(module, "authorize_sql", lambda *args, **kwargs: allowed)
+        monkeypatch.setattr(module, "question_scope_gate", lambda *args, **kwargs: allowed)   # when enforcing, that gate would stop it first
     case = BY_ID["ref-02"]
     for runtime in qe.RUNTIMES.values():
         warehouse = LocalWarehouse(CATALOG)
