@@ -176,7 +176,8 @@
    }
   },
   "probes": 100,
-  "model_gave_no_clear_answer": 0
+  "model_gave_no_clear_answer": 0,
+  "model_gave_no_reply": 0
  },
  "tests/data/scope_probes_b.json": {
   "words": {
@@ -366,6 +367,7 @@
    }
   },
   "probes": 120,
-  "model_gave_no_clear_answer": 0
+  "model_gave_no_clear_answer": 0,
+  "model_gave_no_reply": 0
  }
 }
