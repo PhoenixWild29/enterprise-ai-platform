@@ -2,11 +2,11 @@
 # by hand from the Actions tab. There is no schedule: a whole-repository scan can take hours
 # and cost much more than a pull request review, so each one is a decision.
 #
-# Needs the same two settings as claude-security.yml: the secret ANTHROPIC_API_KEY and the
+# Needs the same two settings as claude-security.yml: the secret CLAUDE_SECURITY_API_KEY and the
 # variable CLAUDE_SECURITY set to "on". This repository is public, and the report goes into
 # the job summary, where anyone can read it. To keep a report private, scan locally with the
-# plugin in Claude Code instead. Findings are also sent to GitHub code scanning, which only
-# people with write access can see.
+# plugin in Claude Code instead. When the action counts its report as verified, the findings
+# are also sent to GitHub code scanning. The job fails on a HIGH or CRITICAL finding.
 name: Claude Security plugin (whole repository)
 
 on:
@@ -32,7 +32,7 @@ jobs:
 
       - uses: anthropics/claude-plugins-official/plugins/claude-security@0fbfda5a91f4adc311daca25acc99132f40f0b6e
         with:
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          anthropic_api_key: ${{ secrets.CLAUDE_SECURITY_API_KEY }}
           scan_effort: low   # low, medium (the action's default) or high. Start low; check the first run's time and cost.
           model: opus        # Fable, the action's default, costs several times as much here.
           # scheduled_fail_on: never  # Do not fail the job on findings.
