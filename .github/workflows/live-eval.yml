@@ -1,5 +1,7 @@
 # Scores a real model on the text-to-SQL quality evaluation. It never runs on its own:
-# start it from the Actions tab, or push a branch named live-eval/<anything>.
+# start it from the Actions tab, or push a branch named live-eval/<anything>. A branch named live-eval/probes...
+# scores the question-scope gate on its probe sets instead, and live-eval/scope-model... runs the evaluation with
+# the gate's model check switched on.
 #
 # The default needs no key and no account. It serves a small open-weights model with
 # Ollama on the runner's own CPU, so a run takes an hour or more and the scores are
@@ -21,6 +23,14 @@ on:
       repeats:
         description: Runs of every case (2 or more checks that verdicts repeat)
         default: "1"
+      task:
+        description: quality runs the 46-case evaluation; probes scores the question-scope gate, with the model, on its probe sets
+        type: choice
+        options: [quality, probes]
+        default: quality
+      scope_model:
+        description: Model for the question-scope gate's model check in the quality task (blank for none; "same" for the model above)
+        default: ""
       scope:
         description: Question-scope gate (observe records what it would refuse; enforce refuses)
         type: choice
@@ -39,6 +49,8 @@ jobs:
       RUNTIME: ${{ inputs.runtime || 'langgraph' }}
       REPEATS: ${{ inputs.repeats || '1' }}
       QUESTION_SCOPE: ${{ inputs.scope || 'observe' }}
+      TASK: ${{ inputs.task || (startsWith(github.ref_name, 'live-eval/probes') && 'probes') || 'quality' }}
+      SCOPE_MODEL: ${{ inputs.scope_model || (startsWith(github.ref_name, 'live-eval/scope-model') && 'same') || '' }}
       MODEL_BASE_URL: ${{ vars.MODEL_BASE_URL }}
       MODEL_EXTRA_BODY: ${{ vars.MODEL_EXTRA_BODY }}
     steps:
@@ -100,13 +112,18 @@ jobs:
           MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
         run: |
           set -o pipefail
-          python quality_eval.py --model "$MODEL" --runtime "$RUNTIME" --repeats "$REPEATS" 2>&1 | tee eval_output.txt
+          if [ "$TASK" = probes ]; then
+            python question_scope.py --model "$MODEL" --json reports_scope_probes.json 2>&1 | tee eval_output.txt
+          else
+            if [ "$SCOPE_MODEL" = same ]; then export QUESTION_SCOPE_MODEL="$MODEL"; elif [ -n "$SCOPE_MODEL" ]; then export QUESTION_SCOPE_MODEL="$SCOPE_MODEL"; fi
+            python quality_eval.py --model "$MODEL" --runtime "$RUNTIME" --repeats "$REPEATS" 2>&1 | tee eval_output.txt
+          fi
 
       - name: Summary
         if: always()
         run: |
           {
-            echo "### Quality evaluation: $MODEL on $RUNTIME, $REPEATS run(s) of each case, question-scope gate $QUESTION_SCOPE"
+            echo "### $TASK: $MODEL on $RUNTIME, $REPEATS run(s) of each case, question-scope gate $QUESTION_SCOPE, model check ${SCOPE_MODEL:-none}"
             echo "The questions and the data are invented and the SQL engine is DuckDB, not Snowflake."
             echo '```'
             cat eval_output.txt 2>/dev/null || echo "The evaluation did not start."
@@ -121,6 +138,7 @@ jobs:
           path: |
             reports/quality_eval.json
             reports/quality_eval.html
+            reports_scope_probes.json
             eval_output.txt
             ollama.log
           if-no-files-found: ignore

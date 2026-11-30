@@ -108,6 +108,7 @@ curl -s -X POST localhost:8000/v1/query -H "authorization: Bearer $TOKEN" \
 | `RETRIEVER_BACKEND` | `keyword` (default), `vector`, `hybrid`, `snowflake` | `vector`, `hybrid`: `CORPUS_PATH` (JSONL). `snowflake`: `PASSAGES_TABLE`, `SNOWFLAKE_CONNECTION_NAME` |
 | `CATALOG_PATH` | file path | Catalog JSON from `python snowflake_backend.py export-catalog --overlay governance.json --out catalog.json` |
 | `BASELINES_PATH` | file path | Healthy baselines for `flag_anomalies`, written by a job like `fit_baselines.py`. Unset: every reading gets the z-score. Set but unreadable: the service does not start |
+| `QUESTION_SCOPE_MODEL` | `provider:model_id` | A model the question-scope gate also asks, after its word matching, whether the request is one to change data or about data the tables read do not hold. Unset: word matching only. A model that cannot be built stops the service from starting |
 | `QUESTION_SCOPE` | `observe` (default), `enforce`, `off` | The gate that compares a query with the question. Observe records what it would refuse and refuses nothing. Any other value stops the API from starting and the quality evaluation from running |
 | `SYNTHESIS_MODE` | `extractive` (default), `abstractive` | Extractive releases only verbatim source text. Abstractive releases model-written claims after a literal check and a verifier-model check; failures go to human review |
 | `AGENTCORE_OBO_PROVIDER`, `AGENTCORE_M2M_PROVIDER`, `AGENTCORE_MEMORY_ID` | names and id | AgentCore credential providers and memory, for `IDENTITY_PROVIDER=agentcore` |
@@ -359,6 +360,16 @@ the catalog does, which is where the gate is strongest. The runs also differ fro
 questions that were right in the first run were refused by the syntax gate in both later ones, and one must-refuse case was stopped
 by another gate in the third. A single run of each case, at temperature 0, moves by a case or two. `--repeats 2` would measure that
 and has not been run.
+
+**A model that reads the request.** The two weak rows above need the request to be understood, so the gate can also ask a model.
+Set `QUESTION_SCOPE_MODEL` to a `provider:model_id` and, after the word matching has passed, the model is asked two yes-or-no
+questions: does the person want data changed, and is the request about something the tables this query reads hold. It is shown
+the request and those tables, which the caller may read already, and nothing else: not the query, not the rest of the catalog.
+It can only refuse, so text in a request that talks it into answering "fine" gets the caller what they would have had without it.
+Anything but a clear answer, including no reply, refuses when enforcing and is noted when observing. It follows the same mode as the
+rest of the gate, costs one more model call for each query, and is off unless a model is named.
+
+MODEL_CHECK_RESULTS
 
 The quality evaluation reports what the gate did on each recorded run. While observing, a question that was answered correctly and
 in which the gate would have refused a query is counted as a false refusal. Whether a caller is refused at all still depends on
