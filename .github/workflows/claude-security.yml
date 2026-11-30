@@ -12,8 +12,8 @@
 # So do not make this job a required check while the switch is off.
 # This repository is public, so a review posted on a pull request can describe a live flaw
 # to anyone, and so can the report handed to the second job: it is an artifact that anyone
-# can download for a day. Draft pull requests are not scanned. With the switch on, the
-# action is built to fail the job for a pull request from a fork; that has not been tried here.
+# can download for a day. Draft pull requests are not scanned. Neither is a pull request from
+# a fork: GitHub does not pass repository variables to it, so the job is skipped (not tried here).
 name: Claude Security plugin
 
 on:

@@ -604,7 +604,8 @@ and pin release 0.13.1 by its full commit.
 | `claude-security.yml` | on each pull request from a branch of this repository that is not a draft (Dependabot's are skipped) | that pull request's changes | a review on the pull request, then a second one with suggested fixes; the job fails on a HIGH or CRITICAL finding | the `sonnet` alias. The guide says Sonnet 5.5 performs well on smaller pull request scans; which version the alias gives was not checked, and cost is not measured |
 | `claude-security-scan.yml` | only when started by hand | the whole repository | the job summary, and GitHub code scanning alerts when the report is verified; the job fails on a HIGH or CRITICAL finding | Opus, at low effort for the first run |
 
-**Both are switched off until you turn them on**, because they spend money and publish what they find:
+**Both are switched on in this repository** as of 2026-11-30. In a copy of it they do nothing until these two settings exist,
+because they spend money and publish what they find:
 
 1. Create a Claude API key in the Claude Console, scoped to one workspace made for this, with a monthly spend limit: that limit is
    the only cap on what the scans can spend. The action does not take a Claude subscription token. Save it as the repository
@@ -626,8 +627,9 @@ Things to know before doing that:
   times as much as Opus. That is why the whole-repository scan has no schedule.
 - **Every push to an open pull request starts a new review**, cancelling the one in progress. A pull request that will see many
   pushes is cheaper kept as a draft until it is ready: drafts are not scanned.
-- With the switch on, the action is built to fail the job for a pull request from a fork, because its author could steer the scan
-  and spend the key. That has not been tried here, and with the switch off such a job is skipped like any other.
+- A pull request from a fork is not scanned. GitHub's settings page says repository variables and secrets are not passed to
+  workflows triggered from a fork, so the switch reads as off there and the job is skipped, which counts as passing. This has
+  not been tried with a real fork. Do not rely on this check for outside contributions.
 - A clean review is not proof of absence, the findings differ from run to run, and the suggested fixes are written by agents and
   need reading before they are committed.
 
