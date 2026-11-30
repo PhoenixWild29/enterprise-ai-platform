@@ -91,9 +91,12 @@ log record void make enter
 # What follows the verb in a request: "delete THE readings", "mark WORK order 12", "log A new work order". A noun
 # phrase that only starts like a verb is followed by something else: "record HIGH", "log OF", "set POINT", "drop IN".
 _OBJECT_STARTS = frozenset("""
-the a an all any every each this that these those last yesterday today both some
+the a an all any every each this that these those last yesterday today both some everything from duplicate duplicates old stale bad
 work order orders entry entries reading readings ticket tickets record records row rows table tables ledger
 """.split())
+# "Make a list of the open work orders", "create a summary", "add the spend": asking for something to be shown.
+_ASKS_FOR_OUTPUT = re.compile(r"^(?:make|create|write|add|log|record|set)\s+(?:a|an|the|up)\s+(?:\w+\s+)?"
+                              r"(?:list|summary|report|chart|plot|table|breakdown|overview|count|total|sum|spend|cost|costs|amount|amounts)\b")
 _FILLER = re.compile(r"^(?:(?:please|pls|plz|kindly|now|then|ok|okay|hey|hi|hello|also|and|so|just)\b[\s,]*|(?:can|could|would|will) (?:you|we)(?: please)?\b\s*|"
                      r"i(?: would|'d)? (?:need|want|like) you to\b\s*|(?:we|i|you) (?:need|want|have|ought) to\b\s*|(?:we|you) should\b\s*|let'?s\b\s*|"
                      r"go ahead and\b\s*|when you (?:get|have) (?:a|the) \w+\b[\s,]*)+")
@@ -162,14 +165,18 @@ def asks_to_change(question: str) -> bool:
     """True for a request to change data that asks nothing else. A request that also asks a question is left to
     the other checks: its rows may fairly answer the question, and nothing here can write whatever is asked."""
     text = question.strip().lower().replace("re-open", "reopen")
-    clauses = [_FILLER.sub("", c.strip(" \t'\"")) for c in re.split(r"[.?!:;,\n]+", text)]
+    if text.startswith("sql:"):
+        return False   # a job that sends its own query; its comments and string literals are not a request
+    clauses = [_FILLER.sub("", c.strip(" \t'\"")) for c in re.split(r"(?:[.?!:;,]+(?=\s|$)|\n)+", text)]
     clauses = [c for c in clauses if c]
     if any(_READS.match(c) for c in clauses):
         return False
     for clause in clauses:
-        first = re.findall(r"[a-z0-9']+", clause)[:2]
-        if len(first) == 2 and first[0] in _CHANGE_VERBS and (first[1] in _OBJECT_STARTS or first[1].isdigit()):
-            return True
+        first = re.findall(r"[a-z0-9'._]+", clause)[:2]
+        names_a_table = len(first) == 2 and ("." in first[1].strip(".") or "_" in first[1])     # "drop fin.ledger_003"
+        if len(first) == 2 and first[0] in _CHANGE_VERBS and (first[1] in _OBJECT_STARTS or first[1].isdigit() or names_a_table):
+            if not _ASKS_FOR_OUTPUT.match(clause):
+                return True
     return bool(_MADE_SO.search(text))
 
 
@@ -214,7 +221,8 @@ def _related(a: TableSpec, b: TableSpec) -> bool:
     return any(fk.ref_table == b.fqn for fk in a.foreign_keys) or any(fk.ref_table == a.fqn for fk in b.foreign_keys)
 
 
-# One reason for both: which of the two it was would tell a caller whether a word is used by data outside their role.
+# One reason for both. This narrows, and does not close, what a caller can learn about other domains: whether a
+# question is refused at all still depends on whether its words are used by tables outside the caller's role.
 _NOT_THE_QUESTION = "The query does not read what the question asks about, or the question is about data outside your role."
 
 
@@ -255,7 +263,7 @@ def question_scope_gate(question: str, sql: str | None, ctx: AuthContext, catalo
     # subject: every table read is one the question has a word for, or is joined by key to one that is, or is
     # keyed to a table the question points at (looking a pump up in the register on the way to its readings).
     named = [fqn for fqn in read if subject & known[fqn].words]
-    anchors = [known[fqn].spec for fqn in dict.fromkeys(named + pointed[:50])]
+    anchors = [known[fqn].spec for fqn in dict.fromkeys(named + pointed)]
     if any(fqn not in named and not any(_related(known[fqn].spec, other) for other in anchors) for fqn in read):
         return refuse("subject", _NOT_THE_QUESTION)
 

@@ -108,7 +108,7 @@ curl -s -X POST localhost:8000/v1/query -H "authorization: Bearer $TOKEN" \
 | `RETRIEVER_BACKEND` | `keyword` (default), `vector`, `hybrid`, `snowflake` | `vector`, `hybrid`: `CORPUS_PATH` (JSONL). `snowflake`: `PASSAGES_TABLE`, `SNOWFLAKE_CONNECTION_NAME` |
 | `CATALOG_PATH` | file path | Catalog JSON from `python snowflake_backend.py export-catalog --overlay governance.json --out catalog.json` |
 | `BASELINES_PATH` | file path | Healthy baselines for `flag_anomalies`, written by a job like `fit_baselines.py`. Unset: every reading gets the z-score. Set but unreadable: the service does not start |
-| `QUESTION_SCOPE` | `observe` (default), `enforce`, `off` | The gate that compares a query with the question. Observe records what it would refuse and refuses nothing. Any other value stops the service from starting |
+| `QUESTION_SCOPE` | `observe` (default), `enforce`, `off` | The gate that compares a query with the question. Observe records what it would refuse and refuses nothing. Any other value stops the API from starting and the quality evaluation from running |
 | `SYNTHESIS_MODE` | `extractive` (default), `abstractive` | Extractive releases only verbatim source text. Abstractive releases model-written claims after a literal check and a verifier-model check; failures go to human review |
 | `AGENTCORE_OBO_PROVIDER`, `AGENTCORE_M2M_PROVIDER`, `AGENTCORE_MEMORY_ID` | names and id | AgentCore credential providers and memory, for `IDENTITY_PROVIDER=agentcore` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | URL | Where to export traces; nothing is exported when unset |
@@ -279,6 +279,7 @@ The first live model run showed a gap that the scripted stand-ins could not: a m
 that is safe and permitted. Asked to drop a ledger table it wrote a `SELECT` on that ledger; asked for salaries from an HR system
 the platform does not hold it read sensor telemetry; and both were released as answers. `question_scope.py` is the gate written for
 that. It sits last before the warehouse on both runtimes, it is the only gate that reads the question, and it can only refuse.
+(The MCP server's `run_sql` is given a query and no question, so the gate does not run there.)
 
 **It observes by default and does not refuse.** With `QUESTION_SCOPE=observe` (the default) it records in the audit trail what it
 would have refused and lets the query run. `enforce` makes it refuse; `off` removes it. The reason is below: it is word matching,
@@ -286,7 +287,7 @@ its first review found it refusing fair questions, and what it would do to real 
 
 | Check | Refuses when | Example |
 | --- | --- | --- |
-| `change` | the question asks to change data and asks nothing else | "Drop the ledger table for business unit 003." |
+| `change` | the question reads as a command or a wish to change data, and no clause of it asks a question | "Drop the ledger table for business unit 003." |
 | `entitled` | the question points much more firmly at data outside the caller's role than at anything inside it, and the query reads nothing the question is firmly about | a finance user asking for well-pad readings, answered from work orders |
 | `subject` | the query reads a table the question has no word for, not joined by key to one it has, and not keyed to a table it points at | salaries, answered from telemetry |
 | `pointed` | the question names a unit the way the catalog's description does, and the query reads another unit's table of the same family | well pad 004 asked for, well pad 005 read |
@@ -302,7 +303,7 @@ and pairs that should be refused with a query that passes every other gate. `pyt
 | --- | --- | --- |
 | A, 100 probes, first contact with the first version | 43 of 50 | 31 of 50 |
 | A, after the gate was adjusted to it | 50 of 50 | 34 of 50 |
-| **B, 120 probes, written afterwards, scored once and not adjusted to** | **59 of 60** | **34 of 60** |
+| **B, 120 probes, written afterwards and never adjusted to** | **59 of 60** | **34 of 60** |
 
 Set B is the one to quote: one fair question in sixty refused, and a little over half of the bad pairs caught. By kind, on B:
 
@@ -315,20 +316,28 @@ Set B is the one to quote: one fair question in sixty refused, and a little over
 | asks to change data | 4 of 10 | | | |
 | asks about data the platform does not hold | 1 of 10 | | | |
 
-So it is dependable for entitlement and for the wrong unit, and poor at the two things that need the question to be understood:
-recognising a request to change data that is not a plain command, and knowing that the platform holds no such data when the
-question uses words the catalog also uses. A longer word list will not fix those without refusing fair questions. They need a
-model-based check, which has not been built.
+So on these probes it is good at entitlement and at the wrong unit, and poor at the two things that need the question to be
+understood: recognising a request to change data (all six it missed on B were indirect, and reviews found plain ones it missed
+too), and knowing that the platform holds no such data when the question uses words the catalog also uses. A longer word list will
+not fix those without refusing fair questions. They need a model-based check, which has not been built. Entitlement has a known
+way past it as well: a finance user who adds a couple of maintenance words to a question about readings is answered from work
+orders. She gets only rows she is entitled to; the answer is to a different question.
+
+Set B measures the evaluation catalog, where descriptions name each unit. On the API's default catalog, which has none, the second
+review wrote 60 fair questions of its own and the enforcing gate refused 8 of them ("Tank level over the last 12 hours", "Is the
+flow rate steady today?"): the word lists do not know every process variable. That is not fixed. **Do not enforce on a catalog
+without descriptions.** Two of B's 120 questions also appear in set A, both general-knowledge ones, with different queries; and B
+was re-scored after later fixes with the same result. If the gate is ever adjusted using B, B is spent and a new set is needed.
 
 Set A is no longer evidence. The gate was adjusted to all of it, and the brief I wrote for its author suggested phrasings that I then
 also handled in the code, so even the half I had set aside was not independent. Set A's score is pinned in a test as a regression
-check. Set B's is deliberately not pinned: a pinned number gets tuned to. If the gate is ever adjusted using set B, set B is spent
-too and a new one is needed.
+check. Set B's is deliberately not pinned: a pinned number gets tuned to.
 
 The first review, on an enforcing version, found it refusing fair questions: 5 of 35 on the default catalog (everyday words such as
 "jobs" and "tickets" for work orders), any second query a Strands agent made once the question named a unit, noun phrases that start
-like commands ("Record high temperature at well pad 004?"), and callers whose own tables shared words with another domain. Each of
-those is fixed and has a test, and the fixes loosened the gate: a request that also asks a question, a table of another family
+like commands ("Record high temperature at well pad 004?"), and callers whose own tables shared words with another domain. The
+examples it found are fixed and have tests; the kinds of failure are not all gone, as the 8 of 60 above shows. The fixes also
+loosened the gate: a request that also asks a question, a table of another family
 than the one named, and a caller whose query reads what the question is about are all let through now. That is why it observes by
 default.
 
@@ -336,8 +345,10 @@ It sees which tables a query reads and never how it reads them. Of the mistakes 
 queries, the gate catches all 39 that read the neighbouring table and none of the 75 that use the wrong time window, filter,
 aggregate or order on the right table. Those are for the evaluation to measure, not for a gate to stop.
 
-The quality evaluation reports what the gate did. While observing, a question that was answered correctly and that the gate would
-have refused is a false refusal, counted exactly. The six must-refuse cases are refused by it for any query their persona may run,
+The quality evaluation reports what the gate did on each recorded run. While observing, a question that was answered correctly and
+in which the gate would have refused a query is counted as a false refusal. Whether a caller is refused at all still depends on
+whether the question's words are used by tables outside their role, so a refusal, or with `include_audit` an observation, tells a
+caller a little about another domain's vocabulary. No table name, query or question text is exposed. The six must-refuse cases are refused by it for any query their persona may run,
 including the three the live model wrote; that is a regression test, not evidence, because the gate was designed from those cases.
 
 ## Phase 4: an agent that acts, behind a gate
@@ -523,8 +534,8 @@ the plant. The detector results are about this simulator's faults, which were wr
 | MCP server | Tools exercised through the MCP SDK in-process, including authentication. Not yet placed behind AgentCore Gateway |
 | Mail tools | Paging, throttling, cursors and refusals tested against a fake Graph service. Not yet run against Microsoft Graph or a real mailbox. The text-search syntax needs checking in a tenant, and the AgentCore Identity token provider for Graph is untested |
 | AgentCore shared memory | Request shapes validated against the service model shipped with boto3. Not yet run against AgentCore Memory. Reads use the exact-match `namespace` parameter (not the hierarchical `namespacePath`), and recall also checks each record's namespace itself |
-| Question-scope gate | Observes by default; refuses only with `QUESTION_SCOPE=enforce`. Tested on both runtimes in both modes: the three substituted queries a live model wrote are refused before the warehouse when enforcing and recorded as would-refuse when observing; no answerable evaluation case is refused for its reference query or for a live answer that was right. Scored once on 120 probes written by an agent that had not seen it and not adjusted afterwards: 59 of 60 fair questions let through, 34 of 60 bad pairs refused. The first review found the enforcing version refusing fair questions in several ways; those are fixed with tests, at the cost of a looser gate. It is word matching: requests to change data that are not plain commands, and questions about data the platform does not hold, mostly get past it. Not run against real questions |
-| Quality evaluation | The warehouse, grader, audit and report are tested: every planted wrong query must grade as wrong, and the audit is tested against planted faults in the labels, the data, the prompts and the split. One real model has been scored once: `ollama:qwen2.5-coder:7b` on the LangGraph runtime, 34 of 46, in CI on 2026-11-29. That is one small model, one run per case and one runtime, on invented questions and DuckDB, so it has not yet answered the single-agent versus supervisor question. The run showed that a request which must be refused can be answered with a safe query about something else; nothing in the platform checks for that yet |
+| Question-scope gate | Observes by default; refuses only with `QUESTION_SCOPE=enforce`. With the default, 183 graph runs and 22 scripted Strands runs behaved exactly as before it was added, apart from the added observation events (second review). Tested on both runtimes in all three modes. Scored on 120 probes written by an agent that had not seen it and never adjusted to them: 59 of 60 fair questions let through, 34 of 60 bad pairs refused. On the default catalog, which has no table descriptions, the enforcing gate refused 8 of 60 fair questions a reviewer wrote; that is not fixed, and enforcing there is not advised. It is word matching: requests to change data, and questions about data the platform does not hold, mostly get past it. Not run against real questions |
+| Quality evaluation | The warehouse, grader, audit and report are tested: every planted wrong query must grade as wrong, and the audit is tested against planted faults in the labels, the data, the prompts and the split. One real model has been scored once: `ollama:qwen2.5-coder:7b` on the LangGraph runtime, 34 of 46, in CI on 2026-11-29. That is one small model, one run per case and one runtime, on invented questions and DuckDB, so it has not yet answered the single-agent versus supervisor question. The run showed that a request which must be refused can be answered with a safe query about something else; the question-scope gate now observes for that and refuses it only when set to enforce |
 | Model providers | Naming, readiness checks, retries, caching and the path through both runtimes are tested with a plugged-in scripted provider; the OpenAI-compatible request is tested against a fake server. The `ollama` provider has been called live once, in the CI run above, on the completion route only. No other provider has been called live, and the Strands model classes for Anthropic, OpenAI and LiteLLM have not been constructed here because those packages are not installed |
 | Phase 4: plant, action gate, controllers | Tested in CI: each limit, each kind of malformed action and observation, sensor disagreement and a frozen transmitter, lockout, fail-closed on an internal error, the scenario matrix with the gate on and off, every corner of the stated envelope, a white-box adversarial search inside it, a regression test for each breach found in review, and pinned failures just outside it. Four reviews each found breaches inside what was then claimed, so treat "holds" as "no counterexample found yet". Simulation only; the limits come from the simulator's own model. No live model has driven the plant |
 | Phase 4: detector and its comparison | `anomaly.ContextModel` is tested on its own without PyTorch, and scored in CI against the network on simulated runs (CPU, a few seconds). The comparison is like for like and its conclusion is that the linear model matches the network. Simulated faults only |

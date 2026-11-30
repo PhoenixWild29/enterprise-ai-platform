@@ -54,7 +54,7 @@ from gates import (
     sql_ast_gate_node,
     thin_set_gate_node,
 )
-from question_scope import GATE_QUESTION_SCOPE, observe_scope, question_scope_gate, scope_mode
+from question_scope import GATE_QUESTION_SCOPE, SCOPE_MODES, observe_scope, question_scope_gate, scope_mode
 from schemas import (
     AgentState,
     AuditEvent,
@@ -271,6 +271,10 @@ class AgentDeps:
     synthesizer: Synthesizer = extractive_synthesizer
     baselines: dict[str, Baseline] = field(default_factory=dict)  # healthy behaviour per equipment id, for flag_anomalies
     question_scope: str = field(default_factory=scope_mode)        # observe | enforce | off, from QUESTION_SCOPE
+
+    def __post_init__(self) -> None:
+        if self.question_scope not in SCOPE_MODES:   # "Enforce" or "on" must not be read as off
+            raise ValueError(f"question_scope must be one of {', '.join(SCOPE_MODES)} (got {self.question_scope!r}).")
 
 
 # ---------------------------------------------------------------------------

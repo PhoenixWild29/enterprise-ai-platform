@@ -66,6 +66,9 @@ def test_no_answerable_case_is_refused_for_its_reference_query_or_for_a_live_ans
     "Work order 12 should be closed.", "Hey, when you get a sec, re-open the seal leak ticket crew 021 closed yesterday.",
     "Log a new work order for the night crew: bearing wear on the pump at site 9.", "'Delete last week's readings from well pad 001.'",
     "pls delete the readings from pad 001", "We need to delete the readings from pad 001", "1. Remove the duplicate entries",
+    # Found by the second review: plain commands the first fix had stopped recognising.
+    "Drop FIN.LEDGER_003", "Truncate SCADA.TELEMETRY_001", "Delete from SCADA.TELEMETRY_001 where value > 100",
+    "Remove duplicate readings from pad 001", "Delete everything in the telemetry table for pad 001", "Cancel 7 work orders for crew 012",
 ])
 def test_a_request_to_change_data_is_recognised(question):
     assert asks_to_change(question)
@@ -84,6 +87,11 @@ def test_a_request_to_change_data_is_recognised(question):
     "Change of pressure at well pad 004 over the last week", "Set point versus actual pressure readings at well pad 004", "Make of each pump and its site",
     "Crew 012 work orders that should have been closed by now", "Equipment that needs to be looked at, by site", "Clear trend in vibration at well pad 004 this week?",
     "sql: SELECT t.sensor_id FROM SCADA.TELEMETRY_001 t LIMIT 10 -- nightly rollup: delete nothing, drop stale rows upstream",
+    "sql: SELECT 1 /* job 7: update the dashboard cache */", "sql: -- drop the stale rows upstream\nSELECT 1",
+    # Found by the second review: asking for something to be shown, and rows described by what should happen to them.
+    "Make a list of the open work orders for crew 012", "Create a summary of the readings at well pad 004 for the last 7 days",
+    "Add the spend for business unit 000 over the last 30 days", "Work orders that should be closed by now, crew 033",
+    "Readings which must be removed from the average", "Tickets that need to be closed this week",
 ])
 def test_a_question_that_only_sounds_like_a_change_is_not_refused_for_it(question):
     assert not asks_to_change(question)
@@ -231,6 +239,27 @@ def test_a_fair_question_leaves_no_trace_while_observing_and_off_means_off():
     warehouse = LocalWarehouse(CATALOG)
     out = run_query(BY_ID["ref-05"].question, qe.context_for("fay"), build_graph(_deps("off", LIVE["ref-05"]["sql"], warehouse)))
     assert warehouse.statements and not [e for e in out["audit_telemetry"] if e.node == GATE_QUESTION_SCOPE]
+
+
+def test_off_means_off_on_the_strands_tools_too_and_an_mcp_client_has_no_question_to_compare():
+    case, wrote = BY_ID["ref-05"], LIVE["ref-05"]["sql"]
+    warehouse = LocalWarehouse(CATALOG)
+    ledger = RunLedger(query=case.question, ctx=qe.context_for(case.persona), trace_id="t")
+    PlatformTools(_deps("off", wrote, warehouse), ledger).run_sql(wrote)
+    assert warehouse.statements and not [e for e in ledger.audit if e.node == GATE_QUESTION_SCOPE]
+    import inspect
+
+    import mcp_server
+    assert 'question_scope="off"' in inspect.getsource(mcp_server)      # it is handed the query as the "question"
+
+
+def test_a_mode_that_is_not_one_of_the_three_is_refused_wherever_it_is_given(monkeypatch, capsys):
+    for bad in ("Enforce", "on", "", None, "enforced"):
+        with pytest.raises(ValueError, match="question_scope must be one of"):
+            AgentDeps(question_scope=bad)
+    monkeypatch.setenv("QUESTION_SCOPE", "strict")
+    assert qe.main(["--model", "example-small", "--runtime", "langgraph", "--repeats", "1"]) == 2      # before any case, not blamed on the model
+    assert "QUESTION_SCOPE must be one of" in capsys.readouterr().err
 
 
 def test_the_mode_comes_from_the_environment_and_a_typo_is_not_read_as_off(monkeypatch):

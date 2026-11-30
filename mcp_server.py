@@ -18,6 +18,7 @@ Run:  python mcp_server.py      (streamable HTTP; set MCP_RESOURCE_URL and MCP_I
 
 import hashlib
 import os
+from dataclasses import replace
 import secrets
 import threading
 import time
@@ -117,7 +118,9 @@ def build_server(deps: AgentDeps | None = None, verifier: PlatformTokenVerifier 
     @server.tool()
     def run_sql(sql: str) -> str:
         """Run one read-only Snowflake SELECT as the caller. Returns rows as passages, or REFUSED with the reason."""
-        return tools_for_caller(sql).run_sql(sql)
+        # An MCP client sends a query, not a question, so there is nothing to compare the query with.
+        tools = tools_for_caller(sql)
+        return PlatformTools(replace(deps, question_scope="off"), tools._ledger).run_sql(sql)
 
     return server
 

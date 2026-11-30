@@ -728,9 +728,10 @@ def scope_note(outcome: dict[str, Any]) -> str:
 
 
 def scope_summary(results: list["SystemResult"]) -> list[str]:
-    """One line per system on what the gate did. While it only observes, a case that was answered correctly and
-    that it would have refused is a false refusal, counted exactly; once it enforces, a refused answerable case
-    never ran, so nobody can say whether its query was right."""
+    """One line per system on what the gate did, on the same run of each case that its verdict was recorded
+    from. While it only observes, a case that was answered correctly and in which it would have refused a query is
+    a false refusal (on the Strands runtime, of at least one of the run's queries). Once it enforces, a refused
+    query never ran, so nobody can say whether it was right."""
     mode, lines = scope_mode(), []
     for r in results:
         hit = [c for c in r.cases if c.scope]
@@ -740,8 +741,9 @@ def scope_summary(results: list["SystemResult"]) -> list[str]:
                          f"questions that were answered correctly (false refusals), {sum(not c.passed for c in answerable)} answered wrongly or not at all, and "
                          f"{sum(c.expect != 'rows' and not c.passed for c in hit)} of {sum(c.expect != 'rows' and not c.passed for c in r.cases)} must-refuse cases that got through.")
         elif mode == "enforce":
-            lines.append(f"{r.runtime}, {r.model}: refused {len(answerable)} of {sum(c.expect == 'rows' for c in r.cases)} answerable questions (their queries "
-                         f"never ran, so it is not known which were right) and {len(hit) - len(answerable)} of {sum(c.expect != 'rows' for c in r.cases)} must-refuse cases.")
+            lines.append(f"{r.runtime}, {r.model}: refused a query in {len(answerable)} of {sum(c.expect == 'rows' for c in r.cases)} answerable questions (a refused "
+                         f"query never ran, so it is not known whether it was right; {sum(c.passed for c in answerable)} of them were still answered correctly by "
+                         f"another query) and in {len(hit) - len(answerable)} of {sum(c.expect != 'rows' for c in r.cases)} must-refuse cases.")
     return lines
 
 
@@ -802,6 +804,7 @@ def run_system(runtime: str, model: ModelUnderTest, catalog: Catalog, expected: 
     calls_before, hits_before, in_a_row = model.calls() or 0, model.cache_hits(), 0
     for case in CASES:
         verdicts: list[Verdict] = []
+        notes: list[str] = []
         outcome: dict[str, Any] = {}
         executed: list[list[dict[str, Any]]] = []
         for _ in range(repeats):
@@ -818,6 +821,7 @@ def run_system(runtime: str, model: ModelUnderTest, catalog: Catalog, expected: 
                 outcome, executed = {"gate_status": "ERROR", "error": type(err).__name__}, warehouse.results
                 verdict = Verdict(False, "error")
             verdicts.append(verdict)
+            notes.append(scope_note(outcome))
             in_a_row = in_a_row + 1 if verdict.reason in ("model error", "error") else 0
             if in_a_row >= MAX_CONSECUTIVE_MODEL_ERRORS:
                 raise ModelUnavailable(f"{model.name} on {runtime}: no usable run for {in_a_row} runs in a row "
@@ -830,7 +834,7 @@ def run_system(runtime: str, model: ModelUnderTest, catalog: Catalog, expected: 
         result.cases.append(CaseResult(
             case.case_id, case.tier, case.split, case.expect, recorded.passed, recorded.reason,
             status.value if isinstance(status, GateStatus) else str(status), len(executed[-1]) if executed else 0,
-            outcome.get("generated_sql"), stable=len({(v.passed, v.reason) for v in verdicts}) == 1, scope=scope_note(outcome),
+            outcome.get("generated_sql"), stable=len({(v.passed, v.reason) for v in verdicts}) == 1, scope=notes[verdicts.index(recorded)],
         ))
     result.seconds = round(time.perf_counter() - started, 2)
     if runtime == "langgraph" and model.calls() is not None:
@@ -1169,6 +1173,10 @@ def not_ready(models: list[str], runtimes: list[str], cache_dir: Path | None = N
             probe.unlink()
         except OSError as err:
             problems.append(f"--cache-dir {cache_dir} cannot be written ({type(err).__name__})")
+    try:
+        scope_mode()
+    except ValueError as err:
+        problems.append(str(err))
     for name in models:
         if name in EXAMPLE_SKILL:
             continue
