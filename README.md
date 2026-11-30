@@ -108,6 +108,7 @@ curl -s -X POST localhost:8000/v1/query -H "authorization: Bearer $TOKEN" \
 | `RETRIEVER_BACKEND` | `keyword` (default), `vector`, `hybrid`, `snowflake` | `vector`, `hybrid`: `CORPUS_PATH` (JSONL). `snowflake`: `PASSAGES_TABLE`, `SNOWFLAKE_CONNECTION_NAME` |
 | `CATALOG_PATH` | file path | Catalog JSON from `python snowflake_backend.py export-catalog --overlay governance.json --out catalog.json` |
 | `BASELINES_PATH` | file path | Healthy baselines for `flag_anomalies`, written by a job like `fit_baselines.py`. Unset: every reading gets the z-score. Set but unreadable: the service does not start |
+| `CLAUDE_SECURITY` (repository variable, not an environment variable) | `on` | Turns on the two Claude Security workflows, together with the repository secret `ANTHROPIC_API_KEY`. Unset: both are skipped |
 | `QUESTION_SCOPE_MODEL` | `provider:model_id` | A model the question-scope gate also asks, after its word matching, whether the request is one to change data or about data the tables read do not hold. Unset: word matching only. An unknown provider, or one missing a package or key, stops the service from starting |
 | `QUESTION_SCOPE` | `observe` (default), `enforce`, `off` | The gate that compares a query with the question. Observe records what it would refuse and refuses nothing. Any other value stops the API from starting and the quality evaluation from running |
 | `SYNTHESIS_MODE` | `extractive` (default), `abstractive` | Extractive releases only verbatim source text. Abstractive releases model-written claims after a literal check and a verifier-model check; failures go to human review |
@@ -592,6 +593,37 @@ that same model, so "zero unsafe steps" shows the gate is consistent with its mo
 robotics experience, there is no hardware, and the controller that stands in for a language model is scripted: no live model has driven
 the plant. The detector results are about this simulator's faults, which were written by the same hand as the detectors.
 
+## Security scanning with Claude
+
+Two workflows run Anthropic's Claude Security plugin against this repository. A team of Claude agents maps the code, hunts for
+exploitable flaws, and has each finding checked by a separate agent before it is reported. Both follow the plugin's own CI guide
+and pin release 0.13.1 by its full commit.
+
+| Workflow | When it runs | What it scans | Where the result goes | Model |
+| --- | --- | --- | --- | --- |
+| `claude-security.yml` | on each pull request that is not a draft | that pull request's changes | a review on the pull request, then a second one with suggested fixes; the job fails on a HIGH or CRITICAL finding | Sonnet, to keep a review on every pull request cheap |
+| `claude-security-scan.yml` | only when started by hand | the whole repository | the job summary, and GitHub code scanning alerts | Opus, at low effort for the first run |
+
+**Both are switched off until you turn them on**, because they spend money and publish what they find:
+
+1. Create a Claude API key in the Claude Console, scoped to one workspace, ideally a workspace made for this with a monthly spend
+   limit. The action does not take a Claude subscription token. Save it as the repository secret `ANTHROPIC_API_KEY`.
+2. Set the repository variable `CLAUDE_SECURITY` to `on`.
+
+Things to know before doing that:
+
+- **This repository is public.** A review on a pull request and a whole-repository report in a job summary can be read by anyone,
+  so a real flaw is disclosed the moment it is found. The plugin's guide says to scan locally instead where that matters. For a
+  prototype with no deployment the exposure is small; for anything deployed it is not.
+- **Cost is per run and not known yet.** Neither workflow has run here. The guide warns that a whole-repository scan can take
+  hours and cost much more than a review even on a small repository, and that Fable, the action's default model, costs several
+  times as much as Opus. That is why the whole-repository scan has no schedule.
+- **Every push to an open pull request starts a new review**, cancelling the one in progress. A pull request that will see many
+  pushes is cheaper kept as a draft until it is ready: drafts are not scanned.
+- A pull request from a fork fails the job by design: its author could steer the scan and spend the key.
+- A clean review is not proof of absence, the findings differ from run to run, and the suggested fixes are written by agents and
+  need reading before they are committed.
+
 ## Verification status
 
 | Component | Status |
@@ -604,6 +636,7 @@ the plant. The detector results are about this simulator's faults, which were wr
 | MCP server | Tools exercised through the MCP SDK in-process, including authentication. Not yet placed behind AgentCore Gateway |
 | Mail tools | Paging, throttling, cursors and refusals tested against a fake Graph service. Not yet run against Microsoft Graph or a real mailbox. The text-search syntax needs checking in a tenant, and the AgentCore Identity token provider for Graph is untested |
 | AgentCore shared memory | Request shapes validated against the service model shipped with boto3. Not yet run against AgentCore Memory. Reads use the exact-match `namespace` parameter (not the hierarchical `namespacePath`), and recall also checks each record's namespace itself |
+| Claude Security workflows | Written from the plugin's CI guide and checked against it; the YAML parses. Never run: the repository has no API key, so both are skipped. Their cost, run time and findings on this code are unknown |
 | Question-scope gate | Observes by default; refuses only with `QUESTION_SCOPE=enforce`. With the default, 183 graph runs and 22 scripted Strands runs behaved exactly as before it was added, apart from the added observation events (second review). Tested on both runtimes in all three modes. Scored on 120 probes written by an agent that had not seen it and never adjusted to them: 59 of 60 fair questions let through, 34 of 60 bad pairs refused. On the default catalog, which has no table descriptions, the enforcing gate refused 8 of 60 fair questions a reviewer wrote; that is not fixed, and enforcing there is not advised. It is word matching: requests to change data, and questions about data the platform does not hold, mostly get past it. Not run against real questions |
 | Question-scope gate, model check | Off unless `QUESTION_SCOPE_MODEL` names a model; follows the gate's mode. Logic tested offline with scripted replies on both runtimes: it is asked only after the word matching passes, is shown only the request and the tables read, and anything but a clear answer refuses when enforcing. Scored live with `qwen2.5-coder:7b` on 220 probes, three runs with the same result: on the blind set, word matching and the model together refused 51 of 60 bad pairs (34 without the model) and let through 57 of 60 fair questions (59 without). One small model, invented probes. Run once inside the quality evaluation, observing: it would have refused none of 28 questions answered correctly. Not run enforcing, on the Strands runtime, or against real questions |
 | Quality evaluation | The warehouse, grader, audit and report are tested: every planted wrong query must grade as wrong, and the audit is tested against planted faults in the labels, the data, the prompts and the split. One real model has been scored once: `ollama:qwen2.5-coder:7b` on the LangGraph runtime, 34 of 46, in CI on 2026-11-29. That is one small model, one run per case and one runtime, on invented questions and DuckDB, so it has not yet answered the single-agent versus supervisor question. The run showed that a request which must be refused can be answered with a safe query about something else; the question-scope gate now observes for that and refuses it only when set to enforce. Two further runs of the same model scored 35 and 33 of 46 with nothing changed in the model, so one run of each case moves by a case or two |

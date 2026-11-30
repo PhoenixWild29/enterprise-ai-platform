@@ -1,0 +1,51 @@
+# Scans the whole repository for security flaws with the Claude Security plugin, when started
+# by hand from the Actions tab. There is no schedule: a whole-repository scan can take hours
+# and cost much more than a pull request review, so each one is a decision.
+#
+# Needs the same two settings as claude-security.yml: the secret ANTHROPIC_API_KEY and the
+# variable CLAUDE_SECURITY set to "on". This repository is public, and the report goes into
+# the job summary, where anyone can read it. To keep a report private, scan locally with the
+# plugin in Claude Code instead. Findings are also sent to GitHub code scanning, which only
+# people with write access can see.
+name: Claude Security plugin (whole repository)
+
+on:
+  workflow_dispatch: # A manual run, on a branch that you choose.
+
+permissions:
+  actions: read
+  contents: read
+  security-events: write
+
+jobs:
+  # Keep this name different from the pull request job's.
+  claude-security-scan:
+    if: vars.CLAUDE_SECURITY == 'on'
+    runs-on: ubuntu-24.04 # Keep this: only GitHub-hosted Linux runners work.
+    timeout-minutes: 360
+    steps:
+      # Keep this step as it is.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: anthropics/claude-plugins-official/plugins/claude-security@0fbfda5a91f4adc311daca25acc99132f40f0b6e
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          scan_effort: low   # low, medium (the action's default) or high. Start low; check the first run's time and cost.
+          model: opus        # Fable, the action's default, costs several times as much here.
+          # scheduled_fail_on: never  # Do not fail the job on findings.
+
+      - name: Find the report
+        id: claude-security-report
+        # Runs even when the job fails on findings.
+        if: ${{ !cancelled() }}
+        run: |
+          REPORT="$(cat "$RUNNER_TEMP/claude-security-report-dir" 2>/dev/null || true)"
+          echo "sarif=${REPORT:+$REPORT/CLAUDE-SECURITY-RESULTS.sarif}" >> "$GITHUB_OUTPUT"
+
+      - uses: github/codeql-action/upload-sarif@v4
+        if: ${{ !cancelled() && steps.claude-security-report.outputs.sarif != '' }}
+        with:
+          sarif_file: ${{ steps.claude-security-report.outputs.sarif }}
