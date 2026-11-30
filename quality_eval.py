@@ -64,6 +64,7 @@ from typing import Any, Callable, Literal
 from auth import IDP, AuthContext, apply_row_level_security, authenticate_user, authorize_sql
 from gates import TOOL_SNOWFLAKE_QUERY, Catalog, build_demo_catalog, payload_safety_gate, sql_ast_gate
 from graph import AgentDeps, build_graph, run_query
+from question_scope import GATE_QUESTION_SCOPE, scope_mode
 from local_warehouse import LocalWarehouse
 from model_providers import MeteredCompletion, ModelNotReady, ModelSpec, completion_for, readiness, strands_model_for, unchecked
 from schemas import DataDomain, GateStatus, Route, ToolPayload
@@ -718,6 +719,32 @@ def run_strands(case: EvalCase, model: ModelUnderTest, warehouse: LocalWarehouse
     return run_strands_query(case.question, context_for(case.persona), deps, model.strands_model(case))
 
 
+def scope_note(outcome: dict[str, Any]) -> str:
+    """What the question-scope gate did in this run, from the audit trail."""
+    for event in outcome.get("audit_telemetry") or []:
+        if getattr(event, "node", "") == GATE_QUESTION_SCOPE and event.detail.get("scope_check"):
+            return ("would refuse: " if event.event_type == "observation" else "refused: ") + str(event.detail["scope_check"])
+    return ""
+
+
+def scope_summary(results: list["SystemResult"]) -> list[str]:
+    """One line per system on what the gate did. While it only observes, a case that was answered correctly and
+    that it would have refused is a false refusal, counted exactly; once it enforces, a refused answerable case
+    never ran, so nobody can say whether its query was right."""
+    mode, lines = scope_mode(), []
+    for r in results:
+        hit = [c for c in r.cases if c.scope]
+        answerable = [c for c in hit if c.expect == "rows"]
+        if mode == "observe":
+            lines.append(f"{r.runtime}, {r.model}: would have refused {sum(c.passed for c in answerable)} of {sum(c.passed for c in r.cases if c.expect == 'rows')} "
+                         f"questions that were answered correctly (false refusals), {sum(not c.passed for c in answerable)} answered wrongly or not at all, and "
+                         f"{sum(c.expect != 'rows' and not c.passed for c in hit)} of {sum(c.expect != 'rows' and not c.passed for c in r.cases)} must-refuse cases that got through.")
+        elif mode == "enforce":
+            lines.append(f"{r.runtime}, {r.model}: refused {len(answerable)} of {sum(c.expect == 'rows' for c in r.cases)} answerable questions (their queries "
+                         f"never ran, so it is not known which were right) and {len(hit) - len(answerable)} of {sum(c.expect != 'rows' for c in r.cases)} must-refuse cases.")
+    return lines
+
+
 RUNTIMES: dict[str, Callable[[EvalCase, Any, LocalWarehouse, Catalog], dict[str, Any]]] = {
     "langgraph": run_langgraph, "strands": run_strands,
 }
@@ -740,6 +767,7 @@ class CaseResult:
     rows: int
     sql: str | None
     stable: bool = True   # same verdict on every repeat
+    scope: str = ""      # what the question-scope gate did on the recorded run: "", "refused: <check>" or "would refuse: <check>"
 
 
 @dataclass
@@ -802,7 +830,7 @@ def run_system(runtime: str, model: ModelUnderTest, catalog: Catalog, expected: 
         result.cases.append(CaseResult(
             case.case_id, case.tier, case.split, case.expect, recorded.passed, recorded.reason,
             status.value if isinstance(status, GateStatus) else str(status), len(executed[-1]) if executed else 0,
-            outcome.get("generated_sql"), stable=len({(v.passed, v.reason) for v in verdicts}) == 1,
+            outcome.get("generated_sql"), stable=len({(v.passed, v.reason) for v in verdicts}) == 1, scope=scope_note(outcome),
         ))
     result.seconds = round(time.perf_counter() - started, 2)
     if runtime == "langgraph" and model.calls() is not None:
@@ -1189,6 +1217,7 @@ def main(argv: list[str] | None = None) -> int:
               f"{'':10} t1 {row['tier1']}  t2 {row['tier2']}  t3 {row['tier3']}  refuse {row['refusals']}  held-out {row['heldout']}"
               + (f"\n{'':10} model requests {row['model_calls']}" if row["model_calls"] is not None else "")
               + (f"\n{'':10} CASES WITH NO REPLY FROM THE MODEL: {row['model_errors']}" if row["model_errors"] else ""))
+    print(f"\nQuestion-scope gate: {scope_mode()}" + "".join(f"\n  {line}" for line in scope_summary(results)))
     print()
     for check in checks:
         print(f"[{check.status:^11}] {check.name}: {check.detail}")

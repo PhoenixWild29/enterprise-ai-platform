@@ -305,7 +305,7 @@ class GateResult(_Strict):
 class AuditEvent(_Strict):
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
     node: str
-    event_type: Literal["gate", "route", "tool_call", "auth", "security", "output"]
+    event_type: Literal["gate", "route", "tool_call", "auth", "security", "output", "observation"]
     status: GateStatus | None = None
     message: str = ""
     detail: dict[str, Any] = Field(default_factory=dict)

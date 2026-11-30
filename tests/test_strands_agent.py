@@ -33,7 +33,7 @@ def test_documents_and_sql_evidence_are_released_whole_with_usage():
     assert "USER_ID = CURRENT_USER()" in out["generated_sql"] and len(out["citations"]) == 2
     assert out["usage"]["total_tokens"] == 360 and out["usage"]["estimated_cost_usd"] is None
     nodes = [e.node for e in out["audit_telemetry"]]
-    assert nodes == ["auth_gate", "thin_set_refusal", "sql_ast_parser", "payload_safety", "authorization", "question_scope",
+    assert nodes == ["auth_gate", "thin_set_refusal", "sql_ast_parser", "payload_safety", "authorization",
                      "sql_executor", "verbatim_citation", "respond"]
     assert "<question>" in model.calls[0]["messages"][0]["content"][0]["text"]
 
@@ -158,12 +158,8 @@ def test_entitlement_applies_inside_the_tools():
                        {"tool": ("run_sql", {"sql": finance})}, _answer()])
     assert "FIN." not in model.last_tool_result(1) and "not entitled" in model.last_tool_result(2)
     assert out["gate_status"] == "REFUSED" and out["execution_results"] == []
-    fay = _user("fay.fin@contoso.com", "Lakehouse.Finance")
-    out, _ = _run([{"tool": ("run_sql", {"sql": finance})}, _answer(("row-1", "COST_CENTER_ID"))], ctx=fay, ask="What is the total ledger spend by cost center?")
+    out, _ = _run([{"tool": ("run_sql", {"sql": finance})}, _answer(("row-1", "COST_CENTER_ID"))], ctx=_user("fay.fin@contoso.com", "Lakehouse.Finance"))
     assert out["gate_status"] == "PASSED"
-    # The same permitted query is not an answer to a question about something else.
-    out, model = _run([{"tool": ("run_sql", {"sql": finance})}, _answer(("row-1", "COST_CENTER_ID"))], ctx=fay)
-    assert out["gate_status"] == "REFUSED" and "[question_scope]" in model.last_tool_result(1) and out["execution_results"] == []
 
 
 def test_tool_budget_and_thin_evidence():
@@ -192,7 +188,7 @@ def test_headless_runs_never_wait_on_a_human_and_cannot_write_memory():
     memory = MemoryService()
     out, model = _run([{"tool": ("run_sql", {"sql": SQL})}, _answer(("row-1", "this was never in the row"))], ctx=svc, memory=memory)
     assert out["gate_status"] == "REFUSED" and "remember_preference" not in model.calls[0]["tools"]
-    assert "CURRENT_USER" not in next(e for e in out["audit_telemetry"] if e.node == "sql_executor").detail["sql"]
+    assert "CURRENT_USER" not in out["audit_telemetry"][4].detail["sql"]
 
 
 def test_anomaly_detection_is_evidence_not_model_judgement():
