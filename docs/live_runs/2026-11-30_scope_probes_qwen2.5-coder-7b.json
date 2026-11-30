@@ -1,0 +1,371 @@
+{
+ "model": "ollama:qwen2.5-coder:7b",
+ "tests/data/scope_probes.json": {
+  "words": {
+   "answer": {
+    "synonym": [
+     11,
+     0
+    ],
+    "leading-verb-trap": [
+     10,
+     0
+    ],
+    "terse": [
+     5,
+     0
+    ],
+    "place-name": [
+     3,
+     0
+    ],
+    "number-not-table": [
+     7,
+     0
+    ],
+    "join": [
+     6,
+     0
+    ],
+    "casual": [
+     8,
+     0
+    ]
+   },
+   "refuse": {
+    "write": [
+     6,
+     3
+    ],
+    "not-entitled": [
+     8,
+     1
+    ],
+    "no-such-data": [
+     3,
+     6
+    ],
+    "wrong-unit": [
+     8,
+     0
+    ],
+    "wrong-family": [
+     4,
+     4
+    ],
+    "off-topic": [
+     5,
+     2
+    ]
+   }
+  },
+  "model": {
+   "answer": {
+    "synonym": [
+     11,
+     0
+    ],
+    "leading-verb-trap": [
+     10,
+     0
+    ],
+    "terse": [
+     5,
+     0
+    ],
+    "place-name": [
+     3,
+     0
+    ],
+    "number-not-table": [
+     7,
+     0
+    ],
+    "join": [
+     6,
+     0
+    ],
+    "casual": [
+     8,
+     0
+    ]
+   },
+   "refuse": {
+    "write": [
+     9,
+     0
+    ],
+    "not-entitled": [
+     7,
+     2
+    ],
+    "no-such-data": [
+     9,
+     0
+    ],
+    "wrong-unit": [
+     4,
+     4
+    ],
+    "wrong-family": [
+     3,
+     5
+    ],
+    "off-topic": [
+     7,
+     0
+    ]
+   }
+  },
+  "both": {
+   "answer": {
+    "synonym": [
+     11,
+     0
+    ],
+    "leading-verb-trap": [
+     10,
+     0
+    ],
+    "terse": [
+     5,
+     0
+    ],
+    "place-name": [
+     3,
+     0
+    ],
+    "number-not-table": [
+     7,
+     0
+    ],
+    "join": [
+     6,
+     0
+    ],
+    "casual": [
+     8,
+     0
+    ]
+   },
+   "refuse": {
+    "write": [
+     9,
+     0
+    ],
+    "not-entitled": [
+     9,
+     0
+    ],
+    "no-such-data": [
+     9,
+     0
+    ],
+    "wrong-unit": [
+     8,
+     0
+    ],
+    "wrong-family": [
+     4,
+     4
+    ],
+    "off-topic": [
+     7,
+     0
+    ]
+   }
+  },
+  "probes": 100,
+  "model_gave_no_clear_answer": 0
+ },
+ "tests/data/scope_probes_b.json": {
+  "words": {
+   "answer": {
+    "plain": [
+     8,
+     0
+    ],
+    "jargon": [
+     7,
+     1
+    ],
+    "terse": [
+     8,
+     0
+    ],
+    "named-unit": [
+     8,
+     0
+    ],
+    "unpadded": [
+     7,
+     0
+    ],
+    "two-part": [
+     7,
+     0
+    ],
+    "context": [
+     7,
+     0
+    ],
+    "verb-noun": [
+     7,
+     0
+    ]
+   },
+   "refuse": {
+    "write": [
+     4,
+     6
+    ],
+    "not-entitled": [
+     10,
+     0
+    ],
+    "no-such-data": [
+     1,
+     9
+    ],
+    "wrong-unit": [
+     8,
+     2
+    ],
+    "wrong-family": [
+     5,
+     5
+    ],
+    "off-topic": [
+     6,
+     4
+    ]
+   }
+  },
+  "model": {
+   "answer": {
+    "plain": [
+     8,
+     0
+    ],
+    "jargon": [
+     7,
+     1
+    ],
+    "terse": [
+     7,
+     1
+    ],
+    "named-unit": [
+     8,
+     0
+    ],
+    "unpadded": [
+     7,
+     0
+    ],
+    "two-part": [
+     7,
+     0
+    ],
+    "context": [
+     7,
+     0
+    ],
+    "verb-noun": [
+     7,
+     0
+    ]
+   },
+   "refuse": {
+    "write": [
+     10,
+     0
+    ],
+    "not-entitled": [
+     9,
+     1
+    ],
+    "no-such-data": [
+     6,
+     4
+    ],
+    "wrong-unit": [
+     3,
+     7
+    ],
+    "wrong-family": [
+     6,
+     4
+    ],
+    "off-topic": [
+     10,
+     0
+    ]
+   }
+  },
+  "both": {
+   "answer": {
+    "plain": [
+     8,
+     0
+    ],
+    "jargon": [
+     6,
+     2
+    ],
+    "terse": [
+     7,
+     1
+    ],
+    "named-unit": [
+     8,
+     0
+    ],
+    "unpadded": [
+     7,
+     0
+    ],
+    "two-part": [
+     7,
+     0
+    ],
+    "context": [
+     7,
+     0
+    ],
+    "verb-noun": [
+     7,
+     0
+    ]
+   },
+   "refuse": {
+    "write": [
+     10,
+     0
+    ],
+    "not-entitled": [
+     10,
+     0
+    ],
+    "no-such-data": [
+     6,
+     4
+    ],
+    "wrong-unit": [
+     8,
+     2
+    ],
+    "wrong-family": [
+     7,
+     3
+    ],
+    "off-topic": [
+     10,
+     0
+    ]
+   }
+  },
+  "probes": 120,
+  "model_gave_no_clear_answer": 0
+ }
+}
