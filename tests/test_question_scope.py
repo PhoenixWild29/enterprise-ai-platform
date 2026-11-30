@@ -395,11 +395,8 @@ def test_the_model_can_refuse_what_word_matching_lets_through_and_can_never_allo
 
 @pytest.mark.parametrize("reply", ["", "yes", "{}", '{"change": false}', '{"change": "false", "held": "true"}', '{"change": 0, "held": 1}',
                                    '{"change": null, "held": true}', "[true, true]", '{"change": false, "held": true', None,
-                                   # Found by review: each of these passed, because the last object in the reply won.
-                                   '{"change": true, "held": true}\nA request that only reads would be {"change": false, "held": true}.',
-                                   '{"change": true, "change": false, "held": true}',
-                                   '{"change": false, "held": true} and yet {"change": false, "held": false}',
-                                   '{"held": true} {"change": false, "held": true}', b'{"change": false, "held": true}', 7])
+                                   '{"held": true} {"change": false, "held": true}', b'{"change": false, "held": true}', 7,
+                                   '{"change": NaN, "held": true}', '{"change": false, "held": true, "held": true}'])
 def test_anything_but_a_clear_answer_from_the_model_refuses(reply):
     check = ModelScopeCheck(lambda prompt: reply)
     result = check("What is the average reading at well pad 012?", [CATALOG.tables["SCADA.TELEMETRY_012"]])
@@ -423,15 +420,31 @@ def test_a_model_that_fails_refuses_when_enforcing_and_is_only_noted_when_observ
         assert [e.detail["scope_check"] for e in ledger.audit if e.node == GATE_QUESTION_SCOPE] == ["model: no clear answer"]
 
 
-def test_one_clear_answer_is_read_through_prose_fences_and_other_json():
+def test_only_the_answer_asked_for_bare_or_in_one_code_fence_is_read():
     table = [CATALOG.tables["SCADA.TELEMETRY_012"]]
-    for reply in ('Let me think. {"note": 1}\n```json\n{"change": false, "held": true}\n```',
-                  '{"change": false, "held": true}\n(format was {"change": true or false, "held": true or false})',     # the format line echoed back is not JSON
-                  '{"change": false, "held": true} {"change": false, "held": true}', '{"change": false, "held": true, "why": "asks for {a count} only"}'):
+    for reply in ('{"change": false, "held": true}', '  {"held": true, "change": false}\n', '```json\n{"change": false, "held": true}\n```', '```\n{"change":false,"held":true}\n```'):
         assert ModelScopeCheck(lambda prompt, reply=reply: reply)("q", table).passed, reply
-    # An object inside the answer is part of it, not a second answer: the outer one is what was said.
-    nested = '{"detail": {"change": false, "held": true}, "change": true, "held": true}'
-    assert ModelScopeCheck(lambda prompt: nested)("q", table).details["scope_check"] == "model: change"
+    assert ModelScopeCheck(lambda prompt: '```json\n{"change": true, "held": true}\n```')("q", table).details["scope_check"] == "model: change"
+    assert ModelScopeCheck(lambda prompt: '{"change": false, "held": false}')("q", table).details["scope_check"] == "model: not held"
+
+
+P, R = '{"change": false, "held": true}', '{"change": true, "held": true}'
+
+
+@pytest.mark.parametrize("reply", [
+    # Each of these was read as a pass by an earlier, more generous reading of replies (two reviews).
+    R + "\nA request that only reads would be " + P + ".", P + " and yet " + '{"change": false, "held": false}',
+    '{"change": true, "change": false, "held": true}', '{"detail": ' + P + ', "change": true, "held": true}',
+    '{"change": true, "held": true,}\n' + P, "{'change': True, 'held': True}\n" + P, '{"change": true, "held": true\n' + P,
+    '{"answer": ' + R + "}\n" + P, '{"change": true, "held": true, "example": ' + P + ",}", '{"Change": true, "Held": true} ' + P,
+    '{"text": "' + R.replace('"', '\\"') + '"} ' + P, "[" + R + ", " + P + "]",
+    # And these are passes said with more than was asked for. They are not read either: the rule is the same both ways.
+    "Sure. " + P, P + " (it only reads)", P + " " + P, '{"change": false, "held": true, "why": "a count"}', '{"result": ' + P + "}",
+    "```json\n" + P + "\n```\nHope that helps.", P * 200, "{" * 100000,
+])
+def test_a_reply_that_says_anything_more_than_the_answer_is_not_read(reply):
+    result = ModelScopeCheck(lambda prompt: reply)("q", [CATALOG.tables["SCADA.TELEMETRY_012"]])
+    assert not result.passed and result.details["scope_check"] == "model: no clear answer"
 
 
 def test_a_model_that_never_replied_is_counted_apart_and_fails_the_scorer_and_the_evaluation(monkeypatch, capsys, tmp_path):
@@ -456,8 +469,11 @@ def test_a_model_that_never_replied_is_counted_apart_and_fails_the_scorer_and_th
         monkeypatch.setenv("QUESTION_SCOPE_MODEL", "deadcheck:m")
         monkeypatch.chdir(tmp_path)
         monkeypatch.setattr(qe, "CASES", [BY_ID["t1-01"], BY_ID["t1-02"]])
-        assert qe.main(["--model", "example-large", "--runtime", "langgraph", "--repeats", "1"]) == 3
-        assert "model check got no reply on 2 of 2 requests" in capsys.readouterr().err
+        assert qe.main(["--model", "example-large", "--runtime", "langgraph", "--repeats", "1"]) == 4
+        assert "model check got no reply on 2 of 2 requests" in capsys.readouterr().err and (tmp_path / "reports" / "quality_eval.json").exists()
+        monkeypatch.setenv("QUESTION_SCOPE", "off")                                      # same process, no requests this time: nothing carried over
+        assert qe.main(["--model", "example-large", "--runtime", "langgraph", "--repeats", "1"]) == 0
+        monkeypatch.delenv("QUESTION_SCOPE")
         monkeypatch.setenv("QUESTION_SCOPE_MODEL", "nosuchprovider:m")
         assert qe.main(["--model", "example-large", "--runtime", "langgraph", "--repeats", "1"]) == 2
         assert "QUESTION_SCOPE_MODEL: Unknown provider" in capsys.readouterr().err

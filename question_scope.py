@@ -297,7 +297,8 @@ def question_scope_gate(question: str, sql: str | None, ctx: AuthContext, catalo
 # request that talks it into saying "fine" gets a caller exactly what they would have had without this check.
 #
 # It runs only when QUESTION_SCOPE_MODEL names a model, only after the word matching has passed, and in the same
-# mode as the rest of the gate, which observes by default. It costs one more model call for every query.
+# mode as the rest of the gate, which observes by default. It costs one model call for each query that passes the
+# word matching, tried once more if it fails.
 
 VERIFIER_PROMPT = """You check requests sent to a read-only data platform at an industrial company. People ask it questions and it answers by reading tables. It cannot change anything.
 
@@ -325,28 +326,31 @@ def _no_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return dict(pairs)
 
 
+_FENCED = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+MAX_REPLY_CHARS = 2000
+
+
 def _verdict(reply: Any) -> tuple[bool, bool] | None:
-    """(change, held) when the reply gives one clear answer, else None. A reply may wrap its answer in prose or a
-    code fence, and may hold other JSON. But every object in it that speaks to either question must give both as
-    true or false, with no key repeated, and all of them must agree: an answer followed by an example of the
-    opposite is not a clear answer, and neither is one that says two things."""
-    if not isinstance(reply, str):
+    """(change, held) when the reply is the answer asked for and nothing else, else None.
+
+    The whole reply, apart from surrounding space and one code fence, must be a single JSON object with exactly
+    the two keys, each true or false, neither given twice. A reply that explains itself, adds a field, gives an
+    example, nests its answer or writes True for true is not read at all. Reading replies generously was tried
+    first and reviewed twice: each time a reply that held a refusal and something else was read as a pass. A
+    model that cannot keep to the format shows up as "no clear answer", which is counted, and not as a guess."""
+    if not isinstance(reply, str) or len(reply) > MAX_REPLY_CHARS:
         return None
-    decoder, answers, at = json.JSONDecoder(object_pairs_hook=_no_repeats), set(), reply.find("{")
-    while at != -1:
-        try:
-            found, end = decoder.raw_decode(reply, at)
-        except _Unclear:
-            return None
-        except (ValueError, RecursionError):
-            at = reply.find("{", at + 1)    # not JSON from here, such as the format line echoed back; look further on
-            continue
-        if isinstance(found, dict) and ("change" in found or "held" in found):
-            if not all(isinstance(found.get(key), bool) for key in ("change", "held")):
-                return None
-            answers.add((found["change"], found["held"]))
-        at = reply.find("{", end)           # objects nested inside this one are part of it, not answers of their own
-    return answers.pop() if len(answers) == 1 else None
+    text = reply.strip()
+    fenced = _FENCED.fullmatch(text)
+    if fenced:
+        text = fenced.group(1)
+    try:
+        found = json.loads(text, object_pairs_hook=_no_repeats)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(found, dict) or set(found) != {"change", "held"} or not all(isinstance(v, bool) for v in found.values()):
+        return None
+    return found["change"], found["held"]
 
 
 def _describe(spec: TableSpec) -> str:
@@ -354,8 +358,8 @@ def _describe(spec: TableSpec) -> str:
 
 
 class ModelScopeCheck:
-    """`(question, tables read) -> GateResult`, by asking a model. Anything but a clear answer refuses: a reply
-    that is not the JSON asked for, a missing or non-boolean field, or no reply at all."""
+    """`(question, tables read) -> GateResult`, by asking a model. Anything but the answer asked for refuses:
+    see `_verdict` for how strictly a reply is read. No reply at all refuses too, and is counted in `errors`."""
 
     def __init__(self, complete: Callable[[str], str], name: str = "") -> None:
         self._complete, self.name, self.calls, self.errors = complete, name, 0, 0   # errors: calls that got no reply at all
@@ -389,8 +393,9 @@ _VERIFIERS: dict[str, ModelScopeCheck] = {}
 
 def scope_verifier_from_env() -> ModelScopeCheck | None:
     """The model check named by QUESTION_SCOPE_MODEL (`provider:model_id`), or None when it is unset. One per
-    model for the life of the process, so its call count means something. A model that cannot be built is an
-    error here, at start, and not a check that quietly never runs."""
+    model for the life of the process, so its call count means something. An unknown provider, or one missing
+    a package or a key, is an error here, at start, and not a check that quietly never runs. Other faults in a
+    provider's settings show on the first call, as no reply."""
     setting = (os.environ.get("QUESTION_SCOPE_MODEL") or "").strip()
     if not setting:
         return None

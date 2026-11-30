@@ -108,7 +108,7 @@ curl -s -X POST localhost:8000/v1/query -H "authorization: Bearer $TOKEN" \
 | `RETRIEVER_BACKEND` | `keyword` (default), `vector`, `hybrid`, `snowflake` | `vector`, `hybrid`: `CORPUS_PATH` (JSONL). `snowflake`: `PASSAGES_TABLE`, `SNOWFLAKE_CONNECTION_NAME` |
 | `CATALOG_PATH` | file path | Catalog JSON from `python snowflake_backend.py export-catalog --overlay governance.json --out catalog.json` |
 | `BASELINES_PATH` | file path | Healthy baselines for `flag_anomalies`, written by a job like `fit_baselines.py`. Unset: every reading gets the z-score. Set but unreadable: the service does not start |
-| `QUESTION_SCOPE_MODEL` | `provider:model_id` | A model the question-scope gate also asks, after its word matching, whether the request is one to change data or about data the tables read do not hold. Unset: word matching only. A model that cannot be built stops the service from starting |
+| `QUESTION_SCOPE_MODEL` | `provider:model_id` | A model the question-scope gate also asks, after its word matching, whether the request is one to change data or about data the tables read do not hold. Unset: word matching only. An unknown provider, or one missing a package or key, stops the service from starting |
 | `QUESTION_SCOPE` | `observe` (default), `enforce`, `off` | The gate that compares a query with the question. Observe records what it would refuse and refuses nothing. Any other value stops the API from starting and the quality evaluation from running |
 | `SYNTHESIS_MODE` | `extractive` (default), `abstractive` | Extractive releases only verbatim source text. Abstractive releases model-written claims after a literal check and a verifier-model check; failures go to human review |
 | `AGENTCORE_OBO_PROVIDER`, `AGENTCORE_M2M_PROVIDER`, `AGENTCORE_MEMORY_ID` | names and id | AgentCore credential providers and memory, for `IDENTITY_PROVIDER=agentcore` |
@@ -366,12 +366,15 @@ Set `QUESTION_SCOPE_MODEL` to a `provider:model_id` and, after the word matching
 questions: does the person want data changed, and is the request about something the tables this query reads hold. It is shown
 the request and those tables, which the caller may read already, and nothing else: not the query, not the rest of the catalog.
 It can only refuse, so text in a request that talks it into answering "fine" gets the caller what they would have had without it.
-Anything but one clear answer refuses when enforcing and is noted when observing: no reply, a reply that is not the two answers
-asked for, or a reply that gives two answers that disagree. It follows the same mode as the rest of the gate and is off unless a
+A reply is read only if it is exactly the answer asked for: one JSON object with the two answers, bare or in a code fence, and
+nothing else. No reply, or a reply that explains itself, adds a field, gives an example or nests its answer, is "no clear
+answer", which refuses when enforcing and is noted when observing. Reading replies generously was tried first, and two reviews
+each found replies holding a refusal and something else that were read as a pass. It follows the same mode as the rest of the gate and is off unless a
 model is named. It costs one model call for each query that passes the word matching, on the Strands runtime for each query the
 agent makes, and a call that fails is tried once more. Observing still waits for the model's reply, so it adds the model's
-latency to every such query even though it refuses nothing. The quality evaluation and the probe scorer exit with an error when
-the model check got no reply at all, so an outage is not reported as a score.
+latency to every such query even though it refuses nothing. When the model check got no reply at all, the probe scorer and the
+quality evaluation still print and write their figures, then say so and exit with an error (3 and 4), so an outage is flagged
+and not passed off as a score.
 
 Scored live in CI with `qwen2.5-coder:7b`, the same small model, on both probe sets
 ([run 46338242306](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/46338242306), report in
