@@ -511,12 +511,14 @@ def note_hidden_tables(sql: str | None, ctx: "AuthContext", catalog: Catalog) ->
     caller's domains. The caller is told only what they would be told for a
     typo; this line is how an operator tells a probe from a typo.
 
-    It reads every statement with a tolerant parse, so a query the gates will
-    refuse for another reason (a write, a stacked statement, a quoted name) is
-    still noted. Text that does not parse as SQL at all leaves no line."""
+    It reads every statement, not only a permitted SELECT, so a query the gates
+    will refuse for another reason (a write, a stacked statement, a quoted name)
+    is still noted. Text that does not parse as SQL leaves no line: the parse is
+    the strict one on purpose, because the error-tolerant one takes seconds on
+    malformed input a caller can send."""
     try:
         seen: set[str] = set()
-        for statement in sqlglot.parse(sql or "", read=SQL_DIALECT, error_level=sqlglot.ErrorLevel.IGNORE):
+        for statement in sqlglot.parse(sql or "", read=SQL_DIALECT):
             if statement is None:
                 continue
             for table in statement.find_all(exp.Table):

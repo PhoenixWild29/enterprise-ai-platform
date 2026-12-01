@@ -286,3 +286,16 @@ def test_a_warehouse_error_cannot_forge_a_log_line(caplog):
     lines = [r.getMessage() for r in caplog.records if "executor.failed" in r.getMessage()]
     assert len(lines) == 2 and all("\n" not in line and "\r" not in line for line in lines)
     assert all(r.exc_info is None for r in caplog.records)
+
+
+def test_noting_a_probe_costs_no_more_than_refusing_it():
+    """An error-tolerant parse took 30 seconds on 20,000 characters of this; the caller chooses the input."""
+    import time
+
+    ctx = _operator()
+    hostile = ("CASE ->" * 4000)[:20_000]
+    started = time.perf_counter()
+    note_hidden_tables(hostile, ctx, DEFAULT_CATALOG)
+    note_hidden_tables("SELECT 1 FROM FIN.LEDGER_000 WHERE ((((", ctx, DEFAULT_CATALOG)
+    out = PlatformTools(AgentDeps(question_scope="off"), RunLedger(query="q", ctx=ctx, trace_id="t")).run_sql(hostile)
+    assert time.perf_counter() - started < 2.0 and out.startswith("REFUSED")
