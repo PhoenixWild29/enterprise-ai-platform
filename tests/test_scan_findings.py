@@ -152,7 +152,7 @@ def test_a_probe_of_a_hidden_table_is_noted_in_the_server_log_only(caplog):
     ctx = _operator()
     caplog.set_level(logging.INFO, logger="platform.auth")
     deps = AgentDeps(question_scope="off")
-    for sql, expected in ((_probes(REAL_HIDDEN)[0], 1), (_probes(NOT_REAL)[0], 0), ("SELECT 1 FROM", 0), ("DROP TABLE FIN.LEDGER_000", 0)):
+    for sql, expected in ((_probes(REAL_HIDDEN)[0], 1), (_probes(NOT_REAL)[0], 0), ("SELECT 1 FROM", 0), ("DROP TABLE FIN.LEDGER_000", 1)):
         caplog.clear()
         out = PlatformTools(deps, RunLedger(query="how many", ctx=ctx, trace_id="t")).run_sql(sql)
         noted = [r.getMessage() for r in caplog.records if r.getMessage().startswith("authz.hidden_table")]
@@ -188,6 +188,49 @@ def test_the_model_is_not_coached_about_a_hidden_table():
 
     assert run(REAL_HIDDEN) == run(NOT_REAL)
     assert "posted_at" not in run(REAL_HIDDEN)[0].lower()
+    assert len(run(REAL_HIDDEN)[1]) == 1   # and it is asked once: a table it may not read is refused, not repaired
+
+
+def test_a_model_is_not_coached_into_answering_from_another_table():
+    """On the first version of this fix the model was told the finance table was 'not in the allowed catalog',
+    switched to work orders, and the operator's spend question was answered with work-order rows."""
+    from llm_agents import LLMSQLGenerator
+
+    ctx = _operator()
+    calls: list[str] = []
+
+    def model(prompt: str) -> str:
+        calls.append(prompt)
+        if len(calls) == 1:
+            return "SELECT l.cost_center_id, SUM(l.amount) AS total_amount FROM FIN.LEDGER_000 AS l WHERE l.posted_at >= '2026-01-01' GROUP BY 1 LIMIT 10"
+        return "SELECT w.work_order_id FROM MAINT.WORK_ORDERS_000 AS w WHERE w.opened_at >= '2026-01-01' LIMIT 10"
+
+    deps = AgentDeps(sql_generator=LLMSQLGenerator(model, DEFAULT_CATALOG))
+    out = build_graph(deps).invoke({"query": "total ledger spend by cost center", "auth_context": ctx.model_dump(mode="json")})
+    assert out["gate_status"] == "REFUSED" and out.get("execution_results", []) == [] and len(calls) == 1
+
+
+def test_the_graph_notes_a_probe_whatever_else_is_wrong_with_it(caplog):
+    ctx = _operator()
+    caplog.set_level(logging.WARNING, logger="platform.auth")
+    graph = build_graph(AgentDeps(question_scope="off"))
+    shapes = (
+        "SELECT COUNT(*) AS n FROM fin.ledger_000 p LIMIT 1",
+        'SELECT COUNT(*) AS n FROM "FIN"."LEDGER_000" p LIMIT 1',
+        "SELECT p.amount FROM SCADA.TELEMETRY_001 t JOIN FIN.LEDGER_000 p ON 1 = 1 UNION ALL SELECT p.amount FROM FIN.LEDGER_000 p LIMIT 1",
+        "DROP TABLE FIN.LEDGER_000",
+        "SELECT 1; SELECT * FROM FIN.LEDGER_000",
+        "SELECT (SELECT MAX(l.amount) FROM FIN.LEDGER_000 l) AS m FROM SCADA.TELEMETRY_001 t WHERE t.reading_ts >= '2026-01-01' LIMIT 1",
+    )
+    for sql in shapes:
+        caplog.clear()
+        out = graph.invoke({"query": f"sql: {sql}", "auth_context": ctx.model_dump(mode="json")})
+        noted = [r.getMessage() for r in caplog.records if r.getMessage().startswith("authz.hidden_table")]
+        assert out["gate_status"] == "REFUSED" and len(noted) == 1 and "table=FIN.LEDGER_000" in noted[0], sql
+    caplog.clear()
+    graph.invoke({"query": "sql: SELECT COUNT(*) AS n FROM FIN.LEDGER_999 p LIMIT 1", "auth_context": ctx.model_dump(mode="json")})
+    graph.invoke({"query": "sql: WITH ledger_000 AS (SELECT 1 AS n) SELECT n FROM ledger_000", "auth_context": ctx.model_dump(mode="json")})
+    assert not [r for r in caplog.records if r.getMessage().startswith("authz.hidden_table")]
 
 
 def test_the_stand_in_generator_writes_nothing_over_a_hidden_table():

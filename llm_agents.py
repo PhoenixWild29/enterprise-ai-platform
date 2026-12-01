@@ -29,6 +29,7 @@ from collections.abc import Callable
 from typing import Any, Literal
 
 from gates import (
+    NOT_IN_CATALOG,
     DEFAULT_CATALOG,
     TOOL_SNOWFLAKE_QUERY,
     SQLSecurityError,
@@ -206,7 +207,10 @@ class LLMSQLGenerator:
                 problems = self._problems(sql, allowed_domains)
             except SQLSecurityError:
                 return sql  # never coach the model around a security refusal
-            if not problems:
+            if not problems or any(NOT_IN_CATALOG in problem for problem in problems):
+                # A table that is not the caller's to read is refused, not repaired: coached to pick
+                # another table, the model would answer a different question from data nobody asked for.
+                # A table that does not exist reads the same, so it is not repaired either.
                 return sql
             feedback = (sql, problems)
         return sql  # still failing after repairs: the graph's gates will refuse it

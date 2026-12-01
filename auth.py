@@ -31,6 +31,7 @@ from enum import StrEnum
 from typing import Any, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
+import sqlglot
 from sqlglot import exp
 
 from gates import SQL_DIALECT, _is_cte_ref, _scope_of, _table_fqn, parse_read_only_sql, resolve_table
@@ -501,23 +502,33 @@ def log_failure(log: logging.Logger, event: str, err: BaseException) -> None:
     """Log a failure on one line. Error text from a warehouse or a model can
     quote what the caller sent, so neither it nor the traceback is written raw."""
     trace = "".join(traceback.format_exception(type(err), err, err.__traceback__))
-    log.error("%s error=%s message=%s traceback=%s", event, type(err).__name__, loggable(err, 500), loggable(trace, 6000))
+    trace = trace[-4000:]  # the innermost frames are the useful ones
+    log.error("%s error=%s message=%s traceback=%s", event, type(err).__name__, loggable(err, 500), loggable(trace, 8000))
 
 
 def note_hidden_tables(sql: str | None, ctx: "AuthContext", catalog: Catalog) -> None:
-    """Server-side record of a query that names a real table outside the
-    caller's domains. The caller is told only that the table is not in their
-    catalog, the same as a typo; this line is how an operator tells the two apart."""
+    """Server-side record of a request that names a real table outside the
+    caller's domains. The caller is told only what they would be told for a
+    typo; this line is how an operator tells a probe from a typo.
+
+    It reads every statement with a tolerant parse, so a query the gates will
+    refuse for another reason (a write, a stacked statement, a quoted name) is
+    still noted. Text that does not parse as SQL at all leaves no line."""
     try:
-        root = parse_read_only_sql(sql or "")
-        for table in root.find_all(exp.Table):
-            if _is_cte_ref(table):
+        seen: set[str] = set()
+        for statement in sqlglot.parse(sql or "", read=SQL_DIALECT, error_level=sqlglot.ErrorLevel.IGNORE):
+            if statement is None:
                 continue
-            spec = resolve_table(table, catalog)
-            if spec is not None and spec.domain not in ctx.allowed_domains:
+            for table in statement.find_all(exp.Table):
+                if _is_cte_ref(table):
+                    continue
+                spec = resolve_table(table, catalog)
+                if spec is None or spec.domain in ctx.allowed_domains or spec.fqn in seen:
+                    continue
+                seen.add(spec.fqn)
                 logger.warning(
                     "authz.hidden_table principal=%s role=%s table=%s domain=%s",
-                    loggable(ctx.principal), loggable(ctx.snowflake_role), spec.fqn, spec.domain.value,
+                    loggable(ctx.principal), loggable(ctx.snowflake_role), loggable(spec.fqn), spec.domain.value,
                 )
     except Exception:  # noqa: BLE001 - a note for the log never decides or breaks a request
         return
