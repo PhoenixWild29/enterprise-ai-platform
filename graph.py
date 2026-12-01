@@ -38,6 +38,8 @@ from auth import (
     apply_row_level_security,
     authorize_sql,
     load_auth_context,
+    log_failure,
+    note_hidden_tables,
 )
 from gates import (
     DEFAULT_CATALOG,
@@ -188,7 +190,17 @@ def template_sql_generator(query: str, route: Route, allowed_domains: frozenset[
     q = query.strip()
     if q.lower().startswith("sql:"):
         return q[4:].strip()
-    q = q.lower()
+    sql = _template_sql(q.lower(), route)
+    if allowed_domains is not None:
+        # Like the real generator, the stand-in never writes a query over a table the caller's role cannot see.
+        specs = [DEFAULT_CATALOG.get(name) for name in re.findall(r"(?:FROM|JOIN) ([A-Z_]+\.[A-Z0-9_]+)", sql)]
+        reads = {spec.domain for spec in specs if spec is not None}
+        if not reads <= allowed_domains:
+            return ""
+    return sql
+
+
+def _template_sql(q: str, route: Route) -> str:
     if route is Route.DIAGNOSTIC:
         return (
             "SELECT t.sensor_id, t.reading_ts, t.value, t.quality_flag, e.equipment_type "
@@ -302,13 +314,15 @@ def _ctx(state: AgentState) -> AuthContext:
     return load_auth_context(state.get("auth_context"))
 
 
-def _visible_catalog(state: AgentState, deps: AgentDeps) -> Catalog:
+def _visible_catalog(state: AgentState, deps: AgentDeps, note: bool = False) -> Catalog:
     """The catalog the caller may know about. With no usable identity that is nothing."""
     try:
-        domains = _ctx(state).allowed_domains
+        ctx = _ctx(state)
     except AuthError:
-        domains = frozenset()
-    return deps.catalog.visible_to(domains)
+        return deps.catalog.visible_to(())
+    if note:
+        note_hidden_tables(state.get("generated_sql"), ctx, deps.catalog)
+    return deps.catalog.visible_to(ctx.allowed_domains)
 
 
 def _rows_to_passages(rows: list[dict[str, Any]]) -> list[Passage]:
@@ -363,7 +377,7 @@ def _retrieve(state: AgentState, deps: AgentDeps, node: str) -> dict[str, Any]:
     try:
         found = deps.retriever(state["query"])
     except Exception as err:  # noqa: BLE001 - a retriever outage is a refusal, not a crash
-        logger.exception("retriever.failed node=%s", node)
+        log_failure(logger, f"retriever.failed node={node}", err)
         return _refuse(node, f"Evidence retrieval failed ({type(err).__name__}).")
     # A passage with no domain cannot be entitlement-checked, so it is not shown to anyone.
     entitled = [p for p in found if p.domain is not None and p.domain in ctx.allowed_domains]
@@ -451,7 +465,7 @@ def make_sql_executor(deps: AgentDeps) -> Callable[[AgentState], dict[str, Any]]
             check_result_columns(secured_sql, rows, deps.catalog)
         except Exception as err:  # noqa: BLE001 - execution errors never leak partial data
             # Warehouse messages can name objects the caller may not know exist: log them, do not return them.
-            logger.exception("executor.failed")
+            log_failure(logger, "executor.failed", err)
             return _refuse(N_EXEC, f"Execution failed ({type(err).__name__}).")
         if not rows and state.get("route") == Route.TEXT_TO_SQL:
             return _refuse(N_EXEC, "Query returned no rows; there is no evidence to answer from.")
@@ -594,7 +608,7 @@ def build_graph(
     g.add_node(N_DIAG, make_diagnostic_reasoner(deps))
     g.add_node(N_THIN, thin_set_gate_node)
     # These two gates answer the caller, so they see only the caller's part of the catalog.
-    g.add_node(N_AST, lambda state: sql_ast_gate_node(state, catalog=_visible_catalog(state, deps)))
+    g.add_node(N_AST, lambda state: sql_ast_gate_node(state, catalog=_visible_catalog(state, deps, note=True)))
     g.add_node(N_PAYLOAD, lambda state: payload_safety_gate_node(state, catalog=_visible_catalog(state, deps)))
     g.add_node(N_AUTHZ, make_authz_gate(deps))
     g.add_node(N_SCOPE, make_scope_gate(deps))

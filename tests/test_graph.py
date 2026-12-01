@@ -57,7 +57,7 @@ def test_auth_and_graph():
     o = run("sql: SELECT * FROM SCADA.TELEMETRY_001", op); assert o["gate_status"] == "REFUSED"
     o = run("sql: SELECT value FROM SCADA.TELEMETRY_001 WHERE reading_ts > '2026-01-01'", op); assert o["gate_status"] == "REFUSED" and "payload" in o["refusal_reason"]
     o = run("What is the capital of France?", op); assert o["gate_status"] == "REFUSED" and "thin_set" in o["refusal_reason"]
-    o = run("total spend by cost center", op); assert o["gate_status"] == "REFUSED" and "not in the allowed catalog" in o["refusal_reason"]
+    o = run("total spend by cost center", op); assert o["gate_status"] == "REFUSED" and "SQL is empty" in o["refusal_reason"] and "FIN." not in o["refusal_reason"]
     o = run("total spend by cost center", fin); assert o["gate_status"] == "PASSED"
     o = run("", op); assert o["gate_status"] == "REFUSED"
     o = run("List the latest telemetry readings", None); assert o["gate_status"] == "REFUSED" and o["audit_telemetry"][0].event_type == "security"

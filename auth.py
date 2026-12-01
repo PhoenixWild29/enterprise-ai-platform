@@ -25,6 +25,7 @@ import os
 import secrets
 import threading
 import time
+import traceback
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Protocol
@@ -479,7 +480,7 @@ def authenticate_user(user_jwt: str, idp: IdentityProvider | None = None) -> Aut
         token_fingerprint=TOKEN_VAULT.put(token, upn),
     )
     logger.info(
-        "auth.user_obo.ok provider=%s principal=%s role=%s", idp.name, ctx.principal, ctx.snowflake_role
+        "auth.user_obo.ok provider=%s principal=%s role=%s", idp.name, loggable(ctx.principal), ctx.snowflake_role
     )
     return ctx
 
@@ -488,8 +489,38 @@ def loggable(value: object, limit: int = 200) -> str:
     """A caller-supplied value made safe for one line of a text log: control
     characters, line breaks and non-ASCII are escaped, and it is cut to a
     length. Without this a value containing a line break writes a forged line."""
-    text = str(value).encode("unicode_escape").decode("ascii")
+    try:
+        text = str(value)
+    except Exception:  # noqa: BLE001 - a value that cannot be printed must not hide the error being logged
+        text = f"<unprintable {type(value).__name__}>"
+    text = text.encode("unicode_escape").decode("ascii")
     return text if len(text) <= limit else text[:limit] + "..."
+
+
+def log_failure(log: logging.Logger, event: str, err: BaseException) -> None:
+    """Log a failure on one line. Error text from a warehouse or a model can
+    quote what the caller sent, so neither it nor the traceback is written raw."""
+    trace = "".join(traceback.format_exception(type(err), err, err.__traceback__))
+    log.error("%s error=%s message=%s traceback=%s", event, type(err).__name__, loggable(err, 500), loggable(trace, 6000))
+
+
+def note_hidden_tables(sql: str | None, ctx: "AuthContext", catalog: Catalog) -> None:
+    """Server-side record of a query that names a real table outside the
+    caller's domains. The caller is told only that the table is not in their
+    catalog, the same as a typo; this line is how an operator tells the two apart."""
+    try:
+        root = parse_read_only_sql(sql or "")
+        for table in root.find_all(exp.Table):
+            if _is_cte_ref(table):
+                continue
+            spec = resolve_table(table, catalog)
+            if spec is not None and spec.domain not in ctx.allowed_domains:
+                logger.warning(
+                    "authz.hidden_table principal=%s role=%s table=%s domain=%s",
+                    loggable(ctx.principal), loggable(ctx.snowflake_role), spec.fqn, spec.domain.value,
+                )
+    except Exception:  # noqa: BLE001 - a note for the log never decides or breaks a request
+        return
 
 
 def authenticate_service(
@@ -568,7 +599,7 @@ def _service_context(
     )
     logger.info(
         "auth.m2m.ok provider=%s service_account_id=%s airflow_dag_run_id=%s role=%s",
-        idp.name, ctx.service_account_id, ctx.airflow_dag_run_id, ctx.snowflake_role,
+        idp.name, loggable(ctx.service_account_id), loggable(ctx.airflow_dag_run_id), ctx.snowflake_role,
     )
     return ctx
 

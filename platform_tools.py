@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from anomaly import CUT_MARK, baseline_scan, robust_z_anomalies
-from auth import AuthContext, apply_row_level_security, authorize_sql
+from auth import AuthContext, apply_row_level_security, authorize_sql, log_failure, note_hidden_tables
 from gates import (
     GATE_PAYLOAD,
     GATE_SQL_AST,
@@ -125,8 +125,8 @@ class PlatformTools:
         only passages in this set may be released as an answer."""
         try:
             passages = self._entitled_passages(self._ledger.query)
-        except Exception:  # noqa: BLE001 - an outage releases nothing
-            logger.exception("retriever.failed")
+        except Exception as err:  # noqa: BLE001 - an outage releases nothing
+            log_failure(logger, "retriever.failed", err)
             return set()
         gate = thin_set_refusal_gate(passages, [p.score for p in passages])
         return {p.passage_id for p in passages} if gate.passed else set()
@@ -153,7 +153,7 @@ class PlatformTools:
         try:
             passages = self._entitled_passages(query)
         except Exception as err:  # noqa: BLE001 - an outage is a refusal, not a crash
-            logger.exception("retriever.failed")
+            log_failure(logger, "retriever.failed", err)
             ledger.record("search_manuals", "tool_call", f"Retrieval failed ({type(err).__name__})", GateStatus.REFUSED)
             return f"{REFUSED}: evidence retrieval is unavailable."
         gate = thin_set_refusal_gate(passages, [p.score for p in passages])
@@ -177,6 +177,7 @@ class PlatformTools:
             return f"{REFUSED}: {ledger.halted}"
         try:
             # What these two gates say goes back to the caller, so they see only the caller's tables.
+            note_hidden_tables(sql, ledger.ctx, catalog)
             visible = catalog.visible_to(ledger.ctx.allowed_domains)
             ast = sql_ast_gate(sql, visible)
             ledger.record_gate(ast)
@@ -214,7 +215,7 @@ class PlatformTools:
             rows = self._deps.executor(secured, ledger.ctx, catalog)
             check_result_columns(secured, rows, catalog)
         except Exception as err:  # noqa: BLE001 - warehouse messages stay in the server log
-            logger.exception("executor.failed")
+            log_failure(logger, "executor.failed", err)
             ledger.record("sql_executor", "tool_call", f"Execution failed ({type(err).__name__})", GateStatus.REFUSED)
             return f"{REFUSED}: execution failed ({type(err).__name__})."
 
@@ -297,7 +298,7 @@ class PlatformTools:
             shown = "\n".join(f'<passage id="{p.passage_id}">{as_data(p.text)}</passage>' for p in passages)
             shown.encode("utf-8")
         except Exception as err:  # noqa: BLE001 - a reading no detector can take in is a refusal, not a crash and not a clean result
-            logger.exception("flag_anomalies.failed")
+            log_failure(logger, "flag_anomalies.failed", err)
             ledger.record("flag_anomalies", "tool_call", f"Detection failed ({type(err).__name__})", GateStatus.REFUSED)
             return f"{REFUSED}: anomaly detection failed on these readings ({type(err).__name__}). Nothing was judged."
         ledger.anomaly_scans += len(passages)

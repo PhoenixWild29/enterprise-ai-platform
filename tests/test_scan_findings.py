@@ -13,14 +13,14 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 import main
-from auth import AuthContext, AuthError, AuthPath, authenticate_service, authorize_sql, loggable
+from auth import AuthContext, AuthError, AuthPath, authenticate_service, authorize_sql, log_failure, loggable, note_hidden_tables
 from gates import DEFAULT_CATALOG, payload_safety_gate, sql_ast_gate
-from graph import AgentDeps
+from graph import AgentDeps, _visible_catalog, build_graph, template_sql_generator
 from platform_tools import PlatformTools, RunLedger
 from schemas import DataDomain
 
 REAL_HIDDEN = "FIN.LEDGER_000"       # exists, but not for an operator
-NOT_REAL = "FIN.PAYROLL_2026"        # does not exist
+NOT_REAL = "FIN.LEDGER_999"          # does not exist; the same length, so positions in messages match
 
 
 def _operator() -> AuthContext:
@@ -63,8 +63,7 @@ def test_gates_say_the_same_thing_for_a_hidden_table_and_a_missing_one():
         a, b = sql_ast_gate(real, visible), sql_ast_gate(fake, visible)
         assert not a.passed and not b.passed
         assert [r.replace(REAL_HIDDEN, "T") for r in a.reasons] == [r.replace(NOT_REAL, "T") for r in b.reasons]
-        text = " ".join(a.reasons)
-        assert "POSTED_AT" not in text.upper().replace("P.POSTED_AT", "") and "FINANCE" not in text.upper()
+        assert "lower bound" not in " ".join(a.reasons) and "FINANCE" not in " ".join(a.reasons).upper()
         pa = payload_safety_gate({"tool_name": "snowflake_query", "arguments": {"sql": real}, "principal": "p"}, visible)
         pb = payload_safety_gate({"tool_name": "snowflake_query", "arguments": {"sql": fake}, "principal": "p"}, visible)
         assert [r.replace(REAL_HIDDEN, "T") for r in pa.reasons] == [r.replace(NOT_REAL, "T") for r in pb.reasons]
@@ -82,13 +81,14 @@ def test_authorization_says_the_same_thing_for_both():
 def test_the_agent_tool_says_the_same_thing_for_both():
     ctx = _operator()
 
-    def ask(sql: str) -> str:
-        deps = AgentDeps(question_scope="off")
+    def ask(sql: str, mode: str) -> str:
+        deps = AgentDeps(question_scope=mode)
         return PlatformTools(deps, RunLedger(query="how many rows are there", ctx=ctx, trace_id="t-1")).run_sql(sql)
 
-    for real, fake in zip(_probes(REAL_HIDDEN), _probes(NOT_REAL), strict=True):
-        assert ask(real).replace(REAL_HIDDEN, "T") == ask(fake).replace(NOT_REAL, "T")
-        assert "REFUSED" in ask(real)
+    for mode in ("off", "observe", "enforce"):
+        for real, fake in zip(_probes(REAL_HIDDEN), _probes(NOT_REAL), strict=True):
+            assert ask(real, mode).replace(REAL_HIDDEN, "T") == ask(fake, mode).replace(NOT_REAL, "T")
+            assert "REFUSED" in ask(real, mode)
 
 
 def test_the_api_says_the_same_thing_for_both():
@@ -96,11 +96,22 @@ def test_the_api_says_the_same_thing_for_both():
     token = client.post("/v1/dev/token", json={"upn": "dana.ops@contoso.com", "role": "Lakehouse.Operator"})
     assert token.status_code == 200, token.text
     headers = {"Authorization": f"Bearer {token.json()['access_token']}"}
+    import json
+
+    volatile = ("_id", "timestamp", "_nano", "_ms", "latency", "duration", "elapsed", "fingerprint")   # ids, clocks and per-request tokens differ between any two requests
+
+    def scrub(value):
+        if isinstance(value, dict):
+            return {k: scrub(v) for k, v in value.items() if not any(mark in k for mark in volatile)}
+        return [scrub(v) for v in value] if isinstance(value, list) else value
+
+    def body(sql: str, name: str) -> str:
+        out = client.post("/v1/query?include_audit=true", json={"query": f"sql: {sql}"}, headers=headers).json()
+        assert out["status"] == "REFUSED" and out["audit"]
+        return json.dumps(scrub(out), sort_keys=True).replace(name, "T")
+
     for real, fake in zip(_probes(REAL_HIDDEN), _probes(NOT_REAL), strict=True):
-        a = client.post("/v1/query", json={"query": f"sql: {real}"}, headers=headers).json()
-        b = client.post("/v1/query", json={"query": f"sql: {fake}"}, headers=headers).json()
-        assert a["status"] == b["status"] == "REFUSED"
-        assert a["refusal_reason"].replace(REAL_HIDDEN, "T") == b["refusal_reason"].replace(NOT_REAL, "T")
+        assert body(real, REAL_HIDDEN) == body(fake, NOT_REAL)
 
 
 FORGED = "x\n2026-11-30 10:00:00,000 platform.auth INFO auth.user_obo.ok provider=entra principal=ceo@contoso.com role=PLATFORM_ADMIN"
@@ -128,9 +139,107 @@ def test_a_failed_job_sign_in_writes_one_log_line(caplog):
 def test_the_job_route_refuses_identifiers_that_are_not_identifiers():
     ok = {"client_id": "sp-rollup", "client_secret": "s", "airflow_dag_id": "daily_rollup", "airflow_dag_run_id": "scheduled__2026-11-30T00:00:00+00:00", "query": "q"}
     main.JobQueryRequest(**ok)
+    main.JobQueryRequest(**(ok | {"airflow_dag_run_id": "manual__2026-11-30T00:00:00+00:00~1", "client_id": "8f0c2c9e-6b0a-4b1e-9a57-0d5f1c2b3a4d"}))
     for field in ("client_id", "airflow_dag_id", "airflow_dag_run_id"):
-        for bad in (FORGED, "a b", "a\tb", "", "x" * 201):
+        for bad in (FORGED, "a b", "a\tb", "", "x" * 251):
             with pytest.raises(ValidationError):
                 main.JobQueryRequest(**(ok | {field: bad}))
     client = TestClient(main.app)
     assert client.post("/v1/jobs/query", json=ok | {"airflow_dag_id": FORGED}).status_code == 422
+
+
+def test_a_probe_of_a_hidden_table_is_noted_in_the_server_log_only(caplog):
+    ctx = _operator()
+    caplog.set_level(logging.INFO, logger="platform.auth")
+    deps = AgentDeps(question_scope="off")
+    for sql, expected in ((_probes(REAL_HIDDEN)[0], 1), (_probes(NOT_REAL)[0], 0), ("SELECT 1 FROM", 0), ("DROP TABLE FIN.LEDGER_000", 0)):
+        caplog.clear()
+        out = PlatformTools(deps, RunLedger(query="how many", ctx=ctx, trace_id="t")).run_sql(sql)
+        noted = [r.getMessage() for r in caplog.records if r.getMessage().startswith("authz.hidden_table")]
+        assert len(noted) == expected and "FINANCE" not in out.upper()
+        if expected:
+            assert "table=FIN.LEDGER_000 domain=FINANCE" in noted[0] and "principal=dana@contoso.com" in noted[0]
+    note_hidden_tables(None, ctx, DEFAULT_CATALOG)   # never raises
+
+
+def test_with_no_identity_the_gates_see_no_tables():
+    deps = AgentDeps()
+    assert len(_visible_catalog({}, deps)) == 0
+    assert len(_visible_catalog({"auth_context": {"nonsense": True}}, deps)) == 0
+
+
+def test_the_model_is_not_coached_about_a_hidden_table():
+    from llm_agents import LLMSQLGenerator
+    from schemas import Route
+
+    ctx = _operator()
+
+    def run(table: str) -> tuple[str, list[str]]:
+        prompts: list[str] = []
+
+        def model(prompt: str) -> str:
+            prompts.append(prompt)
+            if "lower bound on POSTED_AT" in prompt:   # a model that fixes whatever it is told
+                return f"SELECT COUNT(*) AS n FROM {table} p WHERE p.posted_at >= '2026-01-01' LIMIT 1"
+            return f"SELECT COUNT(*) AS n FROM {table} p LIMIT 1"
+
+        sql = LLMSQLGenerator(model, DEFAULT_CATALOG)("count the rows please", Route.TEXT_TO_SQL, ctx.allowed_domains)
+        return sql.replace(table, "T"), [p.replace(table, "T") for p in prompts]
+
+    assert run(REAL_HIDDEN) == run(NOT_REAL)
+    assert "posted_at" not in run(REAL_HIDDEN)[0].lower()
+
+
+def test_the_stand_in_generator_writes_nothing_over_a_hidden_table():
+    from schemas import Route
+
+    ctx = _operator()
+    assert template_sql_generator("total spend by cost center", Route.TEXT_TO_SQL, ctx.allowed_domains) == ""
+    assert "FIN.LEDGER_000" in template_sql_generator("total spend by cost center", Route.TEXT_TO_SQL, frozenset(DataDomain))
+    assert "SCADA.TELEMETRY_001" in template_sql_generator("latest telemetry", Route.TEXT_TO_SQL, ctx.allowed_domains)
+    assert template_sql_generator("sql: SELECT 1", Route.TEXT_TO_SQL, ctx.allowed_domains) == "SELECT 1"
+
+
+def test_authorization_still_refuses_end_to_end_if_the_filtered_view_fails(monkeypatch):
+    """The filtered catalog now stops a hidden table first. Authorization stays as the second lock: with
+    the filter taken away, the same request must still be refused, and by the authorization gate."""
+    monkeypatch.setattr(type(DEFAULT_CATALOG), "visible_to", lambda self, domains: self)
+    ctx = _operator()
+    sql = "SELECT l.cost_center_id, SUM(l.amount) AS total_amount FROM FIN.LEDGER_000 AS l WHERE l.posted_at >= '2026-01-01' GROUP BY 1 LIMIT 10"
+    out = build_graph(AgentDeps(question_scope="off")).invoke({"query": f"sql: {sql}", "auth_context": ctx.model_dump(mode="json")})
+    assert out["gate_status"] == "REFUSED" and "authorization" in out["refusal_reason"] and out.get("execution_results", []) == []
+    assert "FINANCE" not in out["refusal_reason"].upper()
+    tool = PlatformTools(AgentDeps(question_scope="off"), RunLedger(query="q", ctx=ctx, trace_id="t")).run_sql(sql)
+    assert tool.startswith("REFUSED [authorization]")
+
+
+def test_a_failure_is_logged_on_one_line(caplog):
+    caplog.set_level(logging.ERROR, logger="x")
+    try:
+        raise ValueError(f"Could not convert string '{FORGED}' to TIMESTAMP")
+    except ValueError as err:
+        log_failure(logging.getLogger("x"), "executor.failed", err)
+    (line,) = [r.getMessage() for r in caplog.records]
+    assert "\n" not in line and line.startswith("executor.failed error=ValueError ") and caplog.records[0].exc_info is None
+
+    class Rude:
+        def __str__(self) -> str:
+            raise RuntimeError("no")
+
+    assert loggable(Rude()) == "<unprintable Rude>"
+
+
+def test_a_warehouse_error_cannot_forge_a_log_line(caplog):
+    ctx = _operator()
+    caplog.set_level(logging.ERROR)
+
+    def executor(sql, ctx, catalog):
+        raise RuntimeError(f"Conversion Error: {sql}")
+
+    sql = f"SELECT t.value FROM SCADA.TELEMETRY_001 t WHERE t.reading_ts >= '{FORGED}' LIMIT 1"
+    out = build_graph(AgentDeps(executor=executor, question_scope="off")).invoke({"query": f"sql: {sql}", "auth_context": ctx.model_dump(mode="json")})
+    tool = PlatformTools(AgentDeps(executor=executor, question_scope="off"), RunLedger(query="q", ctx=ctx, trace_id="t")).run_sql(sql)
+    assert out["gate_status"] == "REFUSED" and tool.startswith("REFUSED")
+    lines = [r.getMessage() for r in caplog.records if "executor.failed" in r.getMessage()]
+    assert len(lines) == 2 and all("\n" not in line and "\r" not in line for line in lines)
+    assert all(r.exc_info is None for r in caplog.records)

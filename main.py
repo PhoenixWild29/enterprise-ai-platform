@@ -103,7 +103,8 @@ class QueryRequest(_Request):
 
 
 # Identifiers only: these are logged and exported in traces. The same rule as agentcore_app.JobRun.
-_IDENTIFIER = r"^[A-Za-z0-9_.:+-]{1,200}$"
+# Wide enough for Airflow run ids (its default pattern allows "~" and 250 characters).
+_IDENTIFIER = r"^[A-Za-z0-9_.:+~-]{1,250}$"
 
 
 class JobQueryRequest(_Request):

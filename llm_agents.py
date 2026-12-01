@@ -172,22 +172,25 @@ class LLMSQLGenerator:
             )
         return prompt + "Reply with the SQL only, no explanation."
 
-    def _problems(self, sql: str) -> list[str]:
+    def _problems(self, sql: str, allowed_domains: frozenset[DataDomain] | None = None) -> list[str]:
         """Reasons the gates would refuse this SQL. Raises SQLSecurityError."""
         try:
-            return self._gate_reasons(sql)
+            return self._gate_reasons(sql, allowed_domains)
         except SQLSecurityError:
             raise
         except Exception as err:  # noqa: BLE001 - e.g. RecursionError on pathological SQL
             return [f"The query could not be validated ({type(err).__name__})."]
 
-    def _gate_reasons(self, sql: str) -> list[str]:
-        ast = sql_ast_gate(sql, self._catalog)
+    def _gate_reasons(self, sql: str, allowed_domains: frozenset[DataDomain] | None = None) -> list[str]:
+        # The model is coached with these reasons and its repaired query is shown to the caller,
+        # so they are worked out against the caller's part of the catalog, like the gates themselves.
+        catalog = self._catalog if allowed_domains is None else self._catalog.visible_to(allowed_domains)
+        ast = sql_ast_gate(sql, catalog)
         if not ast.passed:
             return ast.reasons
         payload = payload_safety_gate(
             {"tool_name": TOOL_SNOWFLAKE_QUERY, "arguments": {"sql": sql}, "principal": "sql-generator"},
-            self._catalog,
+            catalog,
         )
         return payload.reasons
 
@@ -200,7 +203,7 @@ class LLMSQLGenerator:
             except Exception:  # noqa: BLE001 - model outage yields no SQL; the gate refuses empty SQL
                 return ""
             try:
-                problems = self._problems(sql)
+                problems = self._problems(sql, allowed_domains)
             except SQLSecurityError:
                 return sql  # never coach the model around a security refusal
             if not problems:

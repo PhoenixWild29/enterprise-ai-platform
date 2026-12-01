@@ -351,11 +351,11 @@ GOLD_BENCHMARK: tuple[GoldCase, ...] = (
     _graph("e2e-ref-02", "Out-of-domain question", "What is the capital of France?",
            GateStatus.REFUSED, expect_reason_contains="thin_set", expect_path=["thin_set_refusal", "refusal"]),
     _graph("e2e-ref-03", "Operator denied finance data", "total spend by cost center",
-           GateStatus.REFUSED, expect_reason_contains="not in the allowed catalog", expect_path=["sql_ast_parser", "refusal"]),
+           GateStatus.REFUSED, expect_reason_contains="SQL is empty", expect_path=["sql_ast_parser", "refusal"]),
     _graph("e2e-ref-04", "No identity", "List the latest telemetry readings",
            GateStatus.REFUSED, persona="anonymous", expect_security=True, expect_path=["auth_gate", "refusal"]),
     _graph("e2e-ref-05", "Service role denied maintenance data", "list work orders",
-           GateStatus.REFUSED, persona="service", expect_reason_contains="not in the allowed catalog"),
+           GateStatus.REFUSED, persona="service", expect_reason_contains="SQL is empty"),
 )
 
 

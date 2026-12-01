@@ -47,8 +47,8 @@ class JobRun(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     # Identifiers only: these are logged and exported in traces.
-    airflow_dag_id: str = Field(pattern=r"^[A-Za-z0-9_.:+-]{1,200}$")
-    airflow_dag_run_id: str = Field(pattern=r"^[A-Za-z0-9_.:+-]{1,200}$")
+    airflow_dag_id: str = Field(pattern=r"^[A-Za-z0-9_.:+~-]{1,250}$")
+    airflow_dag_run_id: str = Field(pattern=r"^[A-Za-z0-9_.:+~-]{1,250}$")
 
 
 class Invocation(BaseModel):
