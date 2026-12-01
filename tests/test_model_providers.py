@@ -472,7 +472,7 @@ def test_the_evaluation_runs_end_to_end_on_a_plugged_in_model(scripted_provider,
         ("langgraph", "scripted:good"), ("strands", "scripted:good"), ("langgraph", "scripted:wrong"), ("strands", "scripted:wrong")]
     assert [r.score() for r in results] == [(6, 6), (6, 6), (2, 6), (2, 6)]                        # the wrong model passes only the refusals
     assert [r.model_calls for r in results] == [7, None, 7, None]                                  # counted per run, on the runtime that makes them; ref-02 costs one repair, since a table outside the caller's role now reads to the model as a table that does not exist
-    assert len(list((tmp_path / "cache").iterdir())) == 12 and results[0].cache_hits == 6          # the repeat came from the cache
+    assert len(list((tmp_path / "cache").iterdir())) == 14 and results[0].cache_hits == 7          # the repeat came from the cache
     same = {c.name: c for c in checks}["Same run, same verdict"]
     assert same.status == "not checked" and "reply cache" in same.detail                           # a replayed reply shows nothing about stability
     assert {c.name: c for c in checks}["The model answered every case"].status == "ok"
