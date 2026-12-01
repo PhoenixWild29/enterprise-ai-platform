@@ -30,7 +30,7 @@ from strands.hooks import BeforeToolCallEvent, HookProvider, HookRegistry
 from strands.models import Model
 from strands.tools.executors import SequentialToolExecutor
 
-from auth import AuthContext, AuthError, AuthPath, load_auth_context
+from auth import AuthContext, AuthError, AuthPath, load_auth_context, log_failure
 from bedrock_models import DEFAULT_MAX_TOKENS_PER_REQUEST, METER
 from gates import verbatim_citation_gate
 from graph import AgentDeps
@@ -233,7 +233,7 @@ def run_strands_query(
         if isinstance(result.structured_output, EvidenceAnswer):
             answer = result.structured_output
     except Exception as err:  # noqa: BLE001 - a failed agent run releases nothing
-        logger.exception("strands.run.failed")
+        log_failure(logger, "strands.run.failed", err)
         failure = f"[strands_agent] Agent run failed ({type(err).__name__})."
     finally:
         usage = _meter(agent, model)  # failed runs are metered too: they are often the expensive ones
@@ -284,6 +284,6 @@ def _meter(agent: Agent | None, model: Model) -> dict[str, Any]:
         cost = METER.record(ROUTE, model_id, usage["input_tokens"], usage["output_tokens"])
         usage["estimated_cost_usd"] = None if cost is None else round(cost, 6)
         return usage
-    except Exception:  # noqa: BLE001 - metering never fails a request
-        logger.exception("strands.meter.failed")
+    except Exception as err:  # noqa: BLE001 - metering never fails a request
+        log_failure(logger, "strands.meter.failed", err)
         return {}

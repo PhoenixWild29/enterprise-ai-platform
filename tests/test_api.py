@@ -48,7 +48,7 @@ def test_sql_query_includes_audit_and_rls():
 
 
 def test_refusals_return_200_with_reason():
-    for q, needle in (("sql: DROP TABLE SCADA.TELEMETRY_001", "SECURITY"), ("What is the capital of France?", "thin_set"), ("total spend by cost center", "not entitled")):
+    for q, needle in (("sql: DROP TABLE SCADA.TELEMETRY_001", "SECURITY"), ("What is the capital of France?", "thin_set"), ("total spend by cost center", "SQL is empty")):
         body = client.post("/v1/query", json={"query": q}, headers=OPERATOR).json()
         assert body["status"] == "REFUSED" and needle in body["refusal_reason"] and body["citations"] == []
 

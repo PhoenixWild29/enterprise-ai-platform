@@ -589,6 +589,9 @@ def _resolve_column(col: exp.Expression, scope: Scope) -> tuple[str, TableSpec, 
     return (owners[0][0], owners[0][1], name) if len(owners) == 1 else None
 
 
+NOT_IN_CATALOG = "is not in the allowed catalog"
+
+
 def _check_tables(root: exp.Expression, catalog: Catalog) -> tuple[list[str], list[str]]:
     violations: list[str] = []
     referenced: list[str] = []
@@ -601,7 +604,7 @@ def _check_tables(root: exp.Expression, catalog: Catalog) -> tuple[list[str], li
         elif not table.db:
             violations.append(f"Table '{fqn}' must be schema-qualified (SCHEMA.TABLE).")
         elif catalog.get(fqn) is None:
-            violations.append(f"Table '{fqn}' is not in the allowed catalog.")
+            violations.append(f"Table '{fqn}' {NOT_IN_CATALOG}.")
         elif fqn not in referenced:
             referenced.append(fqn)
     return violations, referenced

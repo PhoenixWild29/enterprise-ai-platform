@@ -9,6 +9,7 @@ import secrets
 import time
 from datetime import UTC, datetime
 from enum import StrEnum
+from collections.abc import Iterable
 from typing import Annotated, Any, Literal, Self, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -166,6 +167,21 @@ class Catalog(_Strict):
 
     def get(self, fqn: str) -> TableSpec | None:
         return self.tables.get(fqn.upper())
+
+    def visible_to(self, domains: Iterable[DataDomain]) -> Self:
+        """The catalog as a caller entitled to these data domains may know it.
+
+        Anything a gate says to a caller is worked out against this, so a table
+        outside the caller's domains reads exactly like one that does not exist.
+        Foreign keys to hidden parents are kept: they are matched by name only.
+        The result is a view for the gates, not a catalog to save: it would not pass
+        validation if a kept table points at a hidden parent.
+        """
+        allowed = frozenset(domains)
+        return type(self).model_construct(
+            database=self.database,
+            tables={fqn: spec for fqn, spec in self.tables.items() if spec.domain in allowed},
+        )
 
     def __len__(self) -> int:
         return len(self.tables)

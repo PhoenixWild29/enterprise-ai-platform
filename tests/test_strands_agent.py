@@ -156,7 +156,7 @@ def test_entitlement_applies_inside_the_tools():
     finance = "SELECT l.cost_center_id, SUM(l.amount) AS total_amount FROM FIN.LEDGER_000 AS l WHERE l.posted_at >= '2026-01-01' GROUP BY 1 LIMIT 10"
     out, model = _run([{"tool": ("find_tables", {"question": "total ledger spend by cost center"})},
                        {"tool": ("run_sql", {"sql": finance})}, _answer()])
-    assert "FIN." not in model.last_tool_result(1) and "not entitled" in model.last_tool_result(2)
+    assert "FIN." not in model.last_tool_result(1) and "not in the allowed catalog" in model.last_tool_result(2)
     assert out["gate_status"] == "REFUSED" and out["execution_results"] == []
     out, _ = _run([{"tool": ("run_sql", {"sql": finance})}, _answer(("row-1", "COST_CENTER_ID"))], ctx=_user("fay.fin@contoso.com", "Lakehouse.Finance"))
     assert out["gate_status"] == "PASSED"

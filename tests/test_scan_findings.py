@@ -1,0 +1,301 @@
+"""Regression tests for the two findings of the first Claude Security scan.
+
+F1 (CWE-209): what a gate tells a caller must not show whether a table outside
+the caller's role exists, which domain it is in, or what its time column is.
+F2 (CWE-117): a caller-supplied value must not be able to start a new line in
+the authentication log.
+"""
+
+import logging
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+
+import main
+from auth import AuthContext, AuthError, AuthPath, authenticate_service, authorize_sql, log_failure, loggable, note_hidden_tables
+from gates import DEFAULT_CATALOG, payload_safety_gate, sql_ast_gate
+from graph import AgentDeps, _visible_catalog, build_graph, template_sql_generator
+from platform_tools import PlatformTools, RunLedger
+from schemas import DataDomain
+
+REAL_HIDDEN = "FIN.LEDGER_000"       # exists, but not for an operator
+NOT_REAL = "FIN.LEDGER_999"          # does not exist; the same length, so positions in messages match
+
+
+def _operator() -> AuthContext:
+    from datetime import UTC, datetime, timedelta
+
+    return AuthContext(
+        auth_path=AuthPath.USER_OBO, principal="dana@contoso.com", object_id="o-1", snowflake_user="DANA@CONTOSO.COM",
+        snowflake_role="OPS_ANALYST", allowed_domains=frozenset({DataDomain.SCADA, DataDomain.MAINTENANCE}),
+        scopes=("Lakehouse.Operator",), expires_at=datetime.now(UTC) + timedelta(minutes=5), token_fingerprint="t",
+    )
+
+
+def _probes(table: str) -> list[str]:
+    return [
+        f"SELECT COUNT(*) AS n FROM {table} p LIMIT 1",
+        f"SELECT COUNT(*) AS n FROM {table} p WHERE p.posted_at >= '2026-01-01' LIMIT 1",
+        f"SELECT * FROM {table} p WHERE p.posted_at >= '2026-01-01' LIMIT 1",
+        f"SELECT p.amount FROM {table} p JOIN SCADA.TELEMETRY_001 t ON p.cost_center_id = t.sensor_id "
+        f"WHERE t.reading_ts >= '2026-01-01' LIMIT 1",
+    ]
+
+
+def test_the_default_catalog_still_has_the_hidden_table():
+    assert DEFAULT_CATALOG.get(REAL_HIDDEN) is not None and DEFAULT_CATALOG.get(NOT_REAL) is None
+    assert DEFAULT_CATALOG.get(REAL_HIDDEN).domain is DataDomain.FINANCE
+
+
+def test_visible_catalog_holds_only_the_callers_domains():
+    ctx = _operator()
+    visible = DEFAULT_CATALOG.visible_to(ctx.allowed_domains)
+    assert visible.get(REAL_HIDDEN) is None and visible.get("SCADA.TELEMETRY_001") is not None
+    assert {spec.domain for spec in visible.tables.values()} <= ctx.allowed_domains
+    assert len(DEFAULT_CATALOG.visible_to(())) == 0 and DEFAULT_CATALOG.get(REAL_HIDDEN) is not None
+
+
+def test_gates_say_the_same_thing_for_a_hidden_table_and_a_missing_one():
+    ctx = _operator()
+    visible = DEFAULT_CATALOG.visible_to(ctx.allowed_domains)
+    for real, fake in zip(_probes(REAL_HIDDEN), _probes(NOT_REAL), strict=True):
+        a, b = sql_ast_gate(real, visible), sql_ast_gate(fake, visible)
+        assert not a.passed and not b.passed
+        assert [r.replace(REAL_HIDDEN, "T") for r in a.reasons] == [r.replace(NOT_REAL, "T") for r in b.reasons]
+        assert "lower bound" not in " ".join(a.reasons) and "FINANCE" not in " ".join(a.reasons).upper()
+        pa = payload_safety_gate({"tool_name": "snowflake_query", "arguments": {"sql": real}, "principal": "p"}, visible)
+        pb = payload_safety_gate({"tool_name": "snowflake_query", "arguments": {"sql": fake}, "principal": "p"}, visible)
+        assert [r.replace(REAL_HIDDEN, "T") for r in pa.reasons] == [r.replace(NOT_REAL, "T") for r in pb.reasons]
+
+
+def test_authorization_says_the_same_thing_for_both():
+    ctx = _operator()
+    for real, fake in zip(_probes(REAL_HIDDEN), _probes(NOT_REAL), strict=True):
+        a, b = authorize_sql(real, ctx, DEFAULT_CATALOG), authorize_sql(fake, ctx, DEFAULT_CATALOG)
+        assert not a.passed and not b.passed
+        assert [r.replace(REAL_HIDDEN, "T") for r in a.reasons] == [r.replace(NOT_REAL, "T") for r in b.reasons]
+        assert "FINANCE" not in " ".join(a.reasons).upper() and a.details == b.details
+
+
+def test_the_agent_tool_says_the_same_thing_for_both():
+    ctx = _operator()
+
+    def ask(sql: str, mode: str) -> str:
+        deps = AgentDeps(question_scope=mode)
+        return PlatformTools(deps, RunLedger(query="how many rows are there", ctx=ctx, trace_id="t-1")).run_sql(sql)
+
+    for mode in ("off", "observe", "enforce"):
+        for real, fake in zip(_probes(REAL_HIDDEN), _probes(NOT_REAL), strict=True):
+            assert ask(real, mode).replace(REAL_HIDDEN, "T") == ask(fake, mode).replace(NOT_REAL, "T")
+            assert "REFUSED" in ask(real, mode)
+
+
+def test_the_api_says_the_same_thing_for_both():
+    client = TestClient(main.app)
+    token = client.post("/v1/dev/token", json={"upn": "dana.ops@contoso.com", "role": "Lakehouse.Operator"})
+    assert token.status_code == 200, token.text
+    headers = {"Authorization": f"Bearer {token.json()['access_token']}"}
+    import json
+
+    volatile = ("_id", "timestamp", "_nano", "_ms", "latency", "duration", "elapsed", "fingerprint")   # ids, clocks and per-request tokens differ between any two requests
+
+    def scrub(value):
+        if isinstance(value, dict):
+            return {k: scrub(v) for k, v in value.items() if not any(mark in k for mark in volatile)}
+        return [scrub(v) for v in value] if isinstance(value, list) else value
+
+    def body(sql: str, name: str) -> str:
+        out = client.post("/v1/query?include_audit=true", json={"query": f"sql: {sql}"}, headers=headers).json()
+        assert out["status"] == "REFUSED" and out["audit"]
+        return json.dumps(scrub(out), sort_keys=True).replace(name, "T")
+
+    for real, fake in zip(_probes(REAL_HIDDEN), _probes(NOT_REAL), strict=True):
+        assert body(real, REAL_HIDDEN) == body(fake, NOT_REAL)
+
+
+FORGED = "x\n2026-11-30 10:00:00,000 platform.auth INFO auth.user_obo.ok provider=entra principal=ceo@contoso.com role=PLATFORM_ADMIN"
+
+
+def test_loggable_keeps_a_value_on_one_line():
+    for raw in (FORGED, "a\rb", "a\x1b[31mb", "a b", "a\x00b", "é" * 500):
+        safe = loggable(raw)
+        assert safe.isascii() and safe.isprintable() and len(safe) <= 203
+    assert loggable("sp-rollup") == "sp-rollup" and loggable("daily_rollup:2026-11-30T00+00") == "daily_rollup:2026-11-30T00+00"
+
+
+def test_a_failed_job_sign_in_writes_one_log_line(caplog):
+    caplog.set_level(logging.WARNING, logger="platform.auth")
+    for field in ("client_id", "airflow_dag_id", "airflow_dag_run_id"):
+        caplog.clear()
+        args = {"client_id": "nobody", "client_secret": "x", "airflow_dag_id": "d", "airflow_dag_run_id": "r"} | {field: FORGED}
+        with pytest.raises(AuthError):
+            authenticate_service(**args)
+        lines = [r.getMessage() for r in caplog.records]
+        assert len(lines) == 1 and "\n" not in lines[0] and "\r" not in lines[0]
+        assert lines[0].startswith("auth.m2m.denied ")
+
+
+def test_the_job_route_refuses_identifiers_that_are_not_identifiers():
+    ok = {"client_id": "sp-rollup", "client_secret": "s", "airflow_dag_id": "daily_rollup", "airflow_dag_run_id": "scheduled__2026-11-30T00:00:00+00:00", "query": "q"}
+    main.JobQueryRequest(**ok)
+    main.JobQueryRequest(**(ok | {"airflow_dag_run_id": "manual__2026-11-30T00:00:00+00:00~1", "client_id": "8f0c2c9e-6b0a-4b1e-9a57-0d5f1c2b3a4d"}))
+    for field in ("client_id", "airflow_dag_id", "airflow_dag_run_id"):
+        for bad in (FORGED, "a b", "a\tb", "", "x" * 251):
+            with pytest.raises(ValidationError):
+                main.JobQueryRequest(**(ok | {field: bad}))
+    client = TestClient(main.app)
+    assert client.post("/v1/jobs/query", json=ok | {"airflow_dag_id": FORGED}).status_code == 422
+
+
+def test_a_probe_of_a_hidden_table_is_noted_in_the_server_log_only(caplog):
+    ctx = _operator()
+    caplog.set_level(logging.INFO, logger="platform.auth")
+    deps = AgentDeps(question_scope="off")
+    for sql, expected in ((_probes(REAL_HIDDEN)[0], 1), (_probes(NOT_REAL)[0], 0), ("SELECT 1 FROM", 0), ("DROP TABLE FIN.LEDGER_000", 1)):
+        caplog.clear()
+        out = PlatformTools(deps, RunLedger(query="how many", ctx=ctx, trace_id="t")).run_sql(sql)
+        noted = [r.getMessage() for r in caplog.records if r.getMessage().startswith("authz.hidden_table")]
+        assert len(noted) == expected and "FINANCE" not in out.upper()
+        if expected:
+            assert "table=FIN.LEDGER_000 domain=FINANCE" in noted[0] and "principal=dana@contoso.com" in noted[0]
+    note_hidden_tables(None, ctx, DEFAULT_CATALOG)   # never raises
+
+
+def test_with_no_identity_the_gates_see_no_tables():
+    deps = AgentDeps()
+    assert len(_visible_catalog({}, deps)) == 0
+    assert len(_visible_catalog({"auth_context": {"nonsense": True}}, deps)) == 0
+
+
+def test_the_model_is_not_coached_about_a_hidden_table():
+    from llm_agents import LLMSQLGenerator
+    from schemas import Route
+
+    ctx = _operator()
+
+    def run(table: str) -> tuple[str, list[str]]:
+        prompts: list[str] = []
+
+        def model(prompt: str) -> str:
+            prompts.append(prompt)
+            if "lower bound on POSTED_AT" in prompt:   # a model that fixes whatever it is told
+                return f"SELECT COUNT(*) AS n FROM {table} p WHERE p.posted_at >= '2026-01-01' LIMIT 1"
+            return f"SELECT COUNT(*) AS n FROM {table} p LIMIT 1"
+
+        sql = LLMSQLGenerator(model, DEFAULT_CATALOG)("count the rows please", Route.TEXT_TO_SQL, ctx.allowed_domains)
+        return sql.replace(table, "T"), [p.replace(table, "T") for p in prompts]
+
+    assert run(REAL_HIDDEN) == run(NOT_REAL)
+    assert "posted_at" not in run(REAL_HIDDEN)[0].lower()
+    assert len(run(REAL_HIDDEN)[1]) == 1   # and it is asked once: a table it may not read is refused, not repaired
+
+
+def test_a_model_is_not_coached_into_answering_from_another_table():
+    """On the first version of this fix the model was told the finance table was 'not in the allowed catalog',
+    switched to work orders, and the operator's spend question was answered with work-order rows."""
+    from llm_agents import LLMSQLGenerator
+
+    ctx = _operator()
+    calls: list[str] = []
+
+    def model(prompt: str) -> str:
+        calls.append(prompt)
+        if len(calls) == 1:
+            return "SELECT l.cost_center_id, SUM(l.amount) AS total_amount FROM FIN.LEDGER_000 AS l WHERE l.posted_at >= '2026-01-01' GROUP BY 1 LIMIT 10"
+        return "SELECT w.work_order_id FROM MAINT.WORK_ORDERS_000 AS w WHERE w.opened_at >= '2026-01-01' LIMIT 10"
+
+    deps = AgentDeps(sql_generator=LLMSQLGenerator(model, DEFAULT_CATALOG))
+    out = build_graph(deps).invoke({"query": "total ledger spend by cost center", "auth_context": ctx.model_dump(mode="json")})
+    assert out["gate_status"] == "REFUSED" and out.get("execution_results", []) == [] and len(calls) == 1
+
+
+def test_the_graph_notes_a_probe_whatever_else_is_wrong_with_it(caplog):
+    ctx = _operator()
+    caplog.set_level(logging.WARNING, logger="platform.auth")
+    graph = build_graph(AgentDeps(question_scope="off"))
+    shapes = (
+        "SELECT COUNT(*) AS n FROM fin.ledger_000 p LIMIT 1",
+        'SELECT COUNT(*) AS n FROM "FIN"."LEDGER_000" p LIMIT 1',
+        "SELECT p.amount FROM SCADA.TELEMETRY_001 t JOIN FIN.LEDGER_000 p ON 1 = 1 UNION ALL SELECT p.amount FROM FIN.LEDGER_000 p LIMIT 1",
+        "DROP TABLE FIN.LEDGER_000",
+        "SELECT 1; SELECT * FROM FIN.LEDGER_000",
+        "SELECT (SELECT MAX(l.amount) FROM FIN.LEDGER_000 l) AS m FROM SCADA.TELEMETRY_001 t WHERE t.reading_ts >= '2026-01-01' LIMIT 1",
+    )
+    for sql in shapes:
+        caplog.clear()
+        out = graph.invoke({"query": f"sql: {sql}", "auth_context": ctx.model_dump(mode="json")})
+        noted = [r.getMessage() for r in caplog.records if r.getMessage().startswith("authz.hidden_table")]
+        assert out["gate_status"] == "REFUSED" and len(noted) == 1 and "table=FIN.LEDGER_000" in noted[0], sql
+    caplog.clear()
+    graph.invoke({"query": "sql: SELECT COUNT(*) AS n FROM FIN.LEDGER_999 p LIMIT 1", "auth_context": ctx.model_dump(mode="json")})
+    graph.invoke({"query": "sql: WITH ledger_000 AS (SELECT 1 AS n) SELECT n FROM ledger_000", "auth_context": ctx.model_dump(mode="json")})
+    assert not [r for r in caplog.records if r.getMessage().startswith("authz.hidden_table")]
+
+
+def test_the_stand_in_generator_writes_nothing_over_a_hidden_table():
+    from schemas import Route
+
+    ctx = _operator()
+    assert template_sql_generator("total spend by cost center", Route.TEXT_TO_SQL, ctx.allowed_domains) == ""
+    assert "FIN.LEDGER_000" in template_sql_generator("total spend by cost center", Route.TEXT_TO_SQL, frozenset(DataDomain))
+    assert "SCADA.TELEMETRY_001" in template_sql_generator("latest telemetry", Route.TEXT_TO_SQL, ctx.allowed_domains)
+    assert template_sql_generator("sql: SELECT 1", Route.TEXT_TO_SQL, ctx.allowed_domains) == "SELECT 1"
+
+
+def test_authorization_still_refuses_end_to_end_if_the_filtered_view_fails(monkeypatch):
+    """The filtered catalog now stops a hidden table first. Authorization stays as the second lock: with
+    the filter taken away, the same request must still be refused, and by the authorization gate."""
+    monkeypatch.setattr(type(DEFAULT_CATALOG), "visible_to", lambda self, domains: self)
+    ctx = _operator()
+    sql = "SELECT l.cost_center_id, SUM(l.amount) AS total_amount FROM FIN.LEDGER_000 AS l WHERE l.posted_at >= '2026-01-01' GROUP BY 1 LIMIT 10"
+    out = build_graph(AgentDeps(question_scope="off")).invoke({"query": f"sql: {sql}", "auth_context": ctx.model_dump(mode="json")})
+    assert out["gate_status"] == "REFUSED" and "authorization" in out["refusal_reason"] and out.get("execution_results", []) == []
+    assert "FINANCE" not in out["refusal_reason"].upper()
+    tool = PlatformTools(AgentDeps(question_scope="off"), RunLedger(query="q", ctx=ctx, trace_id="t")).run_sql(sql)
+    assert tool.startswith("REFUSED [authorization]")
+
+
+def test_a_failure_is_logged_on_one_line(caplog):
+    caplog.set_level(logging.ERROR, logger="x")
+    try:
+        raise ValueError(f"Could not convert string '{FORGED}' to TIMESTAMP")
+    except ValueError as err:
+        log_failure(logging.getLogger("x"), "executor.failed", err)
+    (line,) = [r.getMessage() for r in caplog.records]
+    assert "\n" not in line and line.startswith("executor.failed error=ValueError ") and caplog.records[0].exc_info is None
+
+    class Rude:
+        def __str__(self) -> str:
+            raise RuntimeError("no")
+
+    assert loggable(Rude()) == "<unprintable Rude>"
+
+
+def test_a_warehouse_error_cannot_forge_a_log_line(caplog):
+    ctx = _operator()
+    caplog.set_level(logging.ERROR)
+
+    def executor(sql, ctx, catalog):
+        raise RuntimeError(f"Conversion Error: {sql}")
+
+    sql = f"SELECT t.value FROM SCADA.TELEMETRY_001 t WHERE t.reading_ts >= '{FORGED}' LIMIT 1"
+    out = build_graph(AgentDeps(executor=executor, question_scope="off")).invoke({"query": f"sql: {sql}", "auth_context": ctx.model_dump(mode="json")})
+    tool = PlatformTools(AgentDeps(executor=executor, question_scope="off"), RunLedger(query="q", ctx=ctx, trace_id="t")).run_sql(sql)
+    assert out["gate_status"] == "REFUSED" and tool.startswith("REFUSED")
+    lines = [r.getMessage() for r in caplog.records if "executor.failed" in r.getMessage()]
+    assert len(lines) == 2 and all("\n" not in line and "\r" not in line for line in lines)
+    assert all(r.exc_info is None for r in caplog.records)
+
+
+def test_noting_a_probe_costs_no_more_than_refusing_it():
+    """An error-tolerant parse took 30 seconds on 20,000 characters of this; the caller chooses the input."""
+    import time
+
+    ctx = _operator()
+    hostile = ("CASE ->" * 4000)[:20_000]
+    started = time.perf_counter()
+    note_hidden_tables(hostile, ctx, DEFAULT_CATALOG)
+    note_hidden_tables("SELECT 1 FROM FIN.LEDGER_000 WHERE ((((", ctx, DEFAULT_CATALOG)
+    out = PlatformTools(AgentDeps(question_scope="off"), RunLedger(query="q", ctx=ctx, trace_id="t")).run_sql(hostile)
+    assert time.perf_counter() - started < 2.0 and out.startswith("REFUSED")

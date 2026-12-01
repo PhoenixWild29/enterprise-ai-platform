@@ -25,11 +25,13 @@ import os
 import secrets
 import threading
 import time
+import traceback
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
+import sqlglot
 from sqlglot import exp
 
 from gates import SQL_DIALECT, _is_cte_ref, _scope_of, _table_fqn, parse_read_only_sql, resolve_table
@@ -464,7 +466,7 @@ def authenticate_user(user_jwt: str, idp: IdentityProvider | None = None) -> Aut
         role = _snowflake_role_for(claims.get("roles", []))
         token = idp.exchange_on_behalf_of(user_jwt, f"session:role:{role}")
     except AuthError as err:
-        logger.warning("auth.user_obo.denied provider=%s reason=%s", idp.name, err)
+        logger.warning("auth.user_obo.denied provider=%s reason=%s", idp.name, loggable(err))
         raise
     user_expiry = datetime.fromtimestamp(claims["exp"], UTC)
     ctx = AuthContext(
@@ -479,9 +481,59 @@ def authenticate_user(user_jwt: str, idp: IdentityProvider | None = None) -> Aut
         token_fingerprint=TOKEN_VAULT.put(token, upn),
     )
     logger.info(
-        "auth.user_obo.ok provider=%s principal=%s role=%s", idp.name, ctx.principal, ctx.snowflake_role
+        "auth.user_obo.ok provider=%s principal=%s role=%s", idp.name, loggable(ctx.principal), ctx.snowflake_role
     )
     return ctx
+
+
+def loggable(value: object, limit: int = 200) -> str:
+    """A caller-supplied value made safe for one line of a text log: control
+    characters, line breaks and non-ASCII are escaped, and it is cut to a
+    length. Without this a value containing a line break writes a forged line."""
+    try:
+        text = str(value)
+    except Exception:  # noqa: BLE001 - a value that cannot be printed must not hide the error being logged
+        text = f"<unprintable {type(value).__name__}>"
+    text = text.encode("unicode_escape").decode("ascii")
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def log_failure(log: logging.Logger, event: str, err: BaseException) -> None:
+    """Log a failure on one line. Error text from a warehouse or a model can
+    quote what the caller sent, so neither it nor the traceback is written raw."""
+    trace = "".join(traceback.format_exception(type(err), err, err.__traceback__))
+    trace = trace[-4000:]  # the innermost frames are the useful ones
+    log.error("%s error=%s message=%s traceback=%s", event, type(err).__name__, loggable(err, 500), loggable(trace, 8000))
+
+
+def note_hidden_tables(sql: str | None, ctx: "AuthContext", catalog: Catalog) -> None:
+    """Server-side record of a request that names a real table outside the
+    caller's domains. The caller is told only what they would be told for a
+    typo; this line is how an operator tells a probe from a typo.
+
+    It reads every statement, not only a permitted SELECT, so a query the gates
+    will refuse for another reason (a write, a stacked statement, a quoted name)
+    is still noted. Text that does not parse as SQL leaves no line: the parse is
+    the strict one on purpose, because the error-tolerant one takes seconds on
+    malformed input a caller can send."""
+    try:
+        seen: set[str] = set()
+        for statement in sqlglot.parse(sql or "", read=SQL_DIALECT):
+            if statement is None:
+                continue
+            for table in statement.find_all(exp.Table):
+                if _is_cte_ref(table):
+                    continue
+                spec = resolve_table(table, catalog)
+                if spec is None or spec.domain in ctx.allowed_domains or spec.fqn in seen:
+                    continue
+                seen.add(spec.fqn)
+                logger.warning(
+                    "authz.hidden_table principal=%s role=%s table=%s domain=%s",
+                    loggable(ctx.principal), loggable(ctx.snowflake_role), loggable(spec.fqn), spec.domain.value,
+                )
+    except Exception:  # noqa: BLE001 - a note for the log never decides or breaks a request
+        return
 
 
 def authenticate_service(
@@ -497,7 +549,7 @@ def authenticate_service(
     except AuthError as err:
         logger.warning(
             "auth.m2m.denied provider=%s client_id=%s airflow_dag_id=%s airflow_dag_run_id=%s reason=%s",
-            idp.name, client_id, airflow_dag_id, airflow_dag_run_id, err,
+            idp.name, loggable(client_id), loggable(airflow_dag_id), loggable(airflow_dag_run_id), loggable(err),
         )
         raise
     return _service_context(idp, sp, token, airflow_dag_id, airflow_dag_run_id)
@@ -522,7 +574,7 @@ def authenticate_service_token(
     except AuthError as err:
         logger.warning(
             "auth.m2m.denied provider=%s client_id=%s airflow_dag_id=%s airflow_dag_run_id=%s reason=%s",
-            idp.name, client_id, airflow_dag_id, airflow_dag_run_id, err,
+            idp.name, loggable(client_id), loggable(airflow_dag_id), loggable(airflow_dag_run_id), loggable(err),
         )
         raise
     ctx = _service_context(idp, sp, token, airflow_dag_id, airflow_dag_run_id)
@@ -560,7 +612,7 @@ def _service_context(
     )
     logger.info(
         "auth.m2m.ok provider=%s service_account_id=%s airflow_dag_run_id=%s role=%s",
-        idp.name, ctx.service_account_id, ctx.airflow_dag_run_id, ctx.snowflake_role,
+        idp.name, loggable(ctx.service_account_id), loggable(ctx.airflow_dag_run_id), ctx.snowflake_role,
     )
     return ctx
 
@@ -594,11 +646,14 @@ def authorize_sql(sql: str, ctx: AuthContext, catalog: Catalog) -> GateResult:
         if _is_cte_ref(table):
             continue
         spec = resolve_table(table, catalog)
-        if spec is None:
-            denied.append(f"Table '{_table_fqn(table)}' is not in the catalog.")
-        elif spec.domain not in ctx.allowed_domains:
-            denied.append(
-                f"Role {ctx.snowflake_role} is not entitled to {spec.domain.value} table '{spec.fqn}'."
+        if spec is None or spec.domain not in ctx.allowed_domains:
+            # One message for both, in the caller's own spelling: telling them apart would
+            # let a caller map the tables, domains and names their role is meant not to see.
+            written = _table_fqn(table)
+            denied.append(f"Role {ctx.snowflake_role} is not entitled to a table '{written}', or it does not exist.")
+            logger.info(
+                "authz.denied role=%s table=%s reason=%s",
+                ctx.snowflake_role, loggable(written), "unknown" if spec is None else f"domain:{spec.domain.value}",
             )
     return GateResult(
         gate=GATE_AUTHZ,
