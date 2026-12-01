@@ -102,11 +102,15 @@ class QueryRequest(_Request):
     query: str = Field(min_length=1, max_length=4_000)
 
 
+# Identifiers only: these are logged and exported in traces. The same rule as agentcore_app.JobRun.
+_IDENTIFIER = r"^[A-Za-z0-9_.:+-]{1,200}$"
+
+
 class JobQueryRequest(_Request):
-    client_id: str = Field(min_length=1)
+    client_id: str = Field(pattern=_IDENTIFIER)
     client_secret: str = Field(min_length=1)
-    airflow_dag_id: str = Field(min_length=1)
-    airflow_dag_run_id: str = Field(min_length=1)
+    airflow_dag_id: str = Field(pattern=_IDENTIFIER)
+    airflow_dag_run_id: str = Field(pattern=_IDENTIFIER)
     query: str = Field(min_length=1, max_length=4_000)
 
 

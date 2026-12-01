@@ -464,7 +464,7 @@ def authenticate_user(user_jwt: str, idp: IdentityProvider | None = None) -> Aut
         role = _snowflake_role_for(claims.get("roles", []))
         token = idp.exchange_on_behalf_of(user_jwt, f"session:role:{role}")
     except AuthError as err:
-        logger.warning("auth.user_obo.denied provider=%s reason=%s", idp.name, err)
+        logger.warning("auth.user_obo.denied provider=%s reason=%s", idp.name, loggable(err))
         raise
     user_expiry = datetime.fromtimestamp(claims["exp"], UTC)
     ctx = AuthContext(
@@ -484,6 +484,14 @@ def authenticate_user(user_jwt: str, idp: IdentityProvider | None = None) -> Aut
     return ctx
 
 
+def loggable(value: object, limit: int = 200) -> str:
+    """A caller-supplied value made safe for one line of a text log: control
+    characters, line breaks and non-ASCII are escaped, and it is cut to a
+    length. Without this a value containing a line break writes a forged line."""
+    text = str(value).encode("unicode_escape").decode("ascii")
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
 def authenticate_service(
     client_id: str, client_secret: str, airflow_dag_id: str, airflow_dag_run_id: str,
     idp: IdentityProvider | None = None,
@@ -497,7 +505,7 @@ def authenticate_service(
     except AuthError as err:
         logger.warning(
             "auth.m2m.denied provider=%s client_id=%s airflow_dag_id=%s airflow_dag_run_id=%s reason=%s",
-            idp.name, client_id, airflow_dag_id, airflow_dag_run_id, err,
+            idp.name, loggable(client_id), loggable(airflow_dag_id), loggable(airflow_dag_run_id), loggable(err),
         )
         raise
     return _service_context(idp, sp, token, airflow_dag_id, airflow_dag_run_id)
@@ -522,7 +530,7 @@ def authenticate_service_token(
     except AuthError as err:
         logger.warning(
             "auth.m2m.denied provider=%s client_id=%s airflow_dag_id=%s airflow_dag_run_id=%s reason=%s",
-            idp.name, client_id, airflow_dag_id, airflow_dag_run_id, err,
+            idp.name, loggable(client_id), loggable(airflow_dag_id), loggable(airflow_dag_run_id), loggable(err),
         )
         raise
     ctx = _service_context(idp, sp, token, airflow_dag_id, airflow_dag_run_id)
@@ -594,11 +602,14 @@ def authorize_sql(sql: str, ctx: AuthContext, catalog: Catalog) -> GateResult:
         if _is_cte_ref(table):
             continue
         spec = resolve_table(table, catalog)
-        if spec is None:
-            denied.append(f"Table '{_table_fqn(table)}' is not in the catalog.")
-        elif spec.domain not in ctx.allowed_domains:
-            denied.append(
-                f"Role {ctx.snowflake_role} is not entitled to {spec.domain.value} table '{spec.fqn}'."
+        if spec is None or spec.domain not in ctx.allowed_domains:
+            # One message for both, in the caller's own spelling: telling them apart would
+            # let a caller map the tables, domains and names their role is meant not to see.
+            written = _table_fqn(table)
+            denied.append(f"Role {ctx.snowflake_role} is not entitled to a table '{written}', or it does not exist.")
+            logger.info(
+                "authz.denied role=%s table=%s reason=%s",
+                ctx.snowflake_role, loggable(written), "unknown" if spec is None else f"domain:{spec.domain.value}",
             )
     return GateResult(
         gate=GATE_AUTHZ,

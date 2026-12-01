@@ -21,7 +21,6 @@ import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from functools import partial
 from typing import Any
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -301,6 +300,15 @@ def _passed(state: AgentState) -> bool:
 
 def _ctx(state: AgentState) -> AuthContext:
     return load_auth_context(state.get("auth_context"))
+
+
+def _visible_catalog(state: AgentState, deps: AgentDeps) -> Catalog:
+    """The catalog the caller may know about. With no usable identity that is nothing."""
+    try:
+        domains = _ctx(state).allowed_domains
+    except AuthError:
+        domains = frozenset()
+    return deps.catalog.visible_to(domains)
 
 
 def _rows_to_passages(rows: list[dict[str, Any]]) -> list[Passage]:
@@ -585,8 +593,9 @@ def build_graph(
     g.add_node(N_SQL, make_text_to_sql(deps))
     g.add_node(N_DIAG, make_diagnostic_reasoner(deps))
     g.add_node(N_THIN, thin_set_gate_node)
-    g.add_node(N_AST, partial(sql_ast_gate_node, catalog=deps.catalog))
-    g.add_node(N_PAYLOAD, partial(payload_safety_gate_node, catalog=deps.catalog))
+    # These two gates answer the caller, so they see only the caller's part of the catalog.
+    g.add_node(N_AST, lambda state: sql_ast_gate_node(state, catalog=_visible_catalog(state, deps)))
+    g.add_node(N_PAYLOAD, lambda state: payload_safety_gate_node(state, catalog=_visible_catalog(state, deps)))
     g.add_node(N_AUTHZ, make_authz_gate(deps))
     g.add_node(N_SCOPE, make_scope_gate(deps))
     g.add_node(N_EXEC, make_sql_executor(deps))

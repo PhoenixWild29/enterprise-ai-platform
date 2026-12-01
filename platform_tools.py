@@ -176,12 +176,14 @@ class PlatformTools:
         if ledger.halted:
             return f"{REFUSED}: {ledger.halted}"
         try:
-            ast = sql_ast_gate(sql, catalog)
+            # What these two gates say goes back to the caller, so they see only the caller's tables.
+            visible = catalog.visible_to(ledger.ctx.allowed_domains)
+            ast = sql_ast_gate(sql, visible)
             ledger.record_gate(ast)
             if not ast.passed:
                 return f"{REFUSED} [{GATE_SQL_AST}]: " + " ".join(ast.reasons)
             payload = payload_safety_gate(
-                {"tool_name": TOOL_SNOWFLAKE_QUERY, "arguments": {"sql": sql}, "principal": ledger.ctx.principal}, catalog
+                {"tool_name": TOOL_SNOWFLAKE_QUERY, "arguments": {"sql": sql}, "principal": ledger.ctx.principal}, visible
             )
             ledger.record_gate(payload)
             if not payload.passed:
