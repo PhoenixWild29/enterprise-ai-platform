@@ -301,7 +301,7 @@ def test_noting_a_probe_costs_no_more_than_refusing_it():
     assert time.perf_counter() - started < 2.0 and out.startswith("REFUSED")
 
 
-# ---- Second review (2026-12-02, by review agents in a working session, not the Claude Security product) ----
+# ---- Second review (2026-12-02, by one review agent in a working session, not the Claude Security product) ----
 
 def test_the_audit_trail_does_not_count_passages_the_caller_may_not_see():
     """Counts of matches in other domains told an operator which words are in finance documents."""
@@ -313,7 +313,8 @@ def test_the_audit_trail_does_not_count_passages_the_caller_may_not_see():
         out = client.post("/v1/query?include_audit=true", json={"query": question}, headers=headers).json()
         events = [e for e in out["audit"] if e.get("event_type") == "tool_call" and "passage" in e.get("message", "")]
         assert events, out
-        return [{k: v for k, v in e.items() if k in ("message", "details")} for e in events]
+        assert all("detail" in e for e in events), events
+        return [{k: v for k, v in e.items() if k in ("message", "detail")} for e in events]
 
     for word_in_a_finance_document in ("usd", "approval", "ledger posted owner"):
         assert retrieval_events(word_in_a_finance_document) == retrieval_events("banana")

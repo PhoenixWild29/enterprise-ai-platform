@@ -41,7 +41,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Install Claude Code, checked against the hash the plugin's action pins
@@ -65,11 +64,12 @@ jobs:
         run: |
           plugin="$RUNNER_TEMP/cpo/plugins/claude-security"
           mkdir -p "$RUNNER_TEMP/report"
-          python3 -IS "$plugin/scripts/sandbox.py" --sudo --out "$RUNNER_TEMP/report" . -- \
+          python3 -IS "$plugin/scripts/sandbox.py" --sudo --minutes 110 --out "$RUNNER_TEMP/report" . -- \
             claude -p "/claude-security:claude-security scan this whole repository at $EFFORT effort; I understand it may take a while and use a significant number of tokens" \
             --plugin-dir "$plugin" --permission-mode auto --model "$MODEL" > "$RUNNER_TEMP/session.txt" 2>"$RUNNER_TEMP/session.err" || echo "scan_exit=$?" >> "$GITHUB_ENV"
-          # The session's own words can describe a flaw, so only its length and last line of errors are shown.
-          echo "session output: $(wc -c < "$RUNNER_TEMP/session.txt") bytes"; tail -n 5 "$RUNNER_TEMP/session.err" | cut -c1-300
+          # The session's own words can describe a flaw, so only its size and the sandbox's own notes are shown.
+          echo "session output: $(wc -c < "$RUNNER_TEMP/session.txt") bytes"
+          grep '^sandbox:' "$RUNNER_TEMP/session.err" | tail -n 5 | cut -c1-300 || true
 
       - name: Summarise without the findings' detail
         id: report
@@ -77,14 +77,24 @@ jobs:
         run: |
           dir="$(find "$RUNNER_TEMP/report" -maxdepth 1 -type d -name 'CLAUDE-SECURITY-*' | sort | tail -n 1)"
           if [ -z "$dir" ]; then echo "No report was written (scan exit: ${scan_exit:-0})." | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; fi
-          ls "$dir"
-          report="$(find "$dir" -maxdepth 1 -name '*.md' | head -n 1)"
-          { echo "### Claude Security, headless"; grep -E '^- (Mode|Commit|Effort|Researchers|Findings|Verification status|Report written)' "$report" || true;
+          report="$dir/CLAUDE-SECURITY-RESULTS.md"
+          if [ ! -f "$report" ]; then echo "The scan left no results file (scan exit: ${scan_exit:-0})." | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; fi
+          # Only the report's own opening lines, which the plugin builds from counts and stamps: everything
+          # up to the first section heading, and only lines of the form "- Label: value".
+          { echo "### Claude Security, headless"
+            awk 'NR > 1 && /^## /{exit} {print}' "$report" | grep -E '^- (Mode|Commit|Effort|Researchers|Findings|Verification status|Report written): ' || true
             echo; echo "Details are in the repository's code scanning alerts."; } | tee -a "$GITHUB_STEP_SUMMARY"
-          sarif="$(find "$dir" -maxdepth 1 -name '*.sarif' | head -n 1)"
-          echo "sarif=$sarif" >> "$GITHUB_OUTPUT"
+          sarif="$dir/CLAUDE-SECURITY-RESULTS.sarif"
+          if [ -f "$sarif" ]; then echo "sarif=$sarif" >> "$GITHUB_OUTPUT"; fi
+          # A scan that was cut short can still leave files. Upload what there is, then fail.
+          if [ "${scan_exit:-0}" != 0 ]; then echo "The scan exited with status $scan_exit; this report may be partial." | tee -a "$GITHUB_STEP_SUMMARY"; echo "failed=1" >> "$GITHUB_OUTPUT"; fi
+          if [ ! -f "$sarif" ]; then echo "The scan left no SARIF file." | tee -a "$GITHUB_STEP_SUMMARY"; echo "failed=1" >> "$GITHUB_OUTPUT"; fi
 
       - uses: github/codeql-action/upload-sarif@v4
         if: ${{ !cancelled() && steps.report.outputs.sarif != '' }}
         with:
           sarif_file: ${{ steps.report.outputs.sarif }}
+
+      - name: Fail if the scan did not finish cleanly
+        if: ${{ !cancelled() && steps.report.outputs.failed == '1' }}
+        run: exit 1
