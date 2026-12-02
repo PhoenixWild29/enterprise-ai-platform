@@ -25,7 +25,7 @@ JOB = {
 
 
 def test_health_and_tools():
-    assert client.get("/healthz").json()["catalog_tables"] == 500
+    assert client.get("/healthz").json() == {"status": "ok"}   # no sign-in, so nothing about the configuration
     names = {t["name"] for t in client.get("/v1/tools").json()["tools"]}
     assert names == {"snowflake_query", "vector_search", "diagnostic_reason"}
 

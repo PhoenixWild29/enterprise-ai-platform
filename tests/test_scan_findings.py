@@ -299,3 +299,69 @@ def test_noting_a_probe_costs_no_more_than_refusing_it():
     note_hidden_tables("SELECT 1 FROM FIN.LEDGER_000 WHERE ((((", ctx, DEFAULT_CATALOG)
     out = PlatformTools(AgentDeps(question_scope="off"), RunLedger(query="q", ctx=ctx, trace_id="t")).run_sql(hostile)
     assert time.perf_counter() - started < 2.0 and out.startswith("REFUSED")
+
+
+# ---- Second review (2026-12-02, by one review agent in a working session, not the Claude Security product) ----
+
+def test_the_audit_trail_does_not_count_passages_the_caller_may_not_see():
+    """Counts of matches in other domains told an operator which words are in finance documents."""
+    client = TestClient(main.app)
+    token = client.post("/v1/dev/token", json={"upn": "dana.ops@contoso.com", "role": "Lakehouse.Operator"}).json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    def retrieval_events(question: str) -> list[dict]:
+        out = client.post("/v1/query?include_audit=true", json={"query": question}, headers=headers).json()
+        events = [e for e in out["audit"] if e.get("event_type") == "tool_call" and "passage" in e.get("message", "")]
+        assert events, out
+        assert all("detail" in e for e in events), events
+        return [{k: v for k, v in e.items() if k in ("message", "detail")} for e in events]
+
+    for word_in_a_finance_document in ("usd", "approval", "ledger posted owner"):
+        assert retrieval_events(word_in_a_finance_document) == retrieval_events("banana")
+        assert "dropped_by_entitlement" not in str(retrieval_events(word_in_a_finance_document))
+
+
+def test_the_stand_in_retriever_does_not_cut_before_the_entitlement_filter(monkeypatch):
+    """Cut to the best four first, and four finance passages would push every passage an operator may read out."""
+    import graph
+    from schemas import Passage
+
+    finance = [Passage(passage_id=f"fin-{n}", source="policy://x", text="pump seal vibration bearing limit", score=0.0, domain=DataDomain.FINANCE) for n in range(6)]
+    visible = Passage(passage_id="sop-1", source="sop://x", text="pump seal", score=0.0, domain=DataDomain.MAINTENANCE)
+    monkeypatch.setattr(graph, "KNOWLEDGE_BASE", [*finance, visible])
+    found = graph.keyword_retriever("pump seal vibration bearing limit")
+    assert len(found) == 7 and "sop-1" in {p.passage_id for p in found}
+    assert len(graph.keyword_retriever("pump seal", top_k=2)) == 2
+
+
+def test_parentheses_around_a_table_name_are_refused():
+    """With `FROM (T) AS x` the row-level filter named the bare table, which an outer query could alias."""
+    ctx = _operator()
+    probe = (
+        "SELECT WORK_ORDERS_001.work_order_id FROM MAINT.WORK_ORDERS_000 AS WORK_ORDERS_001 "
+        "WHERE WORK_ORDERS_001.opened_at >= '2000-01-01' AND WORK_ORDERS_001.work_order_id IN ("
+        "SELECT x.work_order_id FROM (MAINT.WORK_ORDERS_001) AS x WHERE opened_at >= '2000-01-01') LIMIT 1000"
+    )
+    for sql in (probe, "SELECT x.work_order_id FROM (MAINT.WORK_ORDERS_001) AS x WHERE x.opened_at >= '2026-01-01' LIMIT 5",
+                "SELECT x.work_order_id FROM ((MAINT.WORK_ORDERS_001)) x WHERE x.opened_at >= '2026-01-01' LIMIT 5"):
+        gate = sql_ast_gate(sql, DEFAULT_CATALOG)
+        assert not gate.passed and "parentheses around the table name" in " ".join(gate.reasons), sql
+        assert PlatformTools(AgentDeps(question_scope="off"), RunLedger(query="q", ctx=ctx, trace_id="t")).run_sql(sql).startswith("REFUSED")
+    fine = "SELECT x.work_order_id FROM (SELECT w.work_order_id FROM MAINT.WORK_ORDERS_001 AS w WHERE w.opened_at >= '2026-01-01' LIMIT 5) AS x LIMIT 5"
+    assert "parentheses around the table name" not in " ".join(sql_ast_gate(fine, DEFAULT_CATALOG).reasons)
+
+
+def test_the_health_route_says_nothing_and_the_configuration_needs_an_admin():
+    client = TestClient(main.app)
+    assert client.get("/healthz").json() == {"status": "ok"}
+    assert client.get("/v1/config").status_code in (401, 403)
+    operator = client.post("/v1/dev/token", json={"upn": "dana.ops@contoso.com", "role": "Lakehouse.Operator"}).json()["access_token"]
+    assert client.get("/v1/config", headers={"Authorization": f"Bearer {operator}"}).status_code == 403
+    admin = client.post("/v1/dev/token", json={"upn": "avery.admin@contoso.com", "role": "Lakehouse.Admin"}).json()["access_token"]
+    assert client.get("/v1/config", headers={"Authorization": f"Bearer {admin}"}).json()["catalog_tables"] == 500
+
+
+def test_a_token_whose_parts_are_not_objects_is_refused_not_a_crash():
+    client = TestClient(main.app, raise_server_exceptions=False)
+    for token in ("W10.e30.AAAA", "MQ.e30.AAAA", "IngI.e30.AAAA", "e30.W10.AAAA", "e30.MQ.AAAA"):
+        assert client.post("/v1/query", json={"query": "latest telemetry"}, headers={"Authorization": f"Bearer {token}"}).status_code == 401, token

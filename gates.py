@@ -242,6 +242,11 @@ _FORBIDDEN_ROW_SOURCES: tuple[type[exp.Expression], ...] = tuple(
 
 def _check_expression_policy(root: exp.Expression) -> None:
     """Refuse functions and row sources that are not explicitly allowed."""
+    for node in root.find_all(exp.Subquery):
+        if isinstance(node.this, exp.Table) and not node.this.args.get("joins"):  # a join in parentheses has its own refusal below
+            # `FROM (SCHEMA.T) AS x` puts the alias on the parentheses, not the table. The row-level
+            # filter then names the bare table, which an outer query can alias to something else.
+            raise SQLValidationError("Remove the parentheses around the table name.")
     for node in root.find_all(exp.Func):
         if type(node) not in _ALLOWED_FUNCTIONS:
             name = node.name if isinstance(node, exp.Anonymous) else type(node).__name__

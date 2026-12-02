@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
   pull_request:
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -33,17 +35,20 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     env:
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      # Whether there is a key, not the key: only the step that calls the model is given it.
+      HAVE_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
       JUDGE_MODEL: ${{ vars.JUDGE_MODEL }}
       AGENT_MODEL: ${{ vars.AGENT_MODEL }}
     steps:
       - uses: actions/checkout@v4
-        if: ${{ env.ANTHROPIC_API_KEY != '' && env.JUDGE_MODEL != '' && env.AGENT_MODEL != '' }}
+        if: ${{ env.HAVE_KEY == 'true' && env.JUDGE_MODEL != '' && env.AGENT_MODEL != '' }}
       - uses: actions/setup-python@v5
-        if: ${{ env.ANTHROPIC_API_KEY != '' && env.JUDGE_MODEL != '' && env.AGENT_MODEL != '' }}
+        if: ${{ env.HAVE_KEY == 'true' && env.JUDGE_MODEL != '' && env.AGENT_MODEL != '' }}
         with:
           python-version: "3.12"
-      - if: ${{ env.ANTHROPIC_API_KEY != '' && env.JUDGE_MODEL != '' && env.AGENT_MODEL != '' }}
-        run: |
-          pip install -r requirements-dev.txt anthropic
-          python eval_harness.py --tier 2 --judge llm --agents llm --json llm_eval_report.json
+      - if: ${{ env.HAVE_KEY == 'true' && env.JUDGE_MODEL != '' && env.AGENT_MODEL != '' }}
+        run: pip install -r requirements-dev.txt anthropic   # no key here: installing runs other people's code
+      - if: ${{ env.HAVE_KEY == 'true' && env.JUDGE_MODEL != '' && env.AGENT_MODEL != '' }}
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: python eval_harness.py --tier 2 --judge llm --agents llm --json llm_eval_report.json

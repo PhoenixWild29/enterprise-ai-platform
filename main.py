@@ -6,7 +6,8 @@ Endpoints
   GET  /v1/review/{thread_id}  what a reviewer is asked to approve
   POST /v1/review/{thread_id}  human-in-the-loop decision on a paused run
   GET  /v1/tools               MCP tool definitions
-  GET  /healthz                liveness and catalog size
+  GET  /healthz                liveness only
+  GET  /v1/config              configuration and catalog size (admins)
   POST /v1/dev/token           demo sign-in (simulated identity provider only)
 
 Configuration (environment):
@@ -228,8 +229,17 @@ def _run(query: str, ctx: AuthContext, include_audit: bool) -> QueryResponse:
 
 @app.get("/healthz")
 def healthz() -> dict[str, Any]:
+    """Liveness only. This route needs no sign-in, so it says nothing about the configuration."""
+    return {"status": "ok"}
+
+
+@app.get("/v1/config")
+def config_report(caller: AuthContext = Depends(current_user)) -> dict[str, Any]:
+    """How this process is configured (admins only)."""
+    if caller.snowflake_role != APP_ROLE_TO_SNOWFLAKE_ROLE[REVIEWER_ROLE]:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, f"Configuration requires the {REVIEWER_ROLE} role.")
     return {
-        "status": "ok", "env": APP_ENV, "catalog_tables": len(GRAPH_CATALOG),
+        "env": APP_ENV, "catalog_tables": len(GRAPH_CATALOG),
         "identity_provider": ACTIVE_IDP.name, "checkpoint_backend": CHECKPOINT_BACKEND,
         "agent_backend": RUNTIME.agent_backend, "warehouse_backend": RUNTIME.warehouse_backend,
         "retriever_backend": RUNTIME.retriever_backend, "catalog": RUNTIME.catalog_source,

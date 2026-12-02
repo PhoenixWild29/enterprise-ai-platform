@@ -149,6 +149,8 @@ def decode_jwt(token: str, key: bytes, audience: str, issuer: str = ISSUER) -> d
         signature = _b64url_decode(sig_b64)
     except (ValueError, json.JSONDecodeError) as err:
         raise AuthError("Malformed token.") from err
+    if not isinstance(header, dict) or not isinstance(claims, dict):
+        raise AuthError("Malformed token.")
     if header.get("alg") != "HS256":  # blocks alg=none and algorithm confusion
         raise AuthError(f"Unsupported signing algorithm: {header.get('alg')!r}.")
     expected = hmac.new(key, f"{header_b64}.{payload_b64}".encode(), hashlib.sha256).digest()
