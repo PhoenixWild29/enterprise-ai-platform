@@ -11,7 +11,7 @@ Endpoints
   POST /v1/dev/token           demo sign-in (simulated identity provider only)
 
 Configuration (environment):
-  APP_ENV              dev (default) | production
+  APP_ENV              production (default, also when unset) | dev
   IDENTITY_PROVIDER    simulated (default) | entra        see auth.py, entra.py
   CHECKPOINT_BACKEND   sqlite (default) | postgres | memory   see persistence.py
   AGENT_BACKEND, WAREHOUSE_BACKEND, RETRIEVER_BACKEND, CATALOG_PATH    see runtime.py
@@ -51,10 +51,13 @@ from schemas import AuditEvent, Citation, GateStatus, new_state
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 logger = logging.getLogger("platform.api")
 
-APP_ENV = os.environ.get("APP_ENV", "dev").strip().lower()
+# Unset means production: a process started without saying what it is must not come up with
+# the development sign-in, where anyone can ask for a token for any role.
+APP_ENV = os.environ.get("APP_ENV", "").strip().lower() or "production"
 # Fail closed: any environment name that is not explicitly a development one gets production rules.
 IS_PRODUCTION = APP_ENV not in {"dev", "development", "local", "test"}
 REVIEWER_ROLE = "Lakehouse.Admin"
+_DEV_HINT = ". For the local demo on stand-ins, set APP_ENV=dev."
 
 CHECKPOINT_BACKEND = os.environ.get("CHECKPOINT_BACKEND", "sqlite").lower()
 RUNTIME = RuntimeConfig.from_env()
@@ -68,11 +71,11 @@ if IS_PRODUCTION:
     if CHECKPOINT_BACKEND == "memory":
         problems.append("a durable CHECKPOINT_BACKEND (sqlite or postgres)")
     if problems:
-        raise RuntimeError(f"APP_ENV={APP_ENV} is treated as production and requires: " + "; ".join(problems))
+        raise RuntimeError(f"APP_ENV={APP_ENV} is treated as production and requires: " + "; ".join(problems) + _DEV_HINT)
 
 DEPS = build_agent_deps(RUNTIME)
 if IS_PRODUCTION and (problems := catalog_problems(RUNTIME, DEPS.catalog)):
-    raise RuntimeError(f"APP_ENV={APP_ENV} is treated as production and requires: " + "; ".join(problems))
+    raise RuntimeError(f"APP_ENV={APP_ENV} is treated as production and requires: " + "; ".join(problems) + _DEV_HINT)
 CHECKPOINTER = make_checkpointer(CHECKPOINT_BACKEND)
 GRAPH_CATALOG = DEPS.catalog
 GRAPH = build_graph(DEPS, checkpointer=CHECKPOINTER)

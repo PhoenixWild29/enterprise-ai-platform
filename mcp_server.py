@@ -131,7 +131,7 @@ if __name__ == "__main__":
 
     config = RuntimeConfig.from_env()
     deps = build_agent_deps(config)
-    if os.environ.get("APP_ENV", "dev").strip().lower() not in {"dev", "development", "local", "test"}:
+    if (os.environ.get("APP_ENV", "").strip().lower() or "production") not in {"dev", "development", "local", "test"}:  # unset means production
         # Fail closed: this server reads the same data as the API, so it refuses the same stand-ins.
         skip = ("AGENT_BACKEND", "MODEL_PROVIDER", "SYNTHESIS_MODE", "CHECKPOINT_BACKEND")
         problems = [p for p in config.production_problems() if not p.startswith(skip)] + catalog_problems(config, deps.catalog)

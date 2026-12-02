@@ -34,7 +34,7 @@ from telemetry import default_provider, export_run
 
 logger = logging.getLogger("platform.agentcore")
 
-APP_ENV = os.environ.get("APP_ENV", "dev").strip().lower()
+APP_ENV = os.environ.get("APP_ENV", "").strip().lower() or "production"  # unset means production, as in main.py
 IS_PRODUCTION = APP_ENV not in {"dev", "development", "local", "test"}
 
 app = BedrockAgentCoreApp()
