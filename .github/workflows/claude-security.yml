@@ -7,7 +7,7 @@
 #      this, with a monthly spend limit. The action takes no Claude subscription token. The
 #      name is its own on purpose: ci.yml and live-eval.yml read ANTHROPIC_API_KEY, and
 #      these scans should not start on a key that was put there for something else.
-#   2. a variable CLAUDE_SECURITY set to "on".
+#   2. a variable CLAUDE_SECURITY_PAID set to "on" (the earlier name, CLAUDE_SECURITY, is ignored).
 # While the variable is unset the job is skipped, and GitHub counts a skipped job as passing.
 # So do not make this job a required check while the switch is off.
 # This repository is public, so a review posted on a pull request can describe a live flaw
@@ -36,7 +36,7 @@ jobs:
     # The first line is this repository's switch. The rest is the guide's: it skips the merge
     # queue, and Dependabot's runs on branches of this repository. Skipped runs pass.
     if: >-
-      vars.CLAUDE_SECURITY == 'on'
+      vars.CLAUDE_SECURITY_PAID == 'on'
       && github.event_name != 'merge_group'
       && (github.actor != 'dependabot[bot]'
       || github.event.pull_request.head.repo.full_name != github.repository)

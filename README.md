@@ -108,7 +108,7 @@ curl -s -X POST localhost:8000/v1/query -H "authorization: Bearer $TOKEN" \
 | `RETRIEVER_BACKEND` | `keyword` (default), `vector`, `hybrid`, `snowflake` | `vector`, `hybrid`: `CORPUS_PATH` (JSONL). `snowflake`: `PASSAGES_TABLE`, `SNOWFLAKE_CONNECTION_NAME` |
 | `CATALOG_PATH` | file path | Catalog JSON from `python snowflake_backend.py export-catalog --overlay governance.json --out catalog.json` |
 | `BASELINES_PATH` | file path | Healthy baselines for `flag_anomalies`, written by a job like `fit_baselines.py`. Unset: every reading gets the z-score. Set but unreadable: the service does not start |
-| `CLAUDE_SECURITY` (repository variable, not an environment variable) | `on` | Turns on the two Claude Security workflows, together with the repository secret `CLAUDE_SECURITY_API_KEY`. Unset: both are skipped, which GitHub counts as passing |
+| `CLAUDE_SECURITY_PAID` (repository variable, not an environment variable) | `on` | Turns on the two Claude Security workflows, together with the repository secret `CLAUDE_SECURITY_API_KEY`. Unset: both are skipped, which GitHub counts as passing |
 | `QUESTION_SCOPE_MODEL` | `provider:model_id` | A model the question-scope gate also asks, after its word matching, whether the request is one to change data or about data the tables read do not hold. Unset: word matching only. An unknown provider, or one missing a package or key, stops the service from starting |
 | `QUESTION_SCOPE` | `observe` (default), `enforce`, `off` | The gate that compares a query with the question. Observe records what it would refuse and refuses nothing. Any other value stops the API from starting and the quality evaluation from running |
 | `SYNTHESIS_MODE` | `extractive` (default), `abstractive` | Extractive releases only verbatim source text. Abstractive releases model-written claims after a literal check and a verifier-model check; failures go to human review |
@@ -606,14 +606,20 @@ and pin release 0.13.1 by its full commit.
 | `claude-security.yml` | on each pull request from a branch of this repository that is not a draft (Dependabot's are skipped) | that pull request's changes | a review on the pull request, then a second one with suggested fixes; the job fails on a HIGH or CRITICAL finding | the `sonnet` alias. The guide says Sonnet 5.5 performs well on smaller pull request scans; which version the alias gives was not checked, and cost is not measured |
 | `claude-security-scan.yml` | only when started by hand | the whole repository | the job summary, and GitHub code scanning alerts when the report is verified; the job fails on a HIGH or CRITICAL finding | Opus, at low effort for the first run |
 
-**Both are switched on in this repository** as of 2026-11-30. In a copy of it they do nothing until these two settings exist,
-because they spend money and publish what they find:
+**Both are switched off in this repository** as of 2026-12-02, and the switch was renamed so that the earlier setting no longer counts.
+They ran on 2026-11-30 (one pull request review, one whole-repository scan, about 6 US dollars together). From 2026-12-01 the model's
+host refused every scan request with "Credit balance is too low" while the same key answered small requests, and the owner chose not to
+spend more on it. To scan without paying per run, use the plugin locally in Claude Code on a Claude subscription (`/plugin install
+claude-security@claude-plugins-official`, then `/claude-security`): its documentation says it needs a paid plan or API access, and the
+GitHub Action accepts no subscription token. That local run has not been done for this repository.
+
+To switch the paid workflows on, because they spend money and publish what they find:
 
 1. Create a Claude API key in the Claude Console, scoped to one workspace made for this, with a monthly spend limit: that limit is
    the only cap on what the scans can spend. The action does not take a Claude subscription token. Save it as the repository
    secret `CLAUDE_SECURITY_API_KEY`. The name is separate from the `ANTHROPIC_API_KEY` that `ci.yml` and `live-eval.yml` read, so
    a key put there for the evaluations cannot start scans, and the evaluations cannot spend from this workspace.
-2. Set the repository variable `CLAUDE_SECURITY` to `on`. With the variable on and no key, the job fails.
+2. Set the repository variable `CLAUDE_SECURITY_PAID` to `on`. With the variable on and no key, the job fails.
 
 While the variable is unset both jobs are skipped, and GitHub counts a skipped job as passing. Do not make `claude-security` a
 required check while the switch is off: every pull request would pass unscanned.
