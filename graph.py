@@ -150,8 +150,12 @@ def _tokens(text: str) -> set[str]:
     return {t for t in re.findall(r"[a-z0-9][a-z0-9\-]*", text.lower()) if t not in _STOPWORDS}
 
 
-def keyword_retriever(query: str, top_k: int = 4) -> list[Passage]:
-    """Lexical retriever: score = share of query terms found in the passage."""
+def keyword_retriever(query: str, top_k: int | None = None) -> list[Passage]:
+    """Lexical retriever: score = share of query terms found in the passage.
+
+    It returns every hit unless asked for fewer. The caller drops what the user
+    is not entitled to and then keeps the best few; cutting here first would let
+    a passage the user may not see push out one they may."""
     q = _tokens(query)
     if not q:
         return []
@@ -387,8 +391,9 @@ def _retrieve(state: AgentState, deps: AgentDeps, node: str) -> dict[str, Any]:
         "raw_passages": passages,
         "confidence_scores": [p.score for p in passages],
         "audit_telemetry": [
-            _event(node, "tool_call", f"Retrieved {len(passages)} passage(s)",
-                   retrieved=len(found), dropped_by_entitlement=len(found) - len(passages))
+            # Only what the caller may see is counted. How many passages matched in other domains
+            # would tell the caller which words appear in documents outside their role.
+            _event(node, "tool_call", f"Retrieved {len(passages)} passage(s)", retrieved=len(passages))
         ],
     }
 

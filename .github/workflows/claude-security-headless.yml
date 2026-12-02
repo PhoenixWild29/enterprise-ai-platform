@@ -1,0 +1,90 @@
+# Whole-repository security scan with the Claude Security plugin, run headless in the plugin's own
+# sandbox, as its README describes under "Running in a sandbox". Unlike the plugin's GitHub Action,
+# a headless run is billed as Agent SDK use, which promotional API credit covers (the Action's
+# requests are labelled as the GitHub Action, which that credit does not cover).
+#
+# It needs the repository secret CLAUDE_SECURITY_API_KEY and nothing else. It spends whatever
+# credit that key's workspace can draw on: about 8 minutes at low effort on Opus on this repository.
+# The sandbox is the plugin's own: the scan cannot write outside memory, reaches only the model,
+# and never sees the key.
+#
+# The full report stays out of the public log: findings go to GitHub code scanning, which only
+# people with write access can read, and the job summary carries the counts alone.
+name: Claude Security (headless, whole repository)
+
+on:
+  workflow_dispatch:   # started by hand from the Actions tab, on a branch that you choose
+    inputs:
+      effort:
+        description: "Scan effort. Higher reads more and costs more."
+        type: choice
+        default: low
+        options: [low, medium, high]
+      model:
+        description: "Model alias. Fable is the plugin's recommendation and costs several times as much."
+        type: choice
+        default: opus
+        options: [opus, sonnet, fable]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      EFFORT: ${{ inputs.effort }}
+      MODEL: ${{ inputs.model }}
+      PLUGIN_COMMIT: 0fbfda5a91f4adc311daca25acc99132f40f0b6e   # plugin release 0.13.1
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Claude Code, checked against the hash the plugin's action pins
+        run: |
+          version=2.1.326
+          sum=b6b3647d981130dc44fc670846ae97b6cde531ffb667cf9c4d17cfcafb38cb37
+          curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/claude" "https://downloads.claude.ai/claude-code-releases/$version/linux-x64/claude"
+          echo "$sum  $RUNNER_TEMP/claude" | sha256sum --check --status
+          sudo install -m 755 "$RUNNER_TEMP/claude" /usr/local/bin/claude
+
+      - name: Fetch the plugin at its pinned commit
+        run: |
+          git clone -q --filter=blob:none --no-checkout https://github.com/anthropics/claude-plugins-official "$RUNNER_TEMP/cpo"
+          git -C "$RUNNER_TEMP/cpo" sparse-checkout set plugins/claude-security
+          git -C "$RUNNER_TEMP/cpo" checkout -q "$PLUGIN_COMMIT"
+
+      - name: Scan
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.CLAUDE_SECURITY_API_KEY }}
+          DISABLE_AUTOUPDATER: "1"
+        run: |
+          plugin="$RUNNER_TEMP/cpo/plugins/claude-security"
+          mkdir -p "$RUNNER_TEMP/report"
+          python3 -IS "$plugin/scripts/sandbox.py" --sudo --out "$RUNNER_TEMP/report" . -- \
+            claude -p "/claude-security:claude-security scan this whole repository at $EFFORT effort; I understand it may take a while and use a significant number of tokens" \
+            --plugin-dir "$plugin" --permission-mode auto --model "$MODEL" > "$RUNNER_TEMP/session.txt" 2>"$RUNNER_TEMP/session.err" || echo "scan_exit=$?" >> "$GITHUB_ENV"
+          # The session's own words can describe a flaw, so only its length and last line of errors are shown.
+          echo "session output: $(wc -c < "$RUNNER_TEMP/session.txt") bytes"; tail -n 5 "$RUNNER_TEMP/session.err" | cut -c1-300
+
+      - name: Summarise without the findings' detail
+        id: report
+        if: ${{ !cancelled() }}
+        run: |
+          dir="$(find "$RUNNER_TEMP/report" -maxdepth 1 -type d -name 'CLAUDE-SECURITY-*' | sort | tail -n 1)"
+          if [ -z "$dir" ]; then echo "No report was written (scan exit: ${scan_exit:-0})." | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; fi
+          ls "$dir"
+          report="$(find "$dir" -maxdepth 1 -name '*.md' | head -n 1)"
+          { echo "### Claude Security, headless"; grep -E '^- (Mode|Commit|Effort|Researchers|Findings|Verification status|Report written)' "$report" || true;
+            echo; echo "Details are in the repository's code scanning alerts."; } | tee -a "$GITHUB_STEP_SUMMARY"
+          sarif="$(find "$dir" -maxdepth 1 -name '*.sarif' | head -n 1)"
+          echo "sarif=$sarif" >> "$GITHUB_OUTPUT"
+
+      - uses: github/codeql-action/upload-sarif@v4
+        if: ${{ !cancelled() && steps.report.outputs.sarif != '' }}
+        with:
+          sarif_file: ${{ steps.report.outputs.sarif }}

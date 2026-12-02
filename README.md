@@ -597,23 +597,31 @@ the plant. The detector results are about this simulator's faults, which were wr
 
 ## Security scanning with Claude
 
-Two workflows run Anthropic's Claude Security plugin against this repository. A team of Claude agents maps the code, hunts for
-exploitable flaws, and has each finding independently verified before it is reported. Both follow the plugin's own CI guide
-and pin release 0.13.1 by its full commit.
+Three workflows run Anthropic's Claude Security plugin against this repository. A team of Claude agents maps the code, hunts for
+exploitable flaws, and has each finding independently verified before it is reported. All pin plugin release 0.13.1 by its full
+commit. The first two follow the plugin's CI guide and use its GitHub Action; the third runs the plugin headless in its own
+sandbox, as its README describes, and is the one in use.
 
 | Workflow | When it runs | What it scans | Where the result goes | Model |
 | --- | --- | --- | --- | --- |
 | `claude-security.yml` | on each pull request from a branch of this repository that is not a draft (Dependabot's are skipped) | that pull request's changes | a review on the pull request, then a second one with suggested fixes; the job fails on a HIGH or CRITICAL finding | the `sonnet` alias. The guide says Sonnet 5.5 performs well on smaller pull request scans; which version the alias gives was not checked, and cost is not measured |
 | `claude-security-scan.yml` | only when started by hand | the whole repository | the job summary, and GitHub code scanning alerts when the report is verified; the job fails on a HIGH or CRITICAL finding | Opus, at low effort for the first run |
+| `claude-security-headless.yml` | only when started by hand | the whole repository | GitHub code scanning alerts, which only people with write access can read; the job summary carries the counts alone | Opus at low effort unless chosen otherwise |
 
-**Both are switched off in this repository** as of 2026-12-02, and the switch was renamed so that the earlier setting no longer counts.
-They ran on 2026-11-30 (one pull request review, one whole-repository scan, about 6 US dollars together). From 2026-12-01 the model's
-host refused every scan request with "Credit balance is too low" while the same key answered small requests, and the owner chose not to
-spend more on it. To scan without paying per run, use the plugin locally in Claude Code on a Claude subscription (`/plugin install
-claude-security@claude-plugins-official`, then `/claude-security`): its documentation says it needs a paid plan or API access, and the
-GitHub Action accepts no subscription token. That local run has not been done for this repository.
+**The two Action workflows are switched off in this repository** as of 2026-12-02; the headless one is the one to use.
 
-To switch the paid workflows on, because they spend money and publish what they find:
+Why: the Action's requests are labelled as the Claude Code GitHub Action, and promotional API credit does not cover that label.
+The account's purchased credit ran out during the scans of 2026-11-30 (about 6 US dollars), and from then on the model's host
+answered every Action request with "Credit balance is too low", while the same key answered ordinary requests. Tried on
+2026-12-02: the same Claude Code build, same key, one prompt. Unlabelled it answers; with `CLAUDE_CODE_ENTRYPOINT` set to
+`claude-code-github-action` it is refused. A headless run is billed as Agent SDK use, which the promotional credit lists.
+
+`claude-security-headless.yml` needs only the secret `CLAUDE_SECURITY_API_KEY`. Start it from the Actions tab and choose the
+effort and model. What it gives up against the Action: no pull request review, no suggested fixes, and no check on each push.
+What it keeps: the plugin's sandbox (the scan writes only to memory, reaches only the model and never sees the key) and
+the same verified report. Whether a later change to how requests are billed will keep it on promotional credit is not known.
+
+To switch the two Action workflows on, which needs purchased credit, because they spend money and publish what they find:
 
 1. Create a Claude API key in the Claude Console, scoped to one workspace made for this, with a monthly spend limit: that limit is
    the only cap on what the scans can spend. The action does not take a Claude subscription token. Save it as the repository
@@ -653,7 +661,8 @@ Things to know before doing that:
 | MCP server | Tools exercised through the MCP SDK in-process, including authentication. Not yet placed behind AgentCore Gateway |
 | Mail tools | Paging, throttling, cursors and refusals tested against a fake Graph service. Not yet run against Microsoft Graph or a real mailbox. The text-search syntax needs checking in a tenant, and the AgentCore Identity token provider for Graph is untested |
 | AgentCore shared memory | Request shapes validated against the service model shipped with boto3. Not yet run against AgentCore Memory. Reads use the exact-match `namespace` parameter (not the hierarchical `namespacePath`), and recall also checks each record's namespace itself |
-| Claude Security workflows | Both have run once (2026-11-30). The pull request review of a 12-line change reported nothing. The whole-repository scan, at low effort on Opus with one researcher, took 12 minutes and reported two LOW findings in `auth.py` (CWE-209 and CWE-117); both are fixed as far as the Security properties section states, with regression tests in `tests/test_scan_findings.py`; a review of the fix found the same two weaknesses in four more places, which are fixed too, and one that is left as a stated limit. One low-effort scan is not an audit: medium and high effort have not been run. A pull request from a fork has not been tried. The live model scores in this README were measured before this fix: the SQL model no longer gets a repair turn for a table that is not in the caller's catalog, which can change them in either direction, and they have not been re-run |
+| Claude Security workflows | The Action ran twice on 2026-11-30: a pull request review of a 12-line change (nothing reported) and a whole-repository scan at low effort on Opus, 12 minutes, two LOW findings in `auth.py` (CWE-209, CWE-117), both fixed with regression tests in `tests/test_scan_findings.py`; review of that fix found the same weaknesses in four more places, fixed too. The headless workflow ran once on 2026-12-02 on the fixed code, on a trial branch: low effort, Opus, one researcher, 8 minutes, no findings, report verified. One low-effort scan is not an audit: medium and high effort have not been run, and the same day a review by agents in a working session (not the plugin) found six things that scan did not, listed in the next row. The live model scores in this README were measured before these fixes and have not been re-run |
+| Agent security review, 2026-12-02 | Not the Claude Security product: one review agent read the entry points, gates, auth and workflows and tried each candidate locally. Fixed with tests: the audit trail counted passages in domains the caller cannot read, which told an operator which words are in finance documents; `FROM (TABLE) AS x` made the row-level filter name the wrong table (not shown to leak on DuckDB, which rejects the syntax; Snowflake untested); `/healthz` gave the configuration to anyone (now `/v1/config`, admins only); the simulated token decoder crashed on a non-object header; CI gave the API key to dependency installation and set no token permissions. Not fixed: with `APP_ENV` unset the service runs in development mode, where anyone can mint a token for any role; the vector, hybrid and Snowflake retrievers still cut to their best few before the entitlement filter, so a passage the caller cannot read can push out one they can; `live-eval.yml` installs Ollama with `curl | sh` |
 | Question-scope gate | Observes by default; refuses only with `QUESTION_SCOPE=enforce`. With the default, 183 graph runs and 22 scripted Strands runs behaved exactly as before it was added, apart from the added observation events (second review). Tested on both runtimes in all three modes. Scored on 120 probes written by an agent that had not seen it and never adjusted to them: 59 of 60 fair questions let through, 34 of 60 bad pairs refused. On the default catalog, which has no table descriptions, the enforcing gate refused 8 of 60 fair questions a reviewer wrote; that is not fixed, and enforcing there is not advised. It is word matching: requests to change data, and questions about data the platform does not hold, mostly get past it. Not run against real questions |
 | Question-scope gate, model check | Off unless `QUESTION_SCOPE_MODEL` names a model; follows the gate's mode. Logic tested offline with scripted replies on both runtimes: it is asked only after the word matching passes, is shown only the request and the tables read, and anything but a clear answer refuses when enforcing. Scored live with `qwen2.5-coder:7b` on 220 probes, three runs with the same result: on the blind set, word matching and the model together refused 51 of 60 bad pairs (34 without the model) and let through 57 of 60 fair questions (59 without). One small model, invented probes. Run once inside the quality evaluation, observing: it would have refused none of 28 questions answered correctly. Not run enforcing, on the Strands runtime, or against real questions |
 | Quality evaluation | The warehouse, grader, audit and report are tested: every planted wrong query must grade as wrong, and the audit is tested against planted faults in the labels, the data, the prompts and the split. One real model has been scored once: `ollama:qwen2.5-coder:7b` on the LangGraph runtime, 34 of 46, in CI on 2026-11-29. That is one small model, one run per case and one runtime, on invented questions and DuckDB, so it has not yet answered the single-agent versus supervisor question. The run showed that a request which must be refused can be answered with a safe query about something else; the question-scope gate now observes for that and refuses it only when set to enforce. Two further runs of the same model scored 35 and 33 of 46 with nothing changed in the model, so one run of each case moves by a case or two |
