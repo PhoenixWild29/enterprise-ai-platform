@@ -77,6 +77,17 @@ def test_environment_names_fail_closed():
         assert r.returncode == 0 and r.stdout.strip() == "True", (name, r.stderr)
 
 
-def test_dev_defaults_start():
-    r = _import_main(CHECKPOINT_BACKEND="memory")
+def test_development_starts_only_when_asked_for():
+    r = _import_main(APP_ENV="dev", CHECKPOINT_BACKEND="memory")
     assert r.returncode == 0 and r.stdout.strip() == "True", r.stderr
+
+
+def test_an_unset_or_empty_environment_is_production():
+    """Unset used to mean development, where anyone can ask for a token for any role."""
+    for env in ({}, {"APP_ENV": ""}, {"APP_ENV": "   "}):
+        r = _import_main(CHECKPOINT_BACKEND="memory", **env)
+        assert r.returncode != 0 and "treated as production" in r.stderr and "APP_ENV=dev" in r.stderr, (env, r.stderr[-300:])
+    code = "import os, runpy; os.environ.pop('APP_ENV', None); import agentcore_app; print(agentcore_app.IS_PRODUCTION)"
+    full = {k: v for k, v in os.environ.items() if k != "APP_ENV"}
+    r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=full, capture_output=True, text=True)
+    assert r.stdout.strip() == "True" or "treated as production" in r.stderr, r.stderr[-300:]
