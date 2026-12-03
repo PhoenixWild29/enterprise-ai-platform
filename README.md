@@ -606,7 +606,7 @@ sandbox, as its README describes, and is the one in use.
 | --- | --- | --- | --- | --- |
 | `claude-security.yml` | on each pull request from a branch of this repository that is not a draft (Dependabot's are skipped) | that pull request's changes | a review on the pull request, then a second one with suggested fixes; the job fails on a HIGH or CRITICAL finding | the `sonnet` alias. The guide says Sonnet 5.5 performs well on smaller pull request scans; which version the alias gives was not checked, and cost is not measured |
 | `claude-security-scan.yml` | only when started by hand | the whole repository | the job summary, and GitHub code scanning alerts when the report is verified; the job fails on a HIGH or CRITICAL finding | Opus, at low effort for the first run |
-| `claude-security-headless.yml` | only when started by hand | the whole repository | GitHub code scanning alerts, which only people with write access can read; the job summary carries only the report's opening lines (mode, commit, effort, counts, status) | Opus at low effort unless chosen otherwise |
+| `claude-security-headless.yml` | only when started by hand | the whole repository | GitHub code scanning alerts, which only people with write access can read; the job summary carries only the report's opening lines (mode, commit, effort, counts, status) | Sonnet at low effort with a 30-minute limit unless chosen otherwise. The summary states the run's cost |
 
 **The two Action workflows are switched off in this repository** as of 2026-12-02; the headless one is the one to use.
 
