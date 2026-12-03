@@ -21,10 +21,15 @@ on:
         default: low
         options: [low, medium, high]
       model:
-        description: "Model alias. Fable is the plugin's recommendation and costs several times as much."
+        description: "Model alias. Sonnet is the cheapest. Fable is the plugin's recommendation and costs several times as much as Opus."
         type: choice
-        default: opus
-        options: [opus, sonnet, fable]
+        default: sonnet
+        options: [sonnet, opus, fable]
+      minutes:
+        description: "Time limit for the scan. At the limit it stops and keeps the files it has."
+        type: choice
+        default: "30"
+        options: ["20", "30", "60", "110"]
 
 permissions:
   contents: read
@@ -37,6 +42,7 @@ jobs:
     env:
       EFFORT: ${{ inputs.effort }}
       MODEL: ${{ inputs.model }}
+      MINUTES: ${{ inputs.minutes }}
       PLUGIN_COMMIT: 0fbfda5a91f4adc311daca25acc99132f40f0b6e   # plugin release 0.13.1
     steps:
       - uses: actions/checkout@v5
@@ -64,11 +70,23 @@ jobs:
         run: |
           plugin="$RUNNER_TEMP/cpo/plugins/claude-security"
           mkdir -p "$RUNNER_TEMP/report"
-          python3 -IS "$plugin/scripts/sandbox.py" --sudo --minutes 110 --out "$RUNNER_TEMP/report" . -- \
+          python3 -IS "$plugin/scripts/sandbox.py" --sudo --minutes "$MINUTES" --out "$RUNNER_TEMP/report" . -- \
             claude -p "/claude-security:claude-security scan this whole repository at $EFFORT effort; I understand it may take a while and use a significant number of tokens" \
-            --plugin-dir "$plugin" --permission-mode auto --model "$MODEL" > "$RUNNER_TEMP/session.txt" 2>"$RUNNER_TEMP/session.err" || echo "scan_exit=$?" >> "$GITHUB_ENV"
-          # The session's own words can describe a flaw, so only its size and the sandbox's own notes are shown.
-          echo "session output: $(wc -c < "$RUNNER_TEMP/session.txt") bytes"
+            --plugin-dir "$plugin" --permission-mode auto --model "$MODEL" --output-format json > "$RUNNER_TEMP/session.txt" 2>"$RUNNER_TEMP/session.err" || echo "scan_exit=$?" >> "$GITHUB_ENV"
+          # The session's own words can describe a flaw, so only its cost, its length and, when it
+          # failed, the start of its error are shown, with the sandbox's own notes.
+          python3 - "$RUNNER_TEMP/session.txt" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          try:
+              record = json.load(open(sys.argv[1]))
+          except Exception as err:
+              print(f"Session record not readable ({type(err).__name__}); its cost is not known."); raise SystemExit(0)
+          cost, seconds = record.get("total_cost_usd"), (record.get("duration_ms") or 0) / 1000
+          print(f"Session cost by Claude Code's own count: {cost if cost is None else round(cost, 2)} US dollars; "
+                f"{seconds / 60:.1f} minutes; {record.get('num_turns')} turns; error: {record.get('is_error')}")
+          if record.get("is_error"):
+              print("Error: " + str(record.get("result"))[:200].replace("\n", " "))
+          PY
           grep '^sandbox:' "$RUNNER_TEMP/session.err" | tail -n 5 | cut -c1-300 || true
 
       - name: Summarise without the findings' detail
