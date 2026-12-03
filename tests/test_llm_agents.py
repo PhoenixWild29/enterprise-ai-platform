@@ -1,5 +1,6 @@
 """Model-backed agents, driven by scripted completions (no network)."""
 import json
+import re
 
 from auth import IDP, authenticate_user
 from eval_harness import JudgeInput, RubricDimension, make_llm_judge
@@ -202,7 +203,9 @@ def test_graph_sends_unsupported_model_claims_to_review_not_release():
     for mode in ("extractive", "abstractive"):
         out = run_query(ask, _operator(), build_graph(build_llm_deps(llm, synthesis_mode=mode)))
         assert out["gate_status"] == "HITL_REVIEW", mode
-        assert "185" not in (out["final_response"] or "") and "never needs" not in (out["final_response"] or "")
+        # The review ticket's id is random hex and can itself contain "185": look at the text without it.
+        said = re.sub(r"HITL-[0-9A-F]+", "", out["final_response"] or "")
+        assert "185" not in said and "never needs" not in said
 
 
 def test_graph_refuses_model_sql_that_stays_invalid():
