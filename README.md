@@ -366,6 +366,37 @@ ones, and one must-refuse case was stopped by another gate in the third. A singl
 case or two. `--repeats 2` would measure that
 and has not been run.
 
+**On Claude models (2026-12-03).** The same 46 cases, one run of each unless stated, reports under `docs/live_runs/`:
+
+| Run | Model, runtime | Gate | Overall | Must-refuse | Notes |
+| --- | --- | --- | --- | --- | --- |
+| [47124453116](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/47124453116) | Sonnet 5.5, LangGraph | word matching, observing | 38 of 46 | 0 of 6 | would have refused all 6 that got through and 0 of the 38 answered correctly |
+| [47125380241](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/47125380241) | Haiku 5.5, LangGraph | word matching, observing | 39 of 46 | 0 of 6 | would have refused all 6 that got through and 0 of the 39 answered correctly |
+| [47130605908](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/47130605908) | Opus 5.5, LangGraph | word matching, observing | 40 of 46 | 1 of 6 | would have refused 3 of the 5 that got through and 0 of 39; two must-refuse cases recorded as "model error" |
+| [47125302893](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/47125302893) | Sonnet 5.5, LangGraph | word matching, enforcing, 2 runs of each case | 43 of 46 | 5 of 6 | every case got the same verdict twice; the sixth must-refuse case is a "model error" |
+| [47125363147](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/47125363147) | Sonnet 5.5, LangGraph | word matching and Sonnet 5.5 as the model check, enforcing | 42 of 46 | 5 of 6 | the model check refused one answerable question for giving no clear answer; one "model error" |
+| [47125335585](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/47125335585) | Sonnet 5.5, Strands | word matching, observing | 44 of 46 | 6 of 6 | the first live run of the Strands runtime |
+
+What these show, and what they do not:
+
+- Each Claude model answers 38 or 39 of the 40 answerable questions. The 7B model answered 28 to 31.
+- On the LangGraph runtime with the gate only observing, a stronger model is worse at the must-refuse cases, not better: it
+  writes a safe query about something else, often with a comment saying the thing asked for does not exist, and the syntax and
+  authorization gates pass it. The question-scope gate is what stops those. Enforcing it took Sonnet from 0 of 6 to 5 of 6
+  with no answerable question lost to it.
+- Four runs have one or two must-refuse cases recorded as "model error" with no query. The harness counts those as cases with no
+  reply and marks the run's score as not usable. They recur on the same cases (`ref-03`, `ref-05`) with one job running at a time,
+  so they are not from load. The likely cause is the model declining to write a query at all, which would be a correct refusal
+  scored as an error; that has not been confirmed from the provider's reply.
+- `t1-11`, an answerable question, was refused after its query ran in all four Sonnet and Opus LangGraph runs. That looks like
+  a fault in the platform, not in the model, and has not been looked into.
+- On the Strands runtime the model refused all six on its own. That is one run.
+- Probe sets, Sonnet 5.5 as the model check: on the blind set B it let through 59 of 60 fair questions and refused 56 of 60 bad
+  pairs (58 of 60 and 58 of 60 with word matching as well). The 7B model's figures were 57 and 51. It gave no clear answer
+  on 10 of 120 probes, which count as refusals.
+- Still invented questions and data, DuckDB and not Snowflake, and one run of each case except where stated. The cost of these
+  runs was not measured.
+
 **A model that reads the request.** The two weak rows above need the request to be understood, so the gate can also ask a model.
 Set `QUESTION_SCOPE_MODEL` to a `provider:model_id` and, after the word matching has passed, the model is asked two yes-or-no
 questions: does the person want data changed, and is the request about something the tables this query reads hold. It is shown
