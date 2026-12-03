@@ -8,6 +8,8 @@
 # those of a small model. To score a hosted model, give its name as provider:model_id
 # and set what it needs as repository secrets (ANTHROPIC_API_KEY, OPENAI_API_KEY,
 # MODEL_API_KEY) or variables (MODEL_BASE_URL, MODEL_EXTRA_BODY).
+# With no ANTHROPIC_API_KEY secret, an anthropic: model uses CLAUDE_SECURITY_API_KEY, so its cost
+# falls in that key's workspace and under that workspace's spend limit.
 name: live-eval
 on:
   workflow_dispatch:
@@ -92,7 +94,7 @@ jobs:
 
       - name: One request, before spending an hour
         env:   # keys go only to the steps that call the model, not to the installers
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY || secrets.CLAUDE_SECURITY_API_KEY }}   # the scan's key stands in when there is no other
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
         run: |
@@ -108,7 +110,7 @@ jobs:
       - name: Quality evaluation
         id: eval
         env:   # keys go only to the steps that call the model, not to the installers
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY || secrets.CLAUDE_SECURITY_API_KEY }}   # the scan's key stands in when there is no other
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
         run: |
