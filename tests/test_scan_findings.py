@@ -365,3 +365,154 @@ def test_a_token_whose_parts_are_not_objects_is_refused_not_a_crash():
     client = TestClient(main.app, raise_server_exceptions=False)
     for token in ("W10.e30.AAAA", "MQ.e30.AAAA", "IngI.e30.AAAA", "e30.W10.AAAA", "e30.MQ.AAAA"):
         assert client.post("/v1/query", json={"query": "latest telemetry"}, headers={"Authorization": f"Bearer {token}"}).status_code == 401, token
+
+
+# ---- Medium-effort Claude Security scan, 2026-12-03 (five findings) ----
+
+def test_two_tables_under_one_name_are_refused():
+    """A table that shares its alias with another was skipped by the row-level filter and the time-bound check."""
+    from auth import apply_row_level_security
+
+    ctx = _operator()
+    probes = (
+        "SELECT a.work_order_id FROM MAINT.WORK_ORDERS_000 AS a JOIN MAINT.EQUIPMENT AS a ON a.equipment_id = a.equipment_id WHERE a.opened_at >= '2026-01-01' LIMIT 5",
+        "SELECT EQUIPMENT.equipment_id FROM MAINT.WORK_ORDERS_000 AS EQUIPMENT JOIN MAINT.EQUIPMENT ON EQUIPMENT.equipment_id = EQUIPMENT.equipment_id WHERE EQUIPMENT.opened_at >= '2026-01-01' LIMIT 5",
+        "SELECT a.work_order_id FROM MAINT.WORK_ORDERS_000 AS a, MAINT.WORK_ORDERS_001 AS a WHERE a.opened_at >= '2026-01-01' LIMIT 5",
+        "SELECT a.work_order_id FROM MAINT.WORK_ORDERS_000 AS a JOIN (SELECT e.equipment_id FROM MAINT.EQUIPMENT AS e LIMIT 5) AS a ON a.equipment_id = a.equipment_id WHERE a.opened_at >= '2026-01-01' LIMIT 5",
+    )
+    for sql in probes:
+        gate = sql_ast_gate(sql, DEFAULT_CATALOG)
+        assert not gate.passed and "both called" in " ".join(gate.reasons), (sql, gate.reasons)
+        with pytest.raises(Exception):
+            apply_row_level_security(sql, ctx, DEFAULT_CATALOG)
+    fine = ("SELECT w.work_order_id FROM MAINT.WORK_ORDERS_000 AS w JOIN MAINT.EQUIPMENT AS e ON w.equipment_id = e.equipment_id "
+            "WHERE w.opened_at >= '2026-01-01' AND w.work_order_id IN (SELECT w.work_order_id FROM MAINT.WORK_ORDERS_001 AS w WHERE w.opened_at >= '2026-01-01') LIMIT 5")
+    assert "both called" not in " ".join(sql_ast_gate(fine, DEFAULT_CATALOG).reasons)   # the same name in a nested query is its own scope
+
+
+def test_a_failed_sign_in_gets_one_answer():
+    """The 401 body used to carry the reason: the expected audience, the provider's error code, whether a client id is registered."""
+    client = TestClient(main.app, raise_server_exceptions=False)
+    bodies = set()
+    for token in ("W10.e30.AAAA", "not-a-token", "e30.e30.AAAA", ""):
+        r = client.post("/v1/query", json={"query": "latest telemetry"}, headers={"Authorization": f"Bearer {token}"} if token else {})
+        if r.status_code == 401:
+            bodies.add(r.json()["detail"])
+    job = {"client_secret": "wrong", "airflow_dag_id": "hourly_anomaly_scan", "airflow_dag_run_id": "r1", "query": "q"}
+    for client_id in ("sp-telemetry-rollup", "sp-nobody"):
+        r = client.post("/v1/jobs/query", json=job | {"client_id": client_id})
+        assert r.status_code == 401
+        bodies.add(r.json()["detail"])
+    assert bodies == {"Authentication failed."}, bodies
+
+
+def test_a_job_is_checked_locally_before_the_identity_provider_is_asked():
+    calls = []
+
+    class Provider:
+        name = "spy"
+
+        def service_principal(self, client_id):
+            return None
+
+        def acquire_service_token(self, client_id, client_secret):
+            calls.append(client_id)
+            raise AssertionError("the provider must not be asked about an unregistered client")
+
+    with pytest.raises(AuthError):
+        authenticate_service("sp-nobody", "x", "d", "r", idp=Provider())
+    assert calls == []
+    with pytest.raises(ValidationError):
+        main.JobQueryRequest(client_id="sp", client_secret="x" * 513, airflow_dag_id="d", airflow_dag_run_id="r", query="q")
+
+
+def test_tools_refuse_oversized_input_before_doing_any_work(monkeypatch):
+    import platform_tools
+
+    ctx = _operator()
+    monkeypatch.setattr(platform_tools, "note_hidden_tables", lambda *a, **k: (_ for _ in ()).throw(AssertionError("parsed an oversized query")))
+    tools = PlatformTools(AgentDeps(question_scope="off"), RunLedger(query="q", ctx=ctx, trace_id="t"))
+    assert tools.run_sql("SELECT 1 " + "-- x\n" * 5000).startswith("REFUSED") and "longer than 20000" in tools.run_sql("x" * 20_001)
+    assert tools.find_tables("a " * 2001).startswith("REFUSED") and tools.search_manuals("a " * 2001).startswith("REFUSED")
+    monkeypatch.undo()
+    assert not PlatformTools(AgentDeps(question_scope="off"), RunLedger(query="q", ctx=ctx, trace_id="t")).find_tables("pump telemetry").startswith("REFUSED")
+
+
+def test_runs_held_for_review_are_capped_per_caller_and_in_total(monkeypatch):
+    monkeypatch.setattr(main, "_HOLDS", {})
+    monkeypatch.setattr(main, "MAX_HOLDS_PER_PRINCIPAL", 2)
+    monkeypatch.setattr(main, "MAX_HOLDS_TOTAL", 3)
+    assert main._hold("t1", "a") and main._hold("t2", "a") and not main._hold("t3", "a")
+    assert main._hold("t4", "b") and not main._hold("t5", "c")          # the store's own limit
+    main._release("t1")
+    assert main._hold("t6", "a") and set(main._HOLDS) == {"t2", "t4", "t6"}
+
+
+def test_a_held_run_past_the_cap_is_refused_and_nothing_is_kept(monkeypatch):
+    forgotten = []
+    monkeypatch.setattr(main, "_HOLDS", {})
+    monkeypatch.setattr(main, "MAX_HOLDS_PER_PRINCIPAL", 0)
+    monkeypatch.setattr(main, "forget_thread", lambda checkpointer, thread_id: forgotten.append(thread_id))
+
+    class Paused:
+        def invoke(self, state, config=None):
+            return {"__interrupt__": [object()], "gate_status": "HITL_REVIEW"}
+
+    monkeypatch.setattr(main, "GRAPH", Paused())
+    client = TestClient(main.app)
+    token = client.post("/v1/dev/token", json={"upn": "dana.ops@contoso.com", "role": "Lakehouse.Operator"}).json()["access_token"]
+    r = client.post("/v1/query", json={"query": "anything"}, headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 429 and "Nothing was kept" in r.json()["detail"] and len(forgotten) == 1 and main._HOLDS == {}
+
+
+def test_start_up_counts_held_runs_in_a_store_on_disk_without_hanging(tmp_path):
+    """The SQLite saver holds its lock while it lists; reading a run's state inside that loop never returned,
+    so the API hung at start-up as soon as one run was waiting for review."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(main.__file__).resolve().parent
+    env = {**os.environ, "APP_ENV": "test", "CHECKPOINT_BACKEND": "sqlite", "CHECKPOINT_SQLITE_PATH": str(tmp_path / "cp.sqlite")}
+    hold = (
+        "import main\n"
+        "from fastapi.testclient import TestClient\n"
+        "from graph import AgentDeps, build_graph\n"
+        "from schemas import Citation\n"
+        "def invented(query, passages):\n"
+        "    return 'Pump is fine.', [Citation(passage_id=passages[0].passage_id, snippet='this snippet was invented, it is not in the source')]\n"
+        "main.GRAPH = build_graph(AgentDeps(synthesizer=invented), checkpointer=main.CHECKPOINTER)\n"
+        "c = TestClient(main.app)\n"
+        "for name in ('Dana.Ops@contoso.com', 'dana.ops@contoso.com', 'lee.ops@contoso.com'):\n"
+        "    t = c.post('/v1/dev/token', json={'upn': name, 'role': 'Lakehouse.Operator'}).json()['access_token']\n"
+        "    r = c.post('/v1/query', json={'query': 'What is the bearing temperature alarm limit for pump P-101?'}, headers={'Authorization': 'Bearer ' + t})\n"
+        "    assert r.json()['status'] == 'HITL_REVIEW', r.text\n"
+        "print(len(main._HOLDS))\n"
+    )
+    first = subprocess.run([sys.executable, "-c", hold], cwd=root, env=env, capture_output=True, text=True, timeout=120)
+    assert first.returncode == 0 and first.stdout.strip().endswith("3"), first.stderr[-600:]
+    boot = "import main; print(sorted(main._HOLDS.values()))"
+    second = subprocess.run([sys.executable, "-c", boot], cwd=root, env=env, capture_output=True, text=True, timeout=60)
+    assert second.returncode == 0, second.stderr[-600:]
+    assert second.stdout.strip().endswith("['dana.ops@contoso.com', 'dana.ops@contoso.com', 'lee.ops@contoso.com']"), second.stdout
+
+
+def test_a_review_decision_frees_the_callers_slot(monkeypatch):
+    monkeypatch.setattr(main, "_HOLDS", {"t-held": "dana.ops@contoso.com"})
+    monkeypatch.setattr(main, "forget_thread", lambda checkpointer, thread_id: (_ for _ in ()).throw(RuntimeError("store is down")))
+
+    class Decided:
+        def get_state(self, config):
+            class Snapshot:
+                next, tasks, values = ("review",), [type("T", (), {"interrupts": [1]})()], {"principal": "dana.ops@contoso.com"}
+            return Snapshot()
+
+        def invoke(self, command, config=None):
+            return {"gate_status": "REFUSED", "refusal_reason": "rejected"}
+
+    monkeypatch.setattr(main, "GRAPH", Decided())
+    client = TestClient(main.app, raise_server_exceptions=False)
+    admin = client.post("/v1/dev/token", json={"upn": "avery.admin@contoso.com", "role": "Lakehouse.Admin"}).json()["access_token"]
+    client.post("/v1/review/t-held", json={"approved": False}, headers={"Authorization": f"Bearer {admin}"})
+    assert main._HOLDS == {}   # freed even though dropping the stored state failed

@@ -75,6 +75,11 @@ _RESERVED_EVIDENCE_ID = re.compile(r"^(?:row-\d+|anomaly-scan-\d+)$")
 REFUSED = "REFUSED"
 
 
+# The same limits as the HTTP API and the payload gate, applied before any tool does work with the text.
+MAX_SQL_CHARS = 20_000
+MAX_TEXT_CHARS = 4_000
+
+
 @dataclass
 class RunLedger:
     """Everything one request retrieved, ran and decided. The final answer
@@ -136,6 +141,8 @@ class PlatformTools:
     def find_tables(self, question: str) -> str:
         """Tables relevant to a question that the caller is entitled to query."""
         ledger = self._ledger
+        if len(question) > MAX_TEXT_CHARS:
+            return f"{REFUSED}: the question is longer than {MAX_TEXT_CHARS} characters."
         tables = select_schema_context(question, self._deps.catalog, allowed_domains=ledger.ctx.allowed_domains)
         ledger.record("find_tables", "tool_call", f"{len(tables)} table(s) offered", tables=[t.fqn for t in tables])
         if not tables:
@@ -148,6 +155,8 @@ class PlatformTools:
         """Retrieve passages from manuals and procedures. Returns nothing
         usable unless the evidence clears the thin-set gate."""
         ledger = self._ledger
+        if len(query) > MAX_TEXT_CHARS:
+            return f"{REFUSED}: the search text is longer than {MAX_TEXT_CHARS} characters."
         if ledger.halted:
             return f"{REFUSED}: {ledger.halted}"
         try:
@@ -168,6 +177,8 @@ class PlatformTools:
 
     def run_sql(self, sql: str) -> str:
         """Run one read-only SELECT through every SQL gate, as the caller."""
+        if len(sql) > MAX_SQL_CHARS:  # before anything parses it: parsing is the expensive part
+            return f"{REFUSED}: the query is longer than {MAX_SQL_CHARS} characters."
         with self._lock:
             return self._run_sql(sql)
 
