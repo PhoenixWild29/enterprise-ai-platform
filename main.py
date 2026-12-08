@@ -175,6 +175,7 @@ def _unauthorized(err: AuthError) -> HTTPException:
 def current_user(creds: HTTPAuthorizationCredentials | None = Depends(bearer)) -> AuthContext:
     """Validate the caller's JWT and run the OBO exchange."""
     if creds is None:
+        logger.warning("auth.user_obo.denied reason=no bearer token")
         raise _unauthorized(AuthError("Missing bearer token."))
     try:
         return authenticate_user(creds.credentials)
@@ -224,21 +225,20 @@ _HOLDS_GUARD = threading.Lock()
 def _load_holds() -> None:
     """Count the runs already waiting in a store that outlives the process."""
     try:
-        seen: set[str] = set()
-        for item in CHECKPOINTER.list(None):
-            thread_id = item.config.get("configurable", {}).get("thread_id")
-            if not thread_id or thread_id in seen:
-                continue
-            seen.add(thread_id)
+        # Read the whole listing first. The SQLite and Postgres savers hold their lock while they
+        # list, and reading a run's state takes the same lock: doing both at once never returns.
+        thread_ids = {item.config.get("configurable", {}).get("thread_id") for item in list(CHECKPOINTER.list(None))}
+        for thread_id in sorted(t for t in thread_ids if t):
             snapshot = GRAPH.get_state(_config(thread_id))
             if snapshot.next and any(task.interrupts for task in snapshot.tasks):
-                _HOLDS[thread_id] = str(snapshot.values.get("principal") or "")
+                _HOLDS[thread_id] = str(snapshot.values.get("principal") or "").casefold()
     except Exception as err:  # noqa: BLE001 - a store that cannot be listed starts the count at zero
         logger.warning("holds.load_failed error=%s", type(err).__name__)
 
 
 def _hold(thread_id: str, principal: str) -> bool:
     """Record a run held for review, unless this caller or the store has too many."""
+    principal = principal.casefold()   # one person is one caller however their name is cased
     with _HOLDS_GUARD:
         mine = sum(1 for owner in _HOLDS.values() if owner == principal)
         if mine >= MAX_HOLDS_PER_PRINCIPAL or len(_HOLDS) >= MAX_HOLDS_TOTAL:
@@ -270,6 +270,7 @@ def _run(query: str, ctx: AuthContext, include_audit: bool) -> QueryResponse:
     if paused and not _hold(thread_id, ctx.principal):
         forget_thread(CHECKPOINTER, thread_id)
         logger.warning("query.hold_refused thread_id=%s principal=%s", thread_id, loggable(ctx.principal))
+        export_run(out, default_provider(), usage=budget.summary())   # the run happened: it still leaves its trace
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS,
             "This answer needs human review and too many answers are already waiting for it. Nothing was kept.",
@@ -408,8 +409,8 @@ def review(
                 paused = bool(out.get("__interrupt__"))
             finally:
                 if not paused:
-                    forget_thread(CHECKPOINTER, thread_id)
                     _release(thread_id)
+                    forget_thread(CHECKPOINTER, thread_id)
     logger.info(
         "review.done thread_id=%s reviewer=%s approved=%s status=%s",
         thread_id, reviewer.principal, body.approved, out.get("gate_status"),

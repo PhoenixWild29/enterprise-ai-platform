@@ -403,7 +403,7 @@ def test_a_failed_sign_in_gets_one_answer():
         r = client.post("/v1/jobs/query", json=job | {"client_id": client_id})
         assert r.status_code == 401
         bodies.add(r.json()["detail"])
-    assert bodies <= {"Authentication failed.", "Missing bearer token."} and "Authentication failed." in bodies, bodies
+    assert bodies == {"Authentication failed."}, bodies
 
 
 def test_a_job_is_checked_locally_before_the_identity_provider_is_asked():
@@ -463,3 +463,56 @@ def test_a_held_run_past_the_cap_is_refused_and_nothing_is_kept(monkeypatch):
     token = client.post("/v1/dev/token", json={"upn": "dana.ops@contoso.com", "role": "Lakehouse.Operator"}).json()["access_token"]
     r = client.post("/v1/query", json={"query": "anything"}, headers={"Authorization": f"Bearer {token}"})
     assert r.status_code == 429 and "Nothing was kept" in r.json()["detail"] and len(forgotten) == 1 and main._HOLDS == {}
+
+
+def test_start_up_counts_held_runs_in_a_store_on_disk_without_hanging(tmp_path):
+    """The SQLite saver holds its lock while it lists; reading a run's state inside that loop never returned,
+    so the API hung at start-up as soon as one run was waiting for review."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(main.__file__).resolve().parent
+    env = {**os.environ, "APP_ENV": "test", "CHECKPOINT_BACKEND": "sqlite", "CHECKPOINT_SQLITE_PATH": str(tmp_path / "cp.sqlite")}
+    hold = (
+        "import main\n"
+        "from fastapi.testclient import TestClient\n"
+        "from graph import AgentDeps, build_graph\n"
+        "from schemas import Citation\n"
+        "def invented(query, passages):\n"
+        "    return 'Pump is fine.', [Citation(passage_id=passages[0].passage_id, snippet='this snippet was invented, it is not in the source')]\n"
+        "main.GRAPH = build_graph(AgentDeps(synthesizer=invented), checkpointer=main.CHECKPOINTER)\n"
+        "c = TestClient(main.app)\n"
+        "for name in ('Dana.Ops@contoso.com', 'dana.ops@contoso.com', 'lee.ops@contoso.com'):\n"
+        "    t = c.post('/v1/dev/token', json={'upn': name, 'role': 'Lakehouse.Operator'}).json()['access_token']\n"
+        "    r = c.post('/v1/query', json={'query': 'What is the bearing temperature alarm limit for pump P-101?'}, headers={'Authorization': 'Bearer ' + t})\n"
+        "    assert r.json()['status'] == 'HITL_REVIEW', r.text\n"
+        "print(len(main._HOLDS))\n"
+    )
+    first = subprocess.run([sys.executable, "-c", hold], cwd=root, env=env, capture_output=True, text=True, timeout=120)
+    assert first.returncode == 0 and first.stdout.strip().endswith("3"), first.stderr[-600:]
+    boot = "import main; print(sorted(main._HOLDS.values()))"
+    second = subprocess.run([sys.executable, "-c", boot], cwd=root, env=env, capture_output=True, text=True, timeout=60)
+    assert second.returncode == 0, second.stderr[-600:]
+    assert second.stdout.strip().endswith("['dana.ops@contoso.com', 'dana.ops@contoso.com', 'lee.ops@contoso.com']"), second.stdout
+
+
+def test_a_review_decision_frees_the_callers_slot(monkeypatch):
+    monkeypatch.setattr(main, "_HOLDS", {"t-held": "dana.ops@contoso.com"})
+    monkeypatch.setattr(main, "forget_thread", lambda checkpointer, thread_id: (_ for _ in ()).throw(RuntimeError("store is down")))
+
+    class Decided:
+        def get_state(self, config):
+            class Snapshot:
+                next, tasks, values = ("review",), [type("T", (), {"interrupts": [1]})()], {"principal": "dana.ops@contoso.com"}
+            return Snapshot()
+
+        def invoke(self, command, config=None):
+            return {"gate_status": "REFUSED", "refusal_reason": "rejected"}
+
+    monkeypatch.setattr(main, "GRAPH", Decided())
+    client = TestClient(main.app, raise_server_exceptions=False)
+    admin = client.post("/v1/dev/token", json={"upn": "avery.admin@contoso.com", "role": "Lakehouse.Admin"}).json()["access_token"]
+    client.post("/v1/review/t-held", json={"approved": False}, headers={"Authorization": f"Bearer {admin}"})
+    assert main._HOLDS == {}   # freed even though dropping the stored state failed
