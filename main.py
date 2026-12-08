@@ -39,6 +39,7 @@ from auth import (
     AuthError,
     authenticate_service,
     authenticate_user,
+    loggable,
 )
 from gates import MCP_TOOL_REGISTRY
 from graph import build_graph
@@ -113,7 +114,7 @@ _IDENTIFIER = r"^[A-Za-z0-9_.:+~-]{1,250}$"
 
 class JobQueryRequest(_Request):
     client_id: str = Field(pattern=_IDENTIFIER)
-    client_secret: str = Field(min_length=1)
+    client_secret: str = Field(min_length=1, max_length=512)
     airflow_dag_id: str = Field(pattern=_IDENTIFIER)
     airflow_dag_run_id: str = Field(pattern=_IDENTIFIER)
     query: str = Field(min_length=1, max_length=4_000)
@@ -158,9 +159,15 @@ class QueryResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+AUTH_REFUSAL = "Authentication failed."
+
+
 def _unauthorized(err: AuthError) -> HTTPException:
+    """One answer for every failed sign-in. The reason names the expected audience, the identity
+    provider's error code and whether a client id is registered: it goes to the log, where
+    auth.py records it, not to the caller."""
     return HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED, detail=str(err),
+        status_code=status.HTTP_401_UNAUTHORIZED, detail=AUTH_REFUSAL,
         headers={"WWW-Authenticate": "Bearer"},
     )
 
@@ -205,6 +212,49 @@ def _to_response(thread_id: str, out: dict[str, Any], include_audit: bool, usage
     )
 
 
+# A run held for review keeps its whole state in the checkpoint store until a reviewer decides.
+# Without a limit any signed-in user could fill that store. Counted in this process: the review
+# path already assumes a single API replica.
+MAX_HOLDS_PER_PRINCIPAL = 20
+MAX_HOLDS_TOTAL = 500
+_HOLDS: dict[str, str] = {}   # thread id -> principal
+_HOLDS_GUARD = threading.Lock()
+
+
+def _load_holds() -> None:
+    """Count the runs already waiting in a store that outlives the process."""
+    try:
+        seen: set[str] = set()
+        for item in CHECKPOINTER.list(None):
+            thread_id = item.config.get("configurable", {}).get("thread_id")
+            if not thread_id or thread_id in seen:
+                continue
+            seen.add(thread_id)
+            snapshot = GRAPH.get_state(_config(thread_id))
+            if snapshot.next and any(task.interrupts for task in snapshot.tasks):
+                _HOLDS[thread_id] = str(snapshot.values.get("principal") or "")
+    except Exception as err:  # noqa: BLE001 - a store that cannot be listed starts the count at zero
+        logger.warning("holds.load_failed error=%s", type(err).__name__)
+
+
+def _hold(thread_id: str, principal: str) -> bool:
+    """Record a run held for review, unless this caller or the store has too many."""
+    with _HOLDS_GUARD:
+        mine = sum(1 for owner in _HOLDS.values() if owner == principal)
+        if mine >= MAX_HOLDS_PER_PRINCIPAL or len(_HOLDS) >= MAX_HOLDS_TOTAL:
+            return False
+        _HOLDS[thread_id] = principal
+        return True
+
+
+def _release(thread_id: str) -> None:
+    with _HOLDS_GUARD:
+        _HOLDS.pop(thread_id, None)
+
+
+_load_holds()
+
+
 def _run(query: str, ctx: AuthContext, include_audit: bool) -> QueryResponse:
     state = new_state(query)
     state["auth_context"] = ctx.model_dump(mode="json")
@@ -217,6 +267,13 @@ def _run(query: str, ctx: AuthContext, include_audit: bool) -> QueryResponse:
         finally:
             if not paused:  # keep state on disk only while a reviewer is pending, also when the run crashed
                 forget_thread(CHECKPOINTER, thread_id)
+    if paused and not _hold(thread_id, ctx.principal):
+        forget_thread(CHECKPOINTER, thread_id)
+        logger.warning("query.hold_refused thread_id=%s principal=%s", thread_id, loggable(ctx.principal))
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "This answer needs human review and too many answers are already waiting for it. Nothing was kept.",
+        )
     logger.info(
         "query.done thread_id=%s principal=%s status=%s route=%s",
         thread_id, ctx.principal, out.get("gate_status"), out.get("route"),
@@ -352,6 +409,7 @@ def review(
             finally:
                 if not paused:
                     forget_thread(CHECKPOINTER, thread_id)
+                    _release(thread_id)
     logger.info(
         "review.done thread_id=%s reviewer=%s approved=%s status=%s",
         thread_id, reviewer.principal, body.approved, out.get("gate_status"),

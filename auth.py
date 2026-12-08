@@ -546,8 +546,10 @@ def authenticate_service(
     scoped execution role and to the DAGs the principal is registered for."""
     idp = idp or ACTIVE_IDP
     try:
-        token = idp.acquire_service_token(client_id, client_secret)
+        # Local checks first: a caller who names an unknown client or a job it may not run
+        # is refused without a round trip to the identity provider.
         sp = _registered_job(idp, client_id, airflow_dag_id, airflow_dag_run_id)
+        token = idp.acquire_service_token(client_id, client_secret)
     except AuthError as err:
         logger.warning(
             "auth.m2m.denied provider=%s client_id=%s airflow_dag_id=%s airflow_dag_run_id=%s reason=%s",

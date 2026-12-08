@@ -242,6 +242,17 @@ _FORBIDDEN_ROW_SOURCES: tuple[type[exp.Expression], ...] = tuple(
 
 def _check_expression_policy(root: exp.Expression) -> None:
     """Refuse functions and row sources that are not explicitly allowed."""
+    for select in root.find_all(exp.Select):
+        # The gates and the row-level filter find a table by the name it goes by in its own FROM.
+        # Two relations under one name would leave one of them unchecked and unfiltered.
+        names: set[str] = set()
+        for relation in select.find_all(exp.Table, exp.Subquery):
+            if relation.find_ancestor(exp.Select) is not select or not isinstance(relation.parent, (exp.From, exp.Join)):
+                continue
+            name = relation.alias_or_name.upper()
+            if name and name in names:
+                raise SQLValidationError(f"Two tables in one FROM are both called '{name}'. Give each its own alias.")
+            names.add(name)
     for node in root.find_all(exp.Subquery):
         if isinstance(node.this, exp.Table) and not node.this.args.get("joins"):  # a join in parentheses has its own refusal below
             # `FROM (SCHEMA.T) AS x` puts the alias on the parentheses, not the table. The row-level
@@ -577,7 +588,10 @@ def _scope_of(select: exp.Select, catalog: Catalog) -> Scope:
         if table.find_ancestor(exp.Select) is not select or _is_cte_ref(table):
             continue
         if spec := resolve_table(table, catalog):
-            scope[table.alias_or_name.upper()] = spec
+            name = table.alias_or_name.upper()
+            if name in scope:  # the policy check refuses this first; never let one table hide another
+                raise SQLValidationError(f"Two tables in one FROM are both called '{name}'. Give each its own alias.")
+            scope[name] = spec
     return scope
 
 
