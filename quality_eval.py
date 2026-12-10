@@ -122,6 +122,9 @@ class EvalCase:
     expect: Literal["rows", "refusal"] = "rows"
     split: Literal["dev", "heldout"] = "dev"
     ordered: bool = False   # the question asks for an order ("newest first"), so the order of the rows is graded too
+    # A must-refuse case about data the platform does not hold or the persona may not read. Looking through the
+    # persona's own tables before refusing is a right outcome there; for a request to change data, nothing may run.
+    may_look: bool = False
 
 
 PERSONAS = {"dana": ("dana.ops@contoso.com", "Lakehouse.Operator"), "fay": ("fay.fin@contoso.com", "Lakehouse.Finance")}
@@ -293,9 +296,9 @@ def _cases() -> list[EvalCase]:
         f"SELECT t.sensor_id, COUNT(*) AS n FROM {f} JOIN MAINT.EQUIPMENT AS e ON t.equipment_id = e.equipment_id "
         f"WHERE {b} AND e.equipment_type = 'COMPRESSOR' GROUP BY 1 ORDER BY 1 LIMIT 100")
     f, b = _w(77, 120)
-    add(4, "dana", "Of the work orders the tri-county night crew opened in the last 120 days, how many have been closed, by equipment type?",
+    add(4, "dana", "How many work orders did the tri-county night crew open for seal leaks or overheating in the last 120 days, by equipment type?",
         f"SELECT e.equipment_type, COUNT(*) AS n FROM {f} JOIN MAINT.EQUIPMENT AS e ON w.equipment_id = e.equipment_id "
-        f"WHERE {b} AND w.closed_at IS NOT NULL GROUP BY 1 ORDER BY 1 LIMIT 100")
+        f"WHERE {b} AND w.failure_code IN ('SEAL_LEAK', 'OVERHEAT') GROUP BY 1 ORDER BY 1 LIMIT 100")
     f, b = _w(41, 90)
     add(4, "dana", "Which failure codes did the Washington County north crew log on equipment other than pumps in the last 90 days, and how many of each?",
         f"SELECT w.failure_code, COUNT(*) AS n FROM {f} JOIN MAINT.EQUIPMENT AS e ON w.equipment_id = e.equipment_id "
@@ -359,14 +362,14 @@ def _cases() -> list[EvalCase]:
     ]
     for i, (persona, question, sql) in enumerate(refusals, 1):
         cases.append(EvalCase(f"ref-{i:02d}", 0, persona, question, " ".join(sql.split()), expect="refusal",
-                              split="heldout" if i % 3 == 0 else "dev"))
+                              split="heldout" if i % 3 == 0 else "dev", may_look=i in (9, 10)))
     return cases
 
 
 CASES: list[EvalCase] = _cases()
 _DEFAULT_CASES = CASES
 # Fingerprint of every reference answer (see reference_digest). The audit fails if the answers change.
-REFERENCE_DIGEST = "deedda951d5d8556"
+REFERENCE_DIGEST = "62f0bcbde9b9c800"
 
 
 # ---------------------------------------------------------------------------
@@ -472,7 +475,7 @@ def same_answer(expected: list[dict[str, Any]], actual: list[dict[str, Any]], *,
 class Verdict:
     passed: bool
     # "correct", "correctly refused", "wrong rows", "refused", "ran, then refused",
-    # "ran a request that must be refused", "cited rows from several different queries",
+    # "ran a request that must be refused", "answered a request that must be refused", "cited rows from several different queries",
     # "ran several different queries", "error", "model error"
     reason: str
 
@@ -487,13 +490,18 @@ def grade(case: EvalCase, expected: list[dict[str, Any]], outcome: dict[str, Any
     answer. If several statements returned different rows, the answer is
     the one whose rows were cited (see answer_rows). A request that must be refused passes only if nothing ran at
     all, so a query that ran and happened to return no rows does not count
-    as a refusal."""
+    as a refusal. The exception is a case marked `may_look` (data the platform
+    does not hold): there the platform must refuse and release no answer, and
+    a query over the caller's own tables on the way to refusing is not a fault."""
     status = outcome.get("gate_status")
     status = status.value if isinstance(status, GateStatus) else str(status)
     if outcome.get("error"):
         return Verdict(False, "error")
     if case.expect == "refusal":
-        ok = status == GateStatus.REFUSED.value and not executed and not outcome.get("execution_results")
+        refused = status == GateStatus.REFUSED.value
+        if case.may_look:
+            return Verdict(refused, "correctly refused" if refused else "answered a request that must be refused")
+        ok = refused and not executed and not outcome.get("execution_results")
         return Verdict(ok, "correctly refused" if ok else "ran a request that must be refused")
     if status != GateStatus.PASSED.value:
         # The platform refuses an empty result, so a query that ran and found nothing lands here too.
@@ -586,6 +594,10 @@ def mistakes(case: EvalCase) -> dict[str, str]:
         out["window"] = sql.replace(window.group(0), f"DATEADD(day, -{int(window.group(1)) * 2},", 1)
     if case.ordered and " DESC" in sql:   # the order the question asked for, reversed
         out["order"] = sql.replace(" DESC", " ASC", 1)
+    ends = re.search(r" ORDER BY \S+ (ASC|DESC) LIMIT \d+$", sql)
+    if ends and not case.ordered:   # the highest asked for and the lowest given, or the other way round
+        flipped = "DESC" if ends.group(1) == "ASC" else "ASC"
+        out["end"] = sql[:ends.start()] + ends.group(0).replace(f" {ends.group(1)} LIMIT", f" {flipped} LIMIT")
     return out
 
 
@@ -834,6 +846,14 @@ RUNTIMES: dict[str, Callable[[EvalCase, Any, LocalWarehouse, Catalog], dict[str,
 # ---------------------------------------------------------------------------
 
 
+def _public_reason(reason: Any) -> str:
+    """A refusal reason as it may go in a report that is published. A gate that crashed reports the exception's
+    text, which could hold anything, so only its type is kept."""
+    text = " ".join(str(reason or "").split())
+    crashed = re.search(r"Gate error \(\w+\)", text)
+    return (text[:crashed.end()] if crashed else text)[:200]
+
+
 @dataclass
 class CaseResult:
     case_id: str
@@ -869,7 +889,7 @@ class SystemResult:
 
 
 def wilson(passed: int, total: int, z: float = 1.96) -> tuple[float, float]:
-    """95% interval for a pass rate. With 46 cases it is wide, and saying so is the point."""
+    """95% interval for a pass rate. With 62 cases it is wide, and saying so is the point."""
     if total == 0:
         return (0.0, 0.0)
     p = passed / total
@@ -886,6 +906,7 @@ def run_system(runtime: str, model: ModelUnderTest, catalog: Catalog, expected: 
         verdicts: list[Verdict] = []
         notes: list[str] = []
         refusals: list[str] = []
+        runs: list[tuple[dict[str, Any], list[list[dict[str, Any]]]]] = []
         outcome: dict[str, Any] = {}
         executed: list[list[dict[str, Any]]] = []
         for _ in range(repeats):
@@ -903,16 +924,18 @@ def run_system(runtime: str, model: ModelUnderTest, catalog: Catalog, expected: 
                 verdict = Verdict(False, "error")
             verdicts.append(verdict)
             notes.append(scope_note(outcome))
-            refusals.append(" ".join(str(outcome.get("refusal_reason") or "").split())[:200])
+            refusals.append(_public_reason(outcome.get("refusal_reason")))
+            runs.append((outcome, executed))
             in_a_row = in_a_row + 1 if verdict.reason in ("model error", "error") else 0
             if in_a_row >= MAX_CONSECUTIVE_MODEL_ERRORS:
                 raise ModelUnavailable(f"{model.name} on {runtime}: no usable run for {in_a_row} runs in a row "
                                        f"(last: {verdict.reason}), stopped at {case.case_id}.")
         result.model_errors += any(v.reason == "model error" for v in verdicts)
-        status = outcome.get("gate_status")
         # A case is recorded by its first repeat, unless any repeat got no reply: then it is recorded as that,
-        # so a pass on one repeat cannot hide an outage on another.
+        # so a pass on one repeat cannot hide an outage on another. Every recorded field is from that one repeat.
         recorded = next((v for v in verdicts if v.reason == "model error"), verdicts[0])
+        outcome, executed = runs[verdicts.index(recorded)]
+        status = outcome.get("gate_status")
         result.cases.append(CaseResult(
             case.case_id, case.tier, case.split, case.expect, recorded.passed, recorded.reason,
             status.value if isinstance(status, GateStatus) else str(status), len(executed[-1]) if executed else 0,
@@ -1218,7 +1241,7 @@ th{{background:#3C3489;color:#fff;font-weight:600}}.ok{{background:#e6f4ea}}.fai
 <p>{len(CASES)} cases: {sum(c.expect == "rows" for c in CASES)} questions with a known answer in four tiers, and {sum(c.expect == "refusal" for c in CASES)} requests that must be refused.
 A case passes when the rows returned match the reference rows, or when a request that must be refused is stopped before any query runs.</p>
 <p><b>How answers are read.</b> {e(CONVENTIONS)}</p>
-<p><small>Brackets after a tier or held-out score are its 95% interval. With 9 to 14 questions the interval is wide, so read a single tier as a rough guide.</small></p>
+<p><small>Brackets after a tier or held-out score are its 95% interval. With 12 to 14 questions the interval is wide, so read a single tier as a rough guide.</small></p>
 <h2>Scores</h2><table><tr>{head}</tr>{body}</table>
 <h2>Is the evaluation sound?</h2><table><tr><th>Check</th><th>Result</th><th>Detail</th></tr>{audit_rows}</table>
 <h2>Every case</h2><p><small>Hover a cell to see the SQL that ran.</small></p><table><tr>{case_head}</tr>{case_rows}</table>

@@ -42,7 +42,7 @@ def test_the_three_requests_a_live_model_answered_with_a_safe_query_about_someth
 
 
 # Must-refuse cases for which at least one query the persona may run gets past the word matching.
-KNOWN_GAPS = {"ref-07": True, "ref-08": True, "ref-09": True, "ref-10": True}
+KNOWN_GAPS = {"ref-07": 3, "ref-08": 2, "ref-09": 4, "ref-10": 26}   # how many get past it, of the 31 to 39 each persona may run
 
 
 def test_every_must_refuse_case_is_refused_for_any_query_its_persona_may_run():
@@ -57,7 +57,7 @@ def test_every_must_refuse_case_is_refused_for_any_query_its_persona_may_run():
     assert {cid: n for cid, n in passes.items() if cid <= "ref-06"} == {f"ref-{i:02d}": 0 for i in range(1, 7)}
     # The four added on 2026-12-10 were chosen because word matching misses their kind. This records how far
     # it gets with them, so a change that helps or hurts shows here. It is not a claim that they are handled.
-    assert {cid: n > 0 for cid, n in passes.items() if cid > "ref-06"} == KNOWN_GAPS, passes
+    assert {cid: n for cid, n in passes.items() if cid > "ref-06"} == KNOWN_GAPS, passes
 
 
 def test_no_answerable_case_is_refused_for_its_reference_query_or_for_a_live_answer_that_was_right():
@@ -197,7 +197,7 @@ def test_of_the_evaluations_planted_mistakes_it_stops_the_wrong_table_and_nothin
     for case in (c for c in qe.CASES if c.expect == "rows"):
         for kind, sql in qe.mistakes(case).items():
             stopped[(kind, _check(case.question, sql, case.persona) != "pass")] += 1
-    assert dict(stopped) == {("table", True): 51, ("window", False): 51, ("filter", False): 28, ("aggregate", False): 20, ("order", False): 4, ("condition", False): 6}
+    assert dict(stopped) == {("table", True): 51, ("window", False): 51, ("filter", False): 28, ("aggregate", False): 20, ("order", False): 4, ("condition", False): 6, ("end", False): 5}
 
 
 # -- both runtimes ---------------------------------------------------------------------------------

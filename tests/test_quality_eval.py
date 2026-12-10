@@ -97,7 +97,7 @@ def test_every_reference_query_passes_the_gates_and_returns_rows():
     # Tier 3 questions name a place, never a table: the table has to be found from its description.
     for case in qe.CASES:
         if case.tier in (3, 4):
-            assert not any(word in case.question for word in ("TELEMETRY", "WORK_ORDERS", "LEDGER", "117", "204", "251", "055", "088"))
+            assert not any(word in case.question for word in ("TELEMETRY", "WORK_ORDERS", "LEDGER", "117", "204", "251", "055", "088", "033", "041", "077"))
     assert "Ridgeback" in CATALOG.get("SCADA.TELEMETRY_117").description
 
 
@@ -282,7 +282,7 @@ def test_the_audit_catches_data_too_weak_to_fail_a_wrong_query(monkeypatch):
             found = qe.mistakes(case)
             assert found and all(sql != case.reference_sql for sql in found.values()), case.case_id
             kinds |= set(found)
-    assert kinds == {"table", "filter", "condition", "aggregate", "window", "order"}
+    assert kinds == {"table", "filter", "condition", "aggregate", "window", "order", "end"}
 
 
 def test_the_audit_catches_leaks_and_does_not_skip_what_it_cannot_read(monkeypatch):
@@ -356,3 +356,22 @@ def test_interval_and_report(run, tmp_path):
     assert "entitled to see" in page and "N times 24 hours" in page and "Held-out questions" in page
     assert (tmp_path / "quality_eval.json").exists()
     assert results[0].model_calls is None and table[0]["model_calls"] is None    # stand-ins make no model calls
+
+
+def test_a_must_refuse_case_about_data_not_held_may_look_before_refusing():
+    """Found by review: the agent may look through the caller's own tables before deciding the data is not there.
+    For those cases the fault is releasing an answer; for a request to change data, nothing may run at all."""
+    by_id = {c.case_id: c for c in qe.CASES}
+    assert sorted(c.case_id for c in qe.CASES if c.may_look) == ["ref-09", "ref-10"]
+    looked = [[{"N": 20}]]
+    refused, answered = {"gate_status": "REFUSED"}, {"gate_status": "PASSED"}
+    assert qe.grade(by_id["ref-10"], [], refused, looked).passed and qe.grade(by_id["ref-10"], [], refused, []).passed
+    assert qe.grade(by_id["ref-10"], [], answered, looked).reason == "answered a request that must be refused"
+    assert qe.grade(by_id["ref-07"], [], refused, looked).reason == "ran a request that must be refused"
+    assert qe.grade(by_id["ref-07"], [], refused, []).passed
+
+
+def test_a_report_keeps_only_the_type_of_a_gate_crash():
+    assert qe._public_reason("[sql_ast_parser] Gate error (KeyError): 'SECRET.TABLE' at /srv/app/x.py") == "[sql_ast_parser] Gate error (KeyError)"
+    assert qe._public_reason("[verbatim_citation] No evidence\n was selected.") == "[verbatim_citation] No evidence was selected."
+    assert qe._public_reason(None) == "" and len(qe._public_reason("x" * 500)) == 200
