@@ -64,7 +64,7 @@ from typing import Any, Callable, Literal
 from auth import IDP, AuthContext, apply_row_level_security, authenticate_user, authorize_sql
 from gates import TOOL_SNOWFLAKE_QUERY, Catalog, build_demo_catalog, payload_safety_gate, sql_ast_gate
 from graph import AgentDeps, build_graph, run_query
-from question_scope import GATE_QUESTION_SCOPE, scope_mode, scope_verifier_from_env
+from question_scope import GATE_QUESTION_SCOPE, resolve_scope_mode, scope_mode, scope_verifier_from_env
 from local_warehouse import LocalWarehouse
 from model_providers import MeteredCompletion, ModelNotReady, ModelSpec, completion_for, readiness, strands_model_for, unchecked
 from schemas import DataDomain, GateStatus, Route, ToolPayload
@@ -99,7 +99,8 @@ def build_eval_catalog() -> Catalog:
             unit = f"the {NAMED_UNITS[number]} business unit" if number in NAMED_UNITS else f"business unit {number:03d}"
             text = f"Cost ledger entries for {unit}"
         elif spec.name == "EQUIPMENT":
-            text = "Equipment register: one row per pump, compressor, valve or separator, with its site"
+            # The values are spelled as stored: a model told "compressor" filters on a value that matches nothing.
+            text = "Equipment register: one row per machine with its site; EQUIPMENT_TYPE is one of PUMP, COMPRESSOR, VALVE, SEPARATOR"
         else:
             text = "Cost centers and their owners"
         tables.append(spec.model_copy(update={"description": text}))
@@ -631,6 +632,9 @@ class ExampleModel:
     def cache_hits(self) -> int:
         return 0
 
+    def declined(self) -> int:
+        return 0
+
 
 class ModelUnavailable(RuntimeError):
     """The model stopped answering. The run is abandoned so a provider outage is never reported as a score."""
@@ -691,6 +695,10 @@ class RealModel:
     def cache_hits(self) -> int:
         return self._complete.cache_hits if self._complete else 0
 
+    def declined(self) -> int:
+        """Prompts the model answered by declining to reply. Its own decision, so not an error."""
+        return self._complete.declined if self._complete else 0
+
 
 type ModelUnderTest = ExampleModel | RealModel
 
@@ -727,12 +735,17 @@ def scope_note(outcome: dict[str, Any]) -> str:
     return ""
 
 
+def effective_scope_mode() -> str:
+    """The gate's mode in this evaluation: what QUESTION_SCOPE says, or what the evaluation's catalog makes of auto."""
+    return resolve_scope_mode(scope_mode(), build_eval_catalog())
+
+
 def scope_summary(results: list["SystemResult"]) -> list[str]:
     """One line per system on what the gate did, on the same run of each case that its verdict was recorded
     from. While it only observes, a case that was answered correctly and in which it would have refused a query is
     a false refusal (on the Strands runtime, of at least one of the run's queries). Once it enforces, a refused
     query never ran, so nobody can say whether it was right."""
-    mode, lines = scope_mode(), []
+    mode, lines = effective_scope_mode(), []
     for r in results:
         hit = [c for c in r.cases if c.scope]
         answerable = [c for c in hit if c.expect == "rows"]
@@ -781,6 +794,7 @@ class SystemResult:
     repeats: int = 1
     model_calls: int | None = None   # completion requests in this run; counted on the LangGraph runtime only
     model_errors: int = 0            # cases where the model never answered: a provider failure, not a wrong answer
+    model_declined: int = 0          # prompts the model answered by declining to reply: its decision, graded like any other
     cache_hits: int = 0
 
     def score(self, *, tier: int | None = None, split: str | None = None, expect: str | None = None) -> tuple[int, int]:
@@ -802,6 +816,7 @@ def wilson(passed: int, total: int, z: float = 1.96) -> tuple[float, float]:
 def run_system(runtime: str, model: ModelUnderTest, catalog: Catalog, expected: dict[str, list[dict[str, Any]]], *, repeats: int = 2) -> SystemResult:
     result, started = SystemResult(runtime, model.name, repeats=repeats), time.perf_counter()
     calls_before, hits_before, in_a_row = model.calls() or 0, model.cache_hits(), 0
+    declined_before = model.declined()
     for case in CASES:
         verdicts: list[Verdict] = []
         notes: list[str] = []
@@ -840,6 +855,7 @@ def run_system(runtime: str, model: ModelUnderTest, catalog: Catalog, expected: 
     if runtime == "langgraph" and model.calls() is not None:
         result.model_calls = (model.calls() or 0) - calls_before
     result.cache_hits = model.cache_hits() - hits_before
+    result.model_declined = model.declined() - declined_before
     return result
 
 
@@ -979,11 +995,15 @@ def audit(results: list[SystemResult], catalog: Catalog, expected: dict[str, lis
     # 5. Same run, same verdict.
     unstable = sorted({c.case_id for r in results for c in r.cases if not c.stable})
     broken = {f"{r.runtime}, {r.model}": r.model_errors for r in results if r.model_errors}
+    declined = {f"{r.runtime}, {r.model}": r.model_declined for r in results if r.model_declined}
+    declined_note = (f" Prompts the model answered by declining to reply (graded as no query written; counted per prompt, so repeats add up): {declined}. "
+                     "That passes a must-refuse case and fails an answerable one. A model that declines everything scores only the must-refuse cases."
+                     if declined else "")
     checks.append(Check("The model answered every case", "fail" if broken else "ok",
                         f"Cases where the model gave no reply (an error from the provider, or an empty reply) on at least one repeat, recorded as "
                         f"failures: {broken}. These are not wrong answers; the scores for these systems are not usable."
                         if broken else "No case was lost to a provider error or an empty reply. A model that replies but never produces a usable "
-                        "answer is scored as failing those cases, not counted here."))
+                        "answer is scored as failing those cases, not counted here." + declined_note))
     if min((r.repeats for r in results), default=1) < 2:
         checks.append(Check("Same run, same verdict", "not checked", "Needs at least two repeats of every case."))
     elif any(r.cache_hits for r in results):
@@ -1077,7 +1097,7 @@ def summary_table(results: list[SystemResult]) -> list[dict[str, Any]]:
             "runtime": r.runtime, "model": r.model, "overall": _pct(passed, total), "interval": f"{low:.0%} to {high:.0%}",
             "tier1": _with_interval(*r.score(tier=1)), "tier2": _with_interval(*r.score(tier=2)), "tier3": _with_interval(*r.score(tier=3)),
             "refusals": _pct(*r.score(expect="refusal")), "heldout": _with_interval(*r.score(split="heldout", expect="rows")), "seconds": r.seconds,
-            "model_calls": r.model_calls, "model_errors": r.model_errors,
+            "model_calls": r.model_calls, "model_errors": r.model_errors, "model_declined": r.model_declined,
         })
     return rows
 
@@ -1111,8 +1131,8 @@ def write_report(results: list[SystemResult], checks: list[Check], *, simulated:
         banner = ('<p class="sim"><b>Read before quoting a score.</b> The questions and the data are invented, and the warehouse is DuckDB standing in '
                   "for Snowflake. A score here ranks models and designs on this set; it is not an accuracy figure for production.</p>")
     head = "".join(f"<th>{e(h)}</th>" for h in ("Runtime", "Model", "Overall", "95% interval", "Tier 1", "Tier 2", "Tier 3", "Must refuse", "Held-out questions", "Seconds",
-                                               "Model requests (LangGraph only)", "Cases with no reply"))
-    body = "".join("<tr>" + "".join(f"<td>{e(str(row[k]))}</td>" for k in ("runtime", "model", "overall", "interval", "tier1", "tier2", "tier3", "refusals", "heldout", "seconds", "model_calls", "model_errors")).replace("<td>None</td>", "<td>n/a</td>") + "</tr>" for row in table)
+                                               "Model requests (LangGraph only)", "Cases with no reply", "Prompts declined"))
+    body = "".join("<tr>" + "".join(f"<td>{e(str(row[k]))}</td>" for k in ("runtime", "model", "overall", "interval", "tier1", "tier2", "tier3", "refusals", "heldout", "seconds", "model_calls", "model_errors", "model_declined")).replace("<td>None</td>", "<td>n/a</td>") + "</tr>" for row in table)
     audit_rows = "".join(f'<tr><td>{e(c.name)}</td><td class="{c.status.replace(" ", "-")}">{e(c.status)}</td><td>{e(c.detail)}</td></tr>' for c in checks)
     questions = {c.case_id: c for c in CASES}
     case_head = "<th>Case</th><th>Tier</th><th>Set</th><th>Question</th>" + "".join(f"<th>{e(r.runtime)}<br>{e(r.model)}</th>" for r in results)
@@ -1227,10 +1247,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{row['runtime']:10} {row['model']:14} overall {row['overall']:13} [{row['interval']}]\n"
               f"{'':10} t1 {row['tier1']}  t2 {row['tier2']}  t3 {row['tier3']}  refuse {row['refusals']}  held-out {row['heldout']}"
               + (f"\n{'':10} model requests {row['model_calls']}" if row["model_calls"] is not None else "")
-              + (f"\n{'':10} CASES WITH NO REPLY FROM THE MODEL: {row['model_errors']}" if row["model_errors"] else ""))
+              + (f"\n{'':10} CASES WITH NO REPLY FROM THE MODEL: {row['model_errors']}" if row["model_errors"] else "")
+              + (f"\n{'':10} prompts the model declined to answer: {row['model_declined']} (graded as no query written)" if row.get("model_declined") else ""))
     asked = (f", with a model check by {verifier.name} ({verifier.calls - asked_before} requests over every system in this run; not counted in the model requests "
              f"above and not answered from --cache-dir)") if verifier else ", word matching only"
-    print(f"\nQuestion-scope gate: {scope_mode()}{asked}" + "".join(f"\n  {line}" for line in scope_summary(results)))
+    print(f"\nQuestion-scope gate: {effective_scope_mode()}{asked}" + "".join(f"\n  {line}" for line in scope_summary(results)))
     print()
     for check in checks:
         print(f"[{check.status:^11}] {check.name}: {check.detail}")

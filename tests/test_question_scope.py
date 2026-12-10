@@ -277,7 +277,9 @@ def test_what_a_caller_can_see_does_not_say_which_of_two_checks_refused():
     assert _check("sql: Delete last week's readings from well pad 001.", TELEMETRY.format("001")) == "change"      # "sql:" in front of prose is not a job
 
 
-def test_the_evaluation_counts_what_the_gate_did_on_the_run_its_verdict_came_from():
+def test_the_evaluation_counts_what_the_gate_did_on_the_run_its_verdict_came_from(monkeypatch):
+    monkeypatch.setenv("QUESTION_SCOPE", "observe")   # unset, the evaluation's catalog would make it enforce
+
     def result(cases):
         r = qe.SystemResult("langgraph", "m")
         r.cases = [qe.CaseResult(f"c{i}", 1, "dev", expect, passed, "x", "PASSED", 1, None, scope=scope) for i, (expect, passed, scope) in enumerate(cases)]
@@ -316,7 +318,16 @@ def test_a_mode_that_is_not_one_of_the_three_is_refused_wherever_it_is_given(mon
 
 def test_the_mode_comes_from_the_environment_and_a_typo_is_not_read_as_off(monkeypatch):
     monkeypatch.delenv("QUESTION_SCOPE", raising=False)
-    assert scope_mode() == "observe" and AgentDeps().question_scope == "observe"      # it has only been measured on invented questions
+    # Unset, the catalog decides. The default catalog describes none of its tables, where the gate refused 8 of 60
+    # fair questions, so it only watches; the evaluation's catalog describes every table, so it enforces.
+    assert scope_mode() == "auto" and AgentDeps().question_scope == "observe"
+    assert AgentDeps(catalog=CATALOG).question_scope == "enforce" and qe.effective_scope_mode() == "enforce"
+    half = CATALOG.model_copy(update={"tables": {k: (v.model_copy(update={"description": ""}) if i == 0 else v) for i, (k, v) in enumerate(CATALOG.tables.items())}})
+    assert AgentDeps(catalog=half).question_scope == "observe"          # one table without a description is enough to hold back
+    monkeypatch.setenv("QUESTION_SCOPE", "observe")
+    assert AgentDeps(catalog=CATALOG).question_scope == "observe"       # said outright, it is obeyed
+    monkeypatch.setenv("QUESTION_SCOPE", "auto")
+    assert AgentDeps(catalog=CATALOG).question_scope == "enforce"
     monkeypatch.setenv("QUESTION_SCOPE", " Enforce ")
     assert scope_mode() == "enforce" and AgentDeps().question_scope == "enforce"
     monkeypatch.setenv("QUESTION_SCOPE", "enforced")

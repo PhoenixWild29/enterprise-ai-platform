@@ -55,7 +55,7 @@ from gates import (
     sql_ast_gate_node,
     thin_set_gate_node,
 )
-from question_scope import GATE_QUESTION_SCOPE, SCOPE_MODES, ModelScopeCheck, check_scope, observe_scope, scope_mode, scope_verifier_from_env
+from question_scope import GATE_QUESTION_SCOPE, SCOPE_MODES, ModelScopeCheck, check_scope, observe_scope, resolve_scope_mode, scope_mode, scope_verifier_from_env
 from schemas import (
     AgentState,
     AuditEvent,
@@ -285,12 +285,15 @@ class AgentDeps:
     executor: SQLExecutor = simulated_executor
     synthesizer: Synthesizer = extractive_synthesizer
     baselines: dict[str, Baseline] = field(default_factory=dict)  # healthy behaviour per equipment id, for flag_anomalies
-    question_scope: str = field(default_factory=scope_mode)        # observe | enforce | off, from QUESTION_SCOPE
+    question_scope: str = field(default_factory=scope_mode)        # observe | enforce | off, or auto: the catalog decides
     scope_verifier: ModelScopeCheck | None = field(default_factory=scope_verifier_from_env)   # from QUESTION_SCOPE_MODEL
 
     def __post_init__(self) -> None:
+        # Resolved once, here, against this catalog. A copy made with dataclasses.replace keeps the resolved
+        # mode: pass question_scope="auto" with a new catalog to have it decided again.
+        object.__setattr__(self, "question_scope", resolve_scope_mode(self.question_scope, self.catalog))
         if self.question_scope not in SCOPE_MODES:   # "Enforce" or "on" must not be read as off
-            raise ValueError(f"question_scope must be one of {', '.join(SCOPE_MODES)} (got {self.question_scope!r}).")
+            raise ValueError(f"question_scope must be one of auto, {', '.join(SCOPE_MODES)} (got {self.question_scope!r}).")
 
 
 # ---------------------------------------------------------------------------
