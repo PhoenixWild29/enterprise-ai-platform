@@ -31,10 +31,11 @@ Indirect requests to change data, and questions about data the platform does
 not hold but whose words it knows, get past it. And it can refuse a fair
 question whose words the catalog does not use.
 
-So by default it only observes (QUESTION_SCOPE=observe): it records in the
-audit trail what it would have refused and refuses nothing. Its false
-refusals have been measured on invented questions only; see what it would do
-with real ones before setting QUESTION_SCOPE=enforce. It runs after the
+So by default the catalog decides (QUESTION_SCOPE unset or auto): it enforces
+where every table has a description, and elsewhere it only observes,
+recording in the audit trail what it would have refused. Its false refusals
+have been measured on invented questions only; read what it would do with
+real ones before trusting its refusals. It runs after the
 other SQL gates and can only ever refuse, never turn a refusal into an answer.
 """
 from __future__ import annotations
@@ -129,9 +130,10 @@ def resolve_scope_mode(mode: str, catalog: Catalog) -> str:
     """What `auto` means for this catalog: enforce when every table says what it holds, observe otherwise.
 
     The gate matches the question's words against the tables' names and descriptions. Measured on invented
-    questions: with a description on every table it let through 59 of 60 fair questions and, on three Claude
-    models, would have refused none of the questions they answered correctly while catching the must-refuse
-    cases they got past the other gates. On a catalog with no descriptions it refused 8 of 60 fair questions.
+    questions: on the evaluation catalog, which describes every table, it let through 59 of 60 fair questions
+    of one blind set and, on three Claude models, would have refused none of the questions they answered
+    correctly while catching the must-refuse cases they got past the other gates. On the default catalog, which
+    describes none, a reviewer's own 60 fair questions lost 8.
     So it enforces where it has been shown to cost little, and only watches where it has been shown to cost."""
     if mode != AUTO:
         return mode
@@ -313,7 +315,7 @@ def question_scope_gate(question: str, sql: str | None, ctx: AuthContext, catalo
 # request that talks it into saying "fine" gets a caller exactly what they would have had without this check.
 #
 # It runs only when QUESTION_SCOPE_MODEL names a model, only after the word matching has passed, and in the same
-# mode as the rest of the gate, which observes by default. It costs one model call for each query that passes the
+# mode as the rest of the gate (see `resolve_scope_mode`). It costs one model call for each query that passes the
 # word matching, tried once more if it fails, unless the provider rejected it outright.
 
 VERIFIER_PROMPT = """You check requests sent to a read-only data platform at an industrial company. People ask it questions and it answers by reading tables. It cannot change anything.

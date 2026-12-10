@@ -34,10 +34,10 @@ on:
         description: Model for the question-scope gate's model check in the quality task ("same" for the model above; blank for none, except on a live-eval/scope-model branch, where blank means same)
         default: ""
       scope:
-        description: Question-scope gate (observe records what it would refuse; enforce refuses)
+        description: Question-scope gate (auto lets the catalog decide; observe records what it would refuse; enforce refuses)
         type: choice
-        options: [observe, enforce, "off"]
-        default: observe
+        options: [auto, observe, enforce, "off"]
+        default: auto
   push:
     branches: ["live-eval/**"]
 permissions:

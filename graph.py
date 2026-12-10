@@ -289,9 +289,11 @@ class AgentDeps:
     scope_verifier: ModelScopeCheck | None = field(default_factory=scope_verifier_from_env)   # from QUESTION_SCOPE_MODEL
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "question_scope", resolve_scope_mode(self.question_scope, self.catalog))   # frozen: set once, here
+        # Resolved once, here, against this catalog. A copy made with dataclasses.replace keeps the resolved
+        # mode: pass question_scope="auto" with a new catalog to have it decided again.
+        object.__setattr__(self, "question_scope", resolve_scope_mode(self.question_scope, self.catalog))
         if self.question_scope not in SCOPE_MODES:   # "Enforce" or "on" must not be read as off
-            raise ValueError(f"question_scope must be one of {', '.join(SCOPE_MODES)} (got {self.question_scope!r}).")
+            raise ValueError(f"question_scope must be one of auto, {', '.join(SCOPE_MODES)} (got {self.question_scope!r}).")
 
 
 # ---------------------------------------------------------------------------

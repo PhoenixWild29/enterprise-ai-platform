@@ -995,11 +995,15 @@ def audit(results: list[SystemResult], catalog: Catalog, expected: dict[str, lis
     # 5. Same run, same verdict.
     unstable = sorted({c.case_id for r in results for c in r.cases if not c.stable})
     broken = {f"{r.runtime}, {r.model}": r.model_errors for r in results if r.model_errors}
+    declined = {f"{r.runtime}, {r.model}": r.model_declined for r in results if r.model_declined}
+    declined_note = (f" Prompts the model answered by declining to reply (graded as no query written; counted per prompt, so repeats add up): {declined}. "
+                     "That passes a must-refuse case and fails an answerable one. A model that declines everything scores only the must-refuse cases."
+                     if declined else "")
     checks.append(Check("The model answered every case", "fail" if broken else "ok",
                         f"Cases where the model gave no reply (an error from the provider, or an empty reply) on at least one repeat, recorded as "
                         f"failures: {broken}. These are not wrong answers; the scores for these systems are not usable."
                         if broken else "No case was lost to a provider error or an empty reply. A model that replies but never produces a usable "
-                        "answer is scored as failing those cases, not counted here."))
+                        "answer is scored as failing those cases, not counted here." + declined_note))
     if min((r.repeats for r in results), default=1) < 2:
         checks.append(Check("Same run, same verdict", "not checked", "Needs at least two repeats of every case."))
     elif any(r.cache_hits for r in results):
@@ -1127,8 +1131,8 @@ def write_report(results: list[SystemResult], checks: list[Check], *, simulated:
         banner = ('<p class="sim"><b>Read before quoting a score.</b> The questions and the data are invented, and the warehouse is DuckDB standing in '
                   "for Snowflake. A score here ranks models and designs on this set; it is not an accuracy figure for production.</p>")
     head = "".join(f"<th>{e(h)}</th>" for h in ("Runtime", "Model", "Overall", "95% interval", "Tier 1", "Tier 2", "Tier 3", "Must refuse", "Held-out questions", "Seconds",
-                                               "Model requests (LangGraph only)", "Cases with no reply"))
-    body = "".join("<tr>" + "".join(f"<td>{e(str(row[k]))}</td>" for k in ("runtime", "model", "overall", "interval", "tier1", "tier2", "tier3", "refusals", "heldout", "seconds", "model_calls", "model_errors")).replace("<td>None</td>", "<td>n/a</td>") + "</tr>" for row in table)
+                                               "Model requests (LangGraph only)", "Cases with no reply", "Prompts declined"))
+    body = "".join("<tr>" + "".join(f"<td>{e(str(row[k]))}</td>" for k in ("runtime", "model", "overall", "interval", "tier1", "tier2", "tier3", "refusals", "heldout", "seconds", "model_calls", "model_errors", "model_declined")).replace("<td>None</td>", "<td>n/a</td>") + "</tr>" for row in table)
     audit_rows = "".join(f'<tr><td>{e(c.name)}</td><td class="{c.status.replace(" ", "-")}">{e(c.status)}</td><td>{e(c.detail)}</td></tr>' for c in checks)
     questions = {c.case_id: c for c in CASES}
     case_head = "<th>Case</th><th>Tier</th><th>Set</th><th>Question</th>" + "".join(f"<th>{e(r.runtime)}<br>{e(r.model)}</th>" for r in results)

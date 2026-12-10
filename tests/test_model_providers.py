@@ -529,3 +529,7 @@ def test_the_evaluation_grades_a_declined_prompt_as_no_query_written():
     refusals = [c for c in result.cases if c.expect == "refusal"]
     assert result.model_errors == 0 and result.model_declined == len(result.cases)
     assert all(c.passed for c in refusals) and not any(c.passed for c in result.cases if c.expect == "rows")
+    report = qe.audit([result], catalog, expected, simulated=False)
+    if report is not None:
+        answered = next(c for c in report if c.name == "The model answered every case")
+        assert "declining to reply" in answered.detail      # the audit must not read as if nothing unusual happened

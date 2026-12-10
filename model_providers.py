@@ -178,7 +178,11 @@ class EmptyReply(RuntimeError):
 
 class Declined(RuntimeError):
     """The model answered, and its answer was a refusal to reply. This is the model's decision, not an
-    outage: it is counted apart from errors and never retried."""
+    outage: it is counted apart from errors and never retried.
+
+    Only the Anthropic completion route raises it, from the reply's stop reason. The Bedrock and
+    OpenAI-compatible routes and the Strands runtime have no equivalent yet: there, a reply with no
+    text is still an error whatever the reason."""
 
 
 def _retryable(err: Exception) -> bool:

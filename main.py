@@ -300,7 +300,7 @@ def config_report(caller: AuthContext = Depends(current_user)) -> dict[str, Any]
     if caller.snowflake_role != APP_ROLE_TO_SNOWFLAKE_ROLE[REVIEWER_ROLE]:
         raise HTTPException(status.HTTP_403_FORBIDDEN, f"Configuration requires the {REVIEWER_ROLE} role.")
     return {
-        "env": APP_ENV, "catalog_tables": len(GRAPH_CATALOG),
+        "env": APP_ENV, "catalog_tables": len(GRAPH_CATALOG), "question_scope": DEPS.question_scope,
         "identity_provider": ACTIVE_IDP.name, "checkpoint_backend": CHECKPOINT_BACKEND,
         "agent_backend": RUNTIME.agent_backend, "warehouse_backend": RUNTIME.warehouse_backend,
         "retriever_backend": RUNTIME.retriever_backend, "catalog": RUNTIME.catalog_source,
