@@ -110,11 +110,16 @@ def select_schema_context(
     return list(chosen.values())
 
 
-def describe_table(spec: TableSpec) -> str:
+def describe_table(spec: TableSpec, visible: set[str] | frozenset[str] | None = None) -> str:
+    """One line about a table for a model or a tool result. With `visible`, the names of the tables the
+    caller may know about, a foreign key to any other table is left out: naming the parent would tell
+    the caller that a table outside their role exists and what its key is."""
     parts = [f"{spec.fqn} ({', '.join(spec.columns)})", f"primary key: {', '.join(spec.primary_key)}"]
     if spec.description:
         parts.insert(1, f"holds: {spec.description}")
     for fk in spec.foreign_keys:
+        if visible is not None and fk.ref_table.upper() not in visible:
+            continue
         parts.append(f"foreign key: {fk.column} -> {fk.ref_table}.{fk.ref_column}")
     if spec.time_column:
         parts.append(f"time column: {spec.time_column} (must be bounded in WHERE)")
@@ -153,7 +158,8 @@ class LLMSQLGenerator:
         allowed_domains: frozenset[DataDomain] | None,
     ) -> str:
         context = select_schema_context(query, self._catalog, allowed_domains=allowed_domains)
-        tables = "\n".join(f"- {describe_table(t)}" for t in context)
+        visible = None if allowed_domains is None else frozenset(self._catalog.visible_to(allowed_domains).tables)
+        tables = "\n".join(f"- {describe_table(t, visible)}" for t in context)
         focus = (
             "The question is a diagnostic: pull recent telemetry for the equipment involved."
             if route is Route.DIAGNOSTIC else "Answer the question directly."

@@ -516,3 +516,160 @@ def test_a_review_decision_frees_the_callers_slot(monkeypatch):
     admin = client.post("/v1/dev/token", json={"upn": "avery.admin@contoso.com", "role": "Lakehouse.Admin"}).json()["access_token"]
     client.post("/v1/review/t-held", json={"approved": False}, headers={"Authorization": f"Bearer {admin}"})
     assert main._HOLDS == {}   # freed even though dropping the stored state failed
+
+
+# -- Claude Security, medium effort, 2026-12-10: three LOW findings -------------------------------------------------
+#
+# Each was a place where something outside the caller's role still shaped what the caller saw.
+
+
+def _finance() -> AuthContext:
+    return _operator().model_copy(update={
+        "principal": "fay@contoso.com", "snowflake_role": "FIN_ANALYST",
+        "allowed_domains": frozenset({DataDomain.FINANCE}), "scopes": ("Lakehouse.Finance",),
+    })
+
+
+def test_the_question_scope_verdict_is_the_same_whatever_tables_outside_the_role_hold():
+    """CWE-203: the gate compared the question with every table, so whether it refused told a caller, one guess
+    at a time, which words a hidden table uses. Rewording every hidden table must change nothing."""
+    from quality_eval import build_eval_catalog
+    from question_scope import question_scope_gate
+    from schemas import Catalog
+
+    ctx, real = _finance(), build_eval_catalog()
+    reworded = Catalog(tables={
+        fqn: spec if spec.domain in ctx.allowed_domains else spec.model_copy(update={"description": "zebra quince marmalade"})
+        for fqn, spec in real.tables.items()
+    })
+    own = "SELECT l.amount FROM FIN.LEDGER_000 AS l WHERE l.posted_at >= '2026-01-01' LIMIT 5"
+    questions = [
+        "Show the 10 most recent readings from well pad 001.", "What is the bearing temperature on pump P-101?",
+        "List open work orders for crew 004.", "What is the total spend in business unit 000 over the last 30 days?",
+        "pressure", "vibration", "telemetry", "compressor", "zebra", "marmalade", "equipment register", "sensor readings",
+    ]
+    for question in questions:
+        a, b = question_scope_gate(question, own, ctx, real), question_scope_gate(question, own, ctx, reworded)
+        assert (a.status, a.details) == (b.status, b.details), question
+
+
+def test_the_question_scope_gate_does_not_tell_a_hidden_table_from_a_missing_one():
+    from quality_eval import build_eval_catalog
+    from question_scope import question_scope_gate
+
+    ctx, catalog = _finance(), build_eval_catalog()
+    question = "What is the total spend in business unit 000 over the last 30 days?"
+    for shape in ("SELECT COUNT(*) AS n FROM {t} AS x LIMIT 1",
+                  "SELECT l.amount FROM FIN.LEDGER_000 AS l JOIN {t} AS x ON x.equipment_id = l.equipment_id WHERE l.posted_at >= '2026-01-01' LIMIT 5"):
+        hidden = question_scope_gate(question, shape.format(t="MAINT.EQUIPMENT"), ctx, catalog)
+        missing = question_scope_gate(question, shape.format(t="MAINT.EQUIPMENX"), ctx, catalog)
+        assert (hidden.status, hidden.reasons, hidden.details) == (missing.status, missing.reasons, missing.details), shape
+
+
+def test_a_table_description_leaves_out_a_foreign_key_to_a_table_outside_the_role():
+    """CWE-200: FIN.LEDGER_000 has a key to MAINT.EQUIPMENT. A finance caller was shown that line, by the SQL
+    model's prompt and by the `find_tables` tool (also over MCP): a hidden table's name and its key column."""
+    from llm_agents import LLMSQLGenerator, describe_table
+
+    ledger = DEFAULT_CATALOG.get("FIN.LEDGER_000")
+    assert "MAINT.EQUIPMENT" in describe_table(ledger)   # no caller known: everything, as before
+    visible = frozenset(DEFAULT_CATALOG.visible_to(_finance().allowed_domains).tables)
+    line = describe_table(ledger, visible)
+    assert "MAINT" not in line and "FIN.COST_CENTERS" in line and "FIN.LEDGER_000" in line
+
+    from schemas import Route
+
+    prompt = LLMSQLGenerator(lambda p: "SELECT 1", DEFAULT_CATALOG)._prompt(
+        "What did business unit 000 spend on equipment last month?", Route.TEXT_TO_SQL, None, _finance().allowed_domains)
+    assert "FIN.LEDGER_000" in prompt and "MAINT." not in prompt and "SCADA." not in prompt
+
+
+def test_find_tables_names_no_table_outside_the_role():
+    ctx = _finance()
+    tools = PlatformTools(AgentDeps(), RunLedger(query="q", ctx=ctx, trace_id="t-1"))
+    out = tools.find_tables("What did business unit 000 spend on equipment and maintenance last month?")
+    assert "FIN.LEDGER" in out and "MAINT." not in out and "SCADA." not in out
+
+
+def _passage(i: int, domain: DataDomain, text: str):
+    from schemas import Passage
+
+    return Passage(passage_id=f"p-{domain.value}-{i}", source=f"doc://{domain.value}/{i}", text=text, score=0.0, domain=domain)
+
+
+def test_retrievers_rank_within_what_the_caller_may_read():
+    """CWE-203: the retrievers kept the best few and the graph filtered afterwards, so documents in another domain
+    pushed out the caller's own, and how many the caller got back showed how many of those there were."""
+    from retrieval import BM25Index, HashingEmbedder, HybridRetriever, VectorIndex, VectorRetriever
+
+    words = "bearing temperature alarm limit for the pump"
+    mine = [_passage(0, DataDomain.FINANCE, f"Budget note: the {words} drives the spares budget.")]
+    theirs = [_passage(i, DataDomain.MAINTENANCE, f"The {words} is {80 + i} degrees.") for i in range(12)]
+    dense, sparse = VectorIndex(HashingEmbedder()), BM25Index()
+    dense.add(theirs + mine)
+    sparse.add(theirs + mine)
+    allowed = frozenset({DataDomain.FINANCE})
+    for retriever in (VectorRetriever(dense, top_k=4, min_score=0.0), HybridRetriever(dense, sparse, top_k=4, min_score=0.0)):
+        assert not any(p.domain in allowed for p in retriever(words)), "the test needs the other domain to crowd this one out"
+        found = retriever(words, allowed_domains=allowed)
+        assert [p.passage_id for p in found] == ["p-FINANCE-0"]
+        assert retriever(words, allowed_domains=frozenset()) == []
+    # Rarity is counted within the caller's documents: the score must not move when the other domain's documents change.
+    alone = BM25Index()
+    alone.add(mine)
+    assert sparse.search(words, 4, allowed) == alone.search(words, 4)
+
+
+def test_the_graph_and_the_tools_pass_the_callers_domains_to_a_retriever_that_takes_them():
+    from graph import retrieve_for
+
+    asked: list[object] = []
+
+    def takes(query: str, allowed_domains=None):
+        asked.append(allowed_domains)
+        return []
+
+    def plain(query: str):
+        asked.append("plain")
+        return []
+
+    allowed = frozenset({DataDomain.FINANCE})
+    retrieve_for(takes, "q", allowed)
+    retrieve_for(plain, "q", allowed)
+    assert asked == [allowed, "plain"]
+
+    ctx = _finance()
+    tools = PlatformTools(AgentDeps(retriever=takes), RunLedger(query="q", ctx=ctx, trace_id="t-1"))
+    tools.search_manuals("bearing temperature alarm limit")
+    assert asked[-1] == ctx.allowed_domains
+
+
+def test_the_snowflake_retriever_filters_on_domain_in_the_query():
+    from retrieval import SnowflakeVectorRetriever
+
+    ran: list[tuple[str, tuple]] = []
+
+    class Cursor:
+        def execute(self, sql, params):
+            ran.append((sql, params))
+
+        def fetchall(self):
+            return []
+
+        def close(self):
+            pass
+
+    class Conn:
+        def cursor(self):
+            return Cursor()
+
+        def close(self):
+            pass
+
+    retriever = SnowflakeVectorRetriever(Conn, "DOCS.PASSAGES")
+    retriever("alarm limit", allowed_domains=frozenset({DataDomain.SCADA, DataDomain.MAINTENANCE}))
+    sql, params = ran[-1]
+    assert "IN (%s, %s)" in sql and params[2:] == ("MAINTENANCE", "SCADA")   # bound, not written into the text
+    assert retriever("alarm limit", allowed_domains=frozenset()) == [] and len(ran) == 1   # no domains: no query at all
+    retriever("alarm limit")
+    assert " IN (" not in ran[-1][0]

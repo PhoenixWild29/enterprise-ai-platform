@@ -16,6 +16,7 @@ the warehouse executor are injected through `AgentDeps`. The defaults are
 deterministic simulations so the graph runs with no LLM or Snowflake account.
 """
 
+import inspect
 import json
 import logging
 import re
@@ -150,7 +151,18 @@ def _tokens(text: str) -> set[str]:
     return {t for t in re.findall(r"[a-z0-9][a-z0-9\-]*", text.lower()) if t not in _STOPWORDS}
 
 
-def keyword_retriever(query: str, top_k: int | None = None) -> list[Passage]:
+def retrieve_for(retriever: Retriever, query: str, allowed_domains: frozenset[DataDomain]) -> list[Passage]:
+    """Ask a retriever for passages on behalf of a caller. A retriever that takes `allowed_domains` ranks
+    only what the caller may read; one that does not is asked as before and its result is filtered by the
+    caller of this function, as every result is."""
+    try:
+        takes_domains = "allowed_domains" in inspect.signature(retriever).parameters
+    except (TypeError, ValueError):
+        takes_domains = False
+    return retriever(query, allowed_domains=allowed_domains) if takes_domains else retriever(query)
+
+
+def keyword_retriever(query: str, top_k: int | None = None, allowed_domains: frozenset[DataDomain] | None = None) -> list[Passage]:
     """Lexical retriever: score = share of query terms found in the passage.
 
     It returns every hit unless asked for fewer. The caller drops what the user
@@ -162,6 +174,7 @@ def keyword_retriever(query: str, top_k: int | None = None) -> list[Passage]:
     scored = [
         p.model_copy(update={"score": round(len(q & _tokens(p.text)) / len(q), 4)})
         for p in KNOWLEDGE_BASE
+        if allowed_domains is None or p.domain in allowed_domains
     ]
     hits = sorted((p for p in scored if p.score > 0), key=lambda p: p.score, reverse=True)
     return hits[:top_k]
@@ -382,7 +395,7 @@ MAX_PASSAGES = 4
 def _retrieve(state: AgentState, deps: AgentDeps, node: str) -> dict[str, Any]:
     ctx = _ctx(state)
     try:
-        found = deps.retriever(state["query"])
+        found = retrieve_for(deps.retriever, state["query"], ctx.allowed_domains)
     except Exception as err:  # noqa: BLE001 - a retriever outage is a refusal, not a crash
         log_failure(logger, f"retriever.failed node={node}", err)
         return _refuse(node, f"Evidence retrieval failed ({type(err).__name__}).")

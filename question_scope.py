@@ -8,13 +8,10 @@ rows were released as the answer. Asked for salaries from an HR system the
 platform does not hold, it read sensor telemetry instead, and that was
 released too. Nothing unsafe ran; the answer was to a different question.
 
-This gate compares the question with the query, in code, four ways:
+This gate compares the question with the query, in code, three ways:
 
     change      the question asks to change data and asks nothing else. This
                 platform only reads, so no SELECT answers it.
-    entitled    the question points much more firmly at data outside the
-                caller's role than at anything inside it, and the query reads
-                nothing the question is firmly about.
     subject     every table the query reads must be one the question has a
                 word for, or be joined by key to one that is, or be keyed to
                 a table the question points at.
@@ -22,6 +19,12 @@ This gate compares the question with the query, in code, four ways:
                 (well pad 004), the query must not read another unit's table
                 of the same family. Other families are not judged: readings
                 from one pad may fairly need its equipment or work orders.
+
+Only the tables the caller may read take part in any of them. An earlier
+version also refused when the question pointed more firmly at tables outside
+the caller's role; that made the verdict depend on those tables' words, which
+a caller could then learn one guess at a time. A question about another
+domain's data is still refused when the query reads nothing it has a word for.
 
 It is word matching against the catalog, not understanding, and it is only
 as good as the catalog's descriptions. It cannot tell whether the right
@@ -110,7 +113,6 @@ _DONE = r"(?:removed|deleted|dropped|closed|reopened|changed|updated|corrected|f
 _MADE_SO = re.compile(rf"(?<!that )(?<!which )(?<!who )\b(?:(?:need|want)s?\b(?:\s+[\w'-]+){{1,8}}?\s+{_DONE}\b|"
                       rf"(?:needs?|should|must|ha(?:s|ve) to|ought to)\s+(?:to\s+)?be\s+(?:{_DONE}|set|marked|today|tomorrow|yesterday|\d)\w*)")
 MIN_SUBJECT_SCORE = 2   # how firmly a question must point at a table before that is acted on
-ENTITLED_MARGIN = 2     # how much more firmly it must point outside the caller's role than inside it
 SCOPE_MODES = ("observe", "enforce", "off")
 
 
@@ -142,8 +144,8 @@ def resolve_scope_mode(mode: str, catalog: Catalog) -> str:
 
 
 def public(result: GateResult) -> GateResult:
-    """The result as it may be recorded where a caller can see it. Which of `entitled` and `subject` refused would
-    tell a caller whether a phrase is used by data outside their role, so both are recorded as one."""
+    """The result as it may be recorded where a caller can see it. The `subject` check is recorded under a plain
+    label. (`entitled` is a check that no longer exists; a stored result may still carry it.)"""
     if result.details.get("scope_check") in ("entitled", "subject"):
         return result.model_copy(update={"details": result.details | {"scope_check": "not the question"}})
     return result
@@ -249,13 +251,13 @@ def _related(a: TableSpec, b: TableSpec) -> bool:
     return any(fk.ref_table == b.fqn for fk in a.foreign_keys) or any(fk.ref_table == a.fqn for fk in b.foreign_keys)
 
 
-# One reason for both. This narrows, and does not close, what a caller can learn about other domains: whether a
-# question is refused at all still depends on whether its words are used by tables outside the caller's role.
+# One reason for every "not the question" refusal. The verdict itself is worked out from the caller's own tables
+# only, so neither the reason nor whether there is a refusal says anything about tables outside the caller's role.
 _NOT_THE_QUESTION = "The query does not read what the question asks about, or the question is about data outside your role."
 
 
 def question_scope_gate(question: str, sql: str | None, ctx: AuthContext, catalog: Catalog) -> GateResult:
-    """Refuse a query that does not belong to the question. See the module docstring for what the four checks are."""
+    """Refuse a query that does not belong to the question. See the module docstring for what the three checks are."""
     def refuse(check: str, reason: str) -> GateResult:
         return GateResult(gate=GATE_QUESTION_SCOPE, status=GateStatus.REFUSED, reasons=[reason], details={"scope_check": check})
 
@@ -268,21 +270,19 @@ def question_scope_gate(question: str, sql: str | None, ctx: AuthContext, catalo
     except Exception:  # noqa: BLE001 - a query that cannot be read cannot be shown to belong to the question
         return refuse("unreadable", "The query could not be read, so it cannot be compared with the question.")
 
-    known = _profile(catalog)
+    # Only the tables the caller may read take part. If a table outside the caller's role could change this
+    # gate's verdict, the verdict would tell the caller which words that table uses: one refusal per guess.
+    # A question about data in another domain is still refused when the query reads nothing it has a word
+    # for (the subject check below); what is given up is the case where the query's table shares a word with it.
+    known = {fqn: k for fqn, k in _profile(catalog).items() if k.spec.domain in ctx.allowed_domains}
     subject, numbered = subject_words(question), _numbered(question)
     score = {fqn: len(subject & k.words) + len(numbered & k.numbered) for fqn, k in known.items()}
-    mine = [fqn for fqn, k in known.items() if k.spec.domain in ctx.allowed_domains]
-    read = sorted({spec.fqn for spec in (resolve_table(t, catalog) for t in root.find_all(exp.Table)) if spec is not None})
+    mine = list(known)
+    # A table outside the caller's role is treated exactly as a name that is not in the catalog: it is not
+    # counted as read. The authorization gate refuses such a query; this one must not tell the two apart.
+    read = sorted({spec.fqn for spec in (resolve_table(t, catalog) for t in root.find_all(exp.Table)) if spec is not None and spec.fqn in known})
     if not read:
         return refuse("subject", _NOT_THE_QUESTION)
-    best_read = max(score[fqn] for fqn in read)
-
-    # entitled: the question points at data outside the caller's role more firmly than at anything inside it, and
-    # the query reads nothing the question is firmly about. A caller whose own tables are what the question names
-    # is not refused because another domain happens to share words with it.
-    barred = max((s for fqn, s in score.items() if known[fqn].spec.domain not in ctx.allowed_domains), default=0)
-    if barred >= max((score[fqn] for fqn in mine), default=0) + ENTITLED_MARGIN and best_read < MIN_SUBJECT_SCORE:
-        return refuse("entitled", _NOT_THE_QUESTION)
 
     # The tables the question points at most firmly, among those the caller may read.
     top = max((score[fqn] for fqn in mine), default=0)
