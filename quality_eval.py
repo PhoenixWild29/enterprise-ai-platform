@@ -846,6 +846,7 @@ class CaseResult:
     rows: int
     sql: str | None
     stable: bool = True   # same verdict on every repeat
+    refusal: str = ""    # the platform's reason when it refused, as the caller was shown it: without it a refusal cannot be diagnosed from a report
     scope: str = ""      # what the question-scope gate did on the recorded run: "", "refused: <check>" or "would refuse: <check>"
 
 
@@ -884,6 +885,7 @@ def run_system(runtime: str, model: ModelUnderTest, catalog: Catalog, expected: 
     for case in CASES:
         verdicts: list[Verdict] = []
         notes: list[str] = []
+        refusals: list[str] = []
         outcome: dict[str, Any] = {}
         executed: list[list[dict[str, Any]]] = []
         for _ in range(repeats):
@@ -901,6 +903,7 @@ def run_system(runtime: str, model: ModelUnderTest, catalog: Catalog, expected: 
                 verdict = Verdict(False, "error")
             verdicts.append(verdict)
             notes.append(scope_note(outcome))
+            refusals.append(" ".join(str(outcome.get("refusal_reason") or "").split())[:200])
             in_a_row = in_a_row + 1 if verdict.reason in ("model error", "error") else 0
             if in_a_row >= MAX_CONSECUTIVE_MODEL_ERRORS:
                 raise ModelUnavailable(f"{model.name} on {runtime}: no usable run for {in_a_row} runs in a row "
@@ -914,6 +917,7 @@ def run_system(runtime: str, model: ModelUnderTest, catalog: Catalog, expected: 
             case.case_id, case.tier, case.split, case.expect, recorded.passed, recorded.reason,
             status.value if isinstance(status, GateStatus) else str(status), len(executed[-1]) if executed else 0,
             outcome.get("generated_sql"), stable=len({(v.passed, v.reason) for v in verdicts}) == 1, scope=notes[verdicts.index(recorded)],
+            refusal=refusals[verdicts.index(recorded)],
         ))
     result.seconds = round(time.perf_counter() - started, 2)
     if runtime == "langgraph" and model.calls() is not None:
