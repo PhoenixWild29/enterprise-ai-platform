@@ -91,7 +91,7 @@ N_REFUSAL = "refusal"
 logger = logging.getLogger("platform.graph")
 
 type RouterFn = Callable[[str], Route]
-type Retriever = Callable[[str], list[Passage]]
+type Retriever = Callable[..., list[Passage]]   # (query) or (query, allowed_domains=...); see retrieve_for
 type SQLGenerator = Callable[[str, Route, frozenset[DataDomain]], str]
 type SQLExecutor = Callable[[str, AuthContext, Catalog], list[dict[str, Any]]]
 type Synthesizer = Callable[[str, list[Passage]], tuple[str, list[Citation]]]
@@ -156,7 +156,10 @@ def retrieve_for(retriever: Retriever, query: str, allowed_domains: frozenset[Da
     only what the caller may read; one that does not is asked as before and its result is filtered by the
     caller of this function, as every result is."""
     try:
-        takes_domains = "allowed_domains" in inspect.signature(retriever).parameters
+        # The signature of the callable itself: a wrapper that took on another function's signature with
+        # functools.wraps is asked the way the wrapper can be called.
+        params = inspect.signature(retriever, follow_wrapped=False).parameters.values()
+        takes_domains = any(p.name == "allowed_domains" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
     except (TypeError, ValueError):
         takes_domains = False
     return retriever(query, allowed_domains=allowed_domains) if takes_domains else retriever(query)

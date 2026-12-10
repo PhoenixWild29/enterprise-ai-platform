@@ -277,7 +277,6 @@ def question_scope_gate(question: str, sql: str | None, ctx: AuthContext, catalo
     known = {fqn: k for fqn, k in _profile(catalog).items() if k.spec.domain in ctx.allowed_domains}
     subject, numbered = subject_words(question), _numbered(question)
     score = {fqn: len(subject & k.words) + len(numbered & k.numbered) for fqn, k in known.items()}
-    mine = list(known)
     # A table outside the caller's role is treated exactly as a name that is not in the catalog: it is not
     # counted as read. The authorization gate refuses such a query; this one must not tell the two apart.
     read = sorted({spec.fqn for spec in (resolve_table(t, catalog) for t in root.find_all(exp.Table)) if spec is not None and spec.fqn in known})
@@ -285,8 +284,8 @@ def question_scope_gate(question: str, sql: str | None, ctx: AuthContext, catalo
         return refuse("subject", _NOT_THE_QUESTION)
 
     # The tables the question points at most firmly, among those the caller may read.
-    top = max((score[fqn] for fqn in mine), default=0)
-    pointed = [fqn for fqn in mine if score[fqn] == top] if top >= MIN_SUBJECT_SCORE else []
+    top = max((score[fqn] for fqn in known), default=0)
+    pointed = [fqn for fqn in known if score[fqn] == top] if top >= MIN_SUBJECT_SCORE else []
 
     # subject: every table read is one the question has a word for, or is joined by key to one that is, or is
     # keyed to a table the question points at (looking a pump up in the register on the way to its readings).
@@ -434,8 +433,8 @@ def scope_verifier_from_env() -> ModelScopeCheck | None:
 def check_scope(question: str, sql: str | None, ctx: AuthContext, catalog: Catalog, verifier: ModelScopeCheck | None = None) -> GateResult:
     """The whole gate as the runtimes call it: the word matching, then the model if one is configured and the
     word matching passed, with the result as it may be shown to a caller. Both runtimes call this after the
-    authorization gate, which is what makes the tables shown to the model ones the caller may read. Called on a
-    query that has not been authorized, it would show the model that query's tables."""
+    authorization gate. The tables shown to the model are ones the caller may read either way: the word matching
+    counts no other table as read."""
     result = question_scope_gate(question, sql, ctx, catalog)
     if result.passed and verifier is not None:
         result = verifier(question, [catalog.tables[fqn] for fqn in result.details["tables"]])

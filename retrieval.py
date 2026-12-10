@@ -23,6 +23,8 @@ from typing import Any, Protocol
 from schemas import DataDomain, Passage
 
 OVERFETCH = 5
+MIN_DOCS_FOR_RARITY = 20                      # below this many documents, a word appearing once is not "rare"
+_IDENTIFIER_LIKE = re.compile(r"\d")          # a fault code, part number or tag: P-101, E42
 
 # The data domains a caller may read. None means no caller is known and nothing is filtered.
 type Domains = frozenset[DataDomain] | set[DataDomain] | None
@@ -170,6 +172,7 @@ class BM25Index:
         self._terms: list[dict[str, int]] = []
         self._doc_freq: dict[str, int] = {}
         self._total_len = 0
+        self._by_domains: dict[frozenset[DataDomain], tuple[list[tuple[dict[str, int], Passage]], float, dict[str, int]]] = {}
 
     @staticmethod
     def _tokens(text: str) -> list[str]:
@@ -185,6 +188,22 @@ class BM25Index:
             self._passages.append(passage)
             self._terms.append(counts)
             self._total_len += sum(counts.values())
+        self._by_domains.clear()
+
+    def _within(self, domains: frozenset[DataDomain]) -> tuple[list[tuple[dict[str, int], Passage]], float, dict[str, int]]:
+        """The passages in these domains with their own statistics, worked out once per set of domains."""
+        cached = self._by_domains.get(domains)
+        if cached is None:
+            pairs = [(counts, passage) for counts, passage in zip(self._terms, self._passages) if passage.domain in domains]
+            doc_freq: dict[str, int] = {}
+            for counts, _ in pairs:
+                for token in counts:
+                    doc_freq[token] = doc_freq.get(token, 0) + 1
+            avg_len = sum(sum(counts.values()) for counts, _ in pairs) / len(pairs) if pairs else 0.0
+            if len(self._by_domains) > 64:
+                self._by_domains.clear()
+            cached = self._by_domains[domains] = (pairs, avg_len, doc_freq)
+        return cached
 
     def search(self, query: str, top_k: int = 4, domains: Domains = None) -> list[tuple[float, Passage]]:
         """(keyword confidence, passage), best BM25 score first. Confidence is
@@ -200,11 +219,10 @@ class BM25Index:
         else:
             # Rank within what the caller may see, with rarity counted there too: how rare a word is
             # across documents the caller cannot read would otherwise show in the caller's own scores.
-            pairs = [(counts, passage) for counts, passage in zip(self._terms, self._passages) if passage.domain in domains]
+            pairs, avg_len, doc_freq = self._within(frozenset(d for d in domains if d is not None))
             if not pairs:
                 return []
-            n, avg_len = len(pairs), sum(sum(counts.values()) for counts, _ in pairs) / len(pairs)
-            doc_freq = {term: sum(1 for counts, _ in pairs if counts.get(term)) for term in terms}
+            n = len(pairs)
         scored: list[tuple[float, float, Passage]] = []
         for counts, passage in pairs:
             length = sum(counts.values()) or 1
@@ -212,11 +230,15 @@ class BM25Index:
             for term in terms:
                 tf = counts.get(term, 0)
                 if tf:
-                    idf = math.log(1 + (n - doc_freq[term] + 0.5) / (doc_freq[term] + 0.5))
+                    idf = math.log(1 + (n - doc_freq.get(term, 0) + 0.5) / (doc_freq.get(term, 0) + 0.5))
                     score += idf * tf * (self._k1 + 1) / (tf + self._k1 * (1 - self._b + self._b * length / (avg_len or 1)))
             if score > 0:
                 matched = [t for t in terms if counts.get(t)]
-                specific = len(matched) >= 2 or doc_freq[matched[0]] == 1
+                # One matched word is evidence only when it is rare, and "appears once" says that only of a
+                # collection big enough for it to mean something or of a word shaped like an identifier.
+                # Among a caller's handful of documents nearly every word appears once.
+                rare = doc_freq.get(matched[0], 0) == 1 and (n >= MIN_DOCS_FOR_RARITY or _IDENTIFIER_LIKE.search(matched[0]) is not None)
+                specific = len(matched) >= 2 or rare
                 scored.append((score, len(matched) / len(terms) if specific else 0.0, passage))
         scored.sort(key=lambda item: -item[0])
         return [(round(coverage, 4), passage) for _, coverage, passage in scored[:top_k]]
@@ -256,7 +278,9 @@ class SnowflakeVectorRetriever:
     EMBEDDING VECTOR(FLOAT, 768) built with the same embedding model.
     Given the caller's data domains it filters on them in the query, so the
     ranking is over what the caller may see. The graph filters again after
-    retrieval. Rows with no recognised domain are never returned.
+    retrieval. Rows with no recognised domain are never returned. Store the
+    domain as the bare upper-case name: the query's filter trims spaces only,
+    so a value with a stray tab or newline is not returned to anyone.
     """
 
     def __init__(
@@ -273,7 +297,7 @@ class SnowflakeVectorRetriever:
     def __call__(self, query: str, allowed_domains: Domains = None) -> list[Passage]:
         if not query.strip() or (allowed_domains is not None and not allowed_domains):
             return []
-        names = sorted(d.value for d in allowed_domains) if allowed_domains is not None else []
+        names = sorted(DataDomain(d).value for d in allowed_domains) if allowed_domains is not None else []
         only = f" AND UPPER(TRIM(domain)) IN ({', '.join(['%s'] * len(names))})" if names else ""
         sql = (
             "SELECT passage_id, source, text, domain, "

@@ -673,3 +673,66 @@ def test_the_snowflake_retriever_filters_on_domain_in_the_query():
     assert retriever("alarm limit", allowed_domains=frozenset()) == [] and len(ran) == 1   # no domains: no query at all
     retriever("alarm limit")
     assert " IN (" not in ran[-1][0]
+
+
+def test_the_graph_passes_the_callers_domains_to_the_retriever():
+    """Found by review: the test above covered the tools and not the graph."""
+    from graph import run_query
+
+    asked: list[object] = []
+
+    def takes(query: str, allowed_domains=None):
+        asked.append(allowed_domains)
+        return []
+
+    ctx = _operator()
+    graph = build_graph(AgentDeps(retriever=takes))
+    for question in ("What is the bearing temperature alarm limit for pump P-101?", "Why is pump P-101 vibrating more than usual?"):
+        before = len(asked)
+        run_query(question, ctx, graph)
+        assert asked[before:] and all(domains == ctx.allowed_domains for domains in asked[before:]), question
+
+
+def test_retrieve_for_asks_each_kind_of_retriever_the_way_it_can_be_called():
+    import functools
+
+    from graph import retrieve_for
+
+    allowed, got = frozenset({DataDomain.FINANCE}), []
+
+    def aware(query: str, allowed_domains=None):
+        got.append(("aware", allowed_domains))
+        return []
+
+    @functools.wraps(aware)
+    def wrapper(query: str):          # looks like `aware` to a naive signature check, but takes one argument
+        got.append(("wrapper", None))
+        return []
+
+    def open_ended(query: str, **options):
+        got.append(("open", options.get("allowed_domains")))
+        return []
+
+    for retriever in (aware, wrapper, open_ended, functools.partial(aware)):
+        retrieve_for(retriever, "q", allowed)
+    assert got == [("aware", allowed), ("wrapper", None), ("open", allowed), ("aware", allowed)]
+
+
+def test_one_common_word_in_a_callers_few_documents_is_not_evidence():
+    """Found by review: counting rarity within the caller's documents made every word in a small set "rare",
+    so two off-topic notes that each shared one word with the question cleared the thin-set gate."""
+    from retrieval import BM25Index, HashingEmbedder, HybridRetriever, VectorIndex
+
+    theirs = [_passage(i, DataDomain.MAINTENANCE, f"Replace the pump seal on unit {i} when it weeps.") for i in range(30)]
+    mine = [_passage(0, DataDomain.FINANCE, "Quarterly budget covers one pump purchase."),
+            _passage(1, DataDomain.FINANCE, "Invoices carry the supplier seal and signature.")]
+    dense, sparse = VectorIndex(HashingEmbedder()), BM25Index()
+    dense.add(theirs + mine)
+    sparse.add(theirs + mine)
+    allowed = frozenset({DataDomain.FINANCE})
+    assert all(confidence == 0.0 for confidence, _ in sparse.search("pump seal", 4, allowed))
+    # An identifier still counts on its own, however few documents there are.
+    sparse.add([_passage(2, DataDomain.FINANCE, "Purchase order for compressor K-204 approved.")])
+    hits = dict((p.passage_id, c) for c, p in sparse.search("K-204 status", 4, allowed))
+    assert hits.get("p-FINANCE-2", 0) > 0
+    del dense, HybridRetriever

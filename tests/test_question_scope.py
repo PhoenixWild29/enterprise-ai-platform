@@ -266,7 +266,7 @@ def test_what_a_caller_can_see_does_not_say_which_of_two_checks_refused():
     for a made-up one, so one probe told an operator which phrases are business units."""
     seen = set()
     for question in ("What did Midstream operations do in total?", "What did Zzyzx operations do in total?"):
-        assert _check(question, TELEMETRY.format("000")) in ("entitled", "subject")
+        assert _check(question, TELEMETRY.format("000")) == "subject"
         for mode in ("observe", "enforce"):
             ledger = RunLedger(query=question, ctx=qe.context_for("dana"), trace_id="t")
             PlatformTools(_deps(mode, "", LocalWarehouse(CATALOG)), ledger).run_sql(TELEMETRY.format("000"))
