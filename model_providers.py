@@ -176,6 +176,11 @@ class EmptyReply(RuntimeError):
     """The provider answered with no text."""
 
 
+class Declined(RuntimeError):
+    """The model answered, and its answer was a refusal to reply. This is the model's decision, not an
+    outage: it is counted apart from errors and never retried."""
+
+
 def _retryable(err: Exception) -> bool:
     """Retry what waiting can fix. A spent budget, a bad key or a malformed request will fail the same way again."""
     if type(err).__name__ == "BudgetExceeded":
@@ -217,6 +222,7 @@ class MeteredCompletion:
     failures: int = 0
     errors: int = 0
     empty_replies: int = 0
+    declined: int = 0
     cache_write_failed: bool = False
 
     def _path(self, prompt: str) -> Path | None:
@@ -250,6 +256,9 @@ class MeteredCompletion:
                     self.empty_replies += 1
                     raise EmptyReply(f"{self.name} returned an empty reply")
                 break
+            except Declined:
+                self.declined += 1
+                raise
             except Exception as err:  # noqa: BLE001 - any provider error is counted, retried if that could help, then surfaced
                 last = err
                 self.failures += 1
@@ -292,7 +301,13 @@ def _anthropic_completion(spec: ModelSpec) -> Completion:
 
     def complete(prompt: str) -> str:
         message = client.messages.create(model=spec.model_id, max_tokens=MAX_OUTPUT_TOKENS, messages=[{"role": "user", "content": prompt}])
-        return "".join(block.text for block in message.content if block.type == "text")
+        text = "".join(block.text for block in message.content if block.type == "text")
+        if not text.strip():
+            reason = str(getattr(message, "stop_reason", None))
+            if reason == "refusal":
+                raise Declined(f"{spec.model_id} declined to reply (stop_reason=refusal)")
+            raise EmptyReply(f"{spec.model_id} returned no text (stop_reason={reason})")
+        return text
 
     return complete
 

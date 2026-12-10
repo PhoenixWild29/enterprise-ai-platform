@@ -113,14 +113,30 @@ ENTITLED_MARGIN = 2     # how much more firmly it must point outside the caller'
 SCOPE_MODES = ("observe", "enforce", "off")
 
 
+AUTO = "auto"
+
+
 def scope_mode() -> str:
-    """QUESTION_SCOPE: `observe` (default) runs the gate and records what it would have refused without refusing
-    it; `enforce` refuses; `off` does not run it. Observe is the default because the gate is word matching whose
-    false refusals have only been measured on invented questions: see what it would do before letting it do it."""
-    mode = (os.environ.get("QUESTION_SCOPE") or "observe").strip().lower()
-    if mode not in SCOPE_MODES:
-        raise ValueError(f"QUESTION_SCOPE must be one of {', '.join(SCOPE_MODES)} (got {mode!r}).")
+    """QUESTION_SCOPE: `enforce` refuses; `observe` runs the gate and records what it would have refused without
+    refusing it; `off` does not run it. Unset, or `auto`, lets the catalog decide: see `resolve_scope_mode`."""
+    mode = (os.environ.get("QUESTION_SCOPE") or AUTO).strip().lower()
+    if mode != AUTO and mode not in SCOPE_MODES:
+        raise ValueError(f"QUESTION_SCOPE must be one of {', '.join((AUTO, *SCOPE_MODES))} (got {mode!r}).")
     return mode
+
+
+def resolve_scope_mode(mode: str, catalog: Catalog) -> str:
+    """What `auto` means for this catalog: enforce when every table says what it holds, observe otherwise.
+
+    The gate matches the question's words against the tables' names and descriptions. Measured on invented
+    questions: with a description on every table it let through 59 of 60 fair questions and, on three Claude
+    models, would have refused none of the questions they answered correctly while catching the must-refuse
+    cases they got past the other gates. On a catalog with no descriptions it refused 8 of 60 fair questions.
+    So it enforces where it has been shown to cost little, and only watches where it has been shown to cost."""
+    if mode != AUTO:
+        return mode
+    tables = list(catalog.tables.values())
+    return "enforce" if tables and all(spec.description.strip() for spec in tables) else "observe"
 
 
 def public(result: GateResult) -> GateResult:

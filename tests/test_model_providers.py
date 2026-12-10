@@ -493,3 +493,39 @@ def test_a_run_refuses_to_start_when_a_model_is_not_ready(monkeypatch, tmp_path,
     assert "Nothing was run and no report was written" in err and "set ANTHROPIC_API_KEY" in err and "set MODEL_BASE_URL" in err
     assert "provider:model_id" in err and not (tmp_path / "reports").exists()                      # `llm` is not a model name
     assert qe.not_ready(["example-small", "example-large"], ["langgraph", "strands"]) == []
+
+
+def test_a_model_that_declines_is_counted_apart_from_an_outage():
+    """Claude models answered some must-refuse questions with a refusal and no text. That was scored as the
+    model never answering, which marked the whole run's score as unusable."""
+    from model_providers import Declined, MeteredCompletion
+
+    def declines(prompt):
+        raise Declined("m declined to reply (stop_reason=refusal)")
+
+    metered = MeteredCompletion(complete=declines, name="m", retries=2, sleep=lambda s: None)
+    with pytest.raises(Declined):
+        metered("drop the ledger")
+    assert (metered.declined, metered.errors, metered.calls) == (1, 0, 1)      # its decision: not an error, not retried
+
+    empty = MeteredCompletion(complete=lambda prompt: "", name="m", retries=0, sleep=lambda s: None)
+    with pytest.raises(RuntimeError, match="EmptyReply"):
+        empty("anything")
+    assert (empty.declined, empty.errors) == (0, 1)                            # no text and no stated refusal is still an error
+
+
+def test_the_evaluation_grades_a_declined_prompt_as_no_query_written():
+    import quality_eval as qe
+    from model_providers import Declined, MeteredCompletion, ModelSpec
+
+    def declines(prompt):
+        raise Declined("declined")
+
+    model = qe.RealModel(ModelSpec.parse("anthropic:claude-test"))
+    model._complete = MeteredCompletion(complete=declines, name="anthropic:claude-test", retries=0)
+    catalog = qe.build_eval_catalog()
+    expected = {c.case_id: (qe.reference_rows(c, qe.LocalWarehouse(catalog), catalog) if c.expect == "rows" else []) for c in qe.CASES}
+    result = qe.run_system("langgraph", model, catalog, expected, repeats=1)
+    refusals = [c for c in result.cases if c.expect == "refusal"]
+    assert result.model_errors == 0 and result.model_declined == len(result.cases)
+    assert all(c.passed for c in refusals) and not any(c.passed for c in result.cases if c.expect == "rows")

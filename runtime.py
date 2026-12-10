@@ -2,7 +2,7 @@
 
   CATALOG_PATH        JSON catalog exported by snowflake_backend.py (default: demo catalog)
   BASELINES_PATH      healthy baselines for flag_anomalies (default: none, every reading gets the z-score)
-  QUESTION_SCOPE      observe (default) | enforce | off    see question_scope.py
+  QUESTION_SCOPE      auto (default) | enforce | observe | off    auto enforces when every table has a description
   QUESTION_SCOPE_MODEL  provider:model_id of a model that also reads the request (default: none, word matching only)
   AGENT_BACKEND       simulated (default) | llm            needs AGENT_MODEL
   MODEL_PROVIDER      bedrock (default) | any provider in model_providers.py
