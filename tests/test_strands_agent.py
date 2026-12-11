@@ -219,3 +219,25 @@ def test_memory_is_recalled_as_data_and_writes_are_gated():
     assert "I work night shift at the Canonsburg plant" in stored and not any("approve" in t for t in stored)
     assert memory.recall(_user("bob.ops@contoso.com")) == []  # another person's memory is never recalled
     assert all(r.scope is MemoryScope.USER for r in memory.recall(dana))
+
+
+def test_manual_search_stops_looking_after_two_thin_results():
+    """Measured on 2026-12-11: asked for a count by site, the agent reworded a manual search six times and had
+    no tool calls left for the query. The tool now says where such answers come from and stops after two."""
+    from graph import AgentDeps
+    from platform_tools import MAX_THIN_SEARCHES, SEARCH_EXHAUSTED, TABLES_HINT, PlatformTools, RunLedger
+
+    asked: list[str] = []
+
+    def nothing(query: str):
+        asked.append(query)
+        return []
+
+    ledger = RunLedger(query="q", ctx=_user(), trace_id="t")
+    tools = PlatformTools(AgentDeps(retriever=nothing), ledger)
+    replies = [tools.search_manuals(f"site definition {i}") for i in range(5)]
+    assert MAX_THIN_SEARCHES == 2 and len(asked) == 2                       # the third and later never reach the retriever
+    assert all(r.startswith("REFUSED") for r in replies)
+    assert TABLES_HINT in replies[0] and TABLES_HINT in replies[1]
+    assert all(SEARCH_EXHAUSTED in r for r in replies[2:])
+    assert not ledger.passages and ledger.thin_searches == 2

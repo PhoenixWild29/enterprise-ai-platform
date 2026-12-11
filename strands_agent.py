@@ -52,7 +52,8 @@ ROUTE = "strands_agent"
 SYSTEM_PROMPT = """You answer questions for plant engineers and operators at an industrial company.
 
 You can only learn facts through your tools:
-- search_manuals: passages from manuals, procedures and policies.
+- search_manuals: passages from manuals, procedures and policies: how to do something, a limit, a threshold.
+  Not for a count, list, total or reading; those come from tables. If it finds too little, do not reword and retry.
 - find_tables: the governed tables you may query for a question, with keys and time columns.
 - run_sql: one read-only Snowflake SELECT. Use only tables from find_tables, schema-qualified. Every table
   with a time column needs a WHERE lower bound on it. Join only on listed keys. End with LIMIT of at most 1000.
