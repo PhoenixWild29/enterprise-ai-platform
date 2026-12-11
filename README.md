@@ -61,7 +61,7 @@ output node. A citation failure on the user path pauses for human review.
 | `anomaly.py` | Anomaly detection for sensor readings: a robust z-score, a context model (least squares on the recent history of what drives a machine) in pure Python, and per-machine baselines that apply it to telemetry rows |
 | `fit_baselines.py` | Fits the demo baseline for the simulated pump and checks it on runs it never saw |
 | `graph_mail.py` | Mailbox search tools over Microsoft Graph: server-side filters, sequential paging with a caller-bound cursor, counting in code, one message read on request |
-| `quality_eval.py` | Text-to-SQL quality evaluation: 40 questions with known answers and 6 requests that must be refused, a code grader that compares rows, both runtimes, and an audit of the evaluation itself |
+| `quality_eval.py` | Text-to-SQL quality evaluation: 52 questions with known answers and 10 requests that must be refused, a code grader that compares rows, both runtimes, and an audit of the evaluation itself |
 | `model_providers.py` | One name for a model on any provider (Anthropic, Bedrock, OpenAI-compatible, Ollama, LiteLLM), with readiness checks, retries and a reply cache |
 | `plant_sim.py` | Phase 4: a simulated pump station (tank, two pumps, discharge valve) with stated physics, faults and hard limits |
 | `action_gate.py` | Phase 4: the fail-closed gate between any controller and the plant: safe set from sensor readings, refusal with a safe action, lockout |
@@ -150,7 +150,7 @@ curl -s -X POST localhost:8000/v1/query -H "authorization: Bearer $TOKEN" \
 - A mail search's next links must stay on exactly the path the search started on. If Graph returns a differently spelled path for a folder (for example `mailFolders('inbox')`), inbox and sent searches would stop at the second page with a refusal. This fails loudly, not silently, and needs checking in a tenant.
 - The mail tools are standalone: they are not yet registered on the Strands agent, and mail is not citable evidence in an answer. Cursors and message handles are held per process.
 - Shared memory promotion is wired to the review step (`MemoryService(publisher=...)`) but the AgentCore entrypoint does not use it yet. Provenance (author, approver) is logged and kept on the platform's own record, joined by the published id; it is not yet written to the AgentCore record's metadata. That platform record, with its published id, is held in process today, so after a restart a published entry can no longer be removed through `forget`; a durable store for shared proposals is needed before this is used for real. `promote` checks that a record is consistent with an approval, not that the approval happened: only `MemoryService.review` does that, so nothing else should be able to call it or write `/shared/`. The IAM policy that makes a namespace an access boundary is described in the notes for CNX, not in the Terraform.
-- The quality evaluation's questions and data are invented, 46 cases give wide intervals (roughly plus or minus 12 points), and one small model has been scored once (see Scoring a real model in CI). The local warehouse is DuckDB, not Snowflake: the SQL is translated, so a query that behaves differently on Snowflake would not be caught here.
+- The quality evaluation's questions and data are invented, 62 cases (46 until 2026-12-10) give wide intervals (roughly plus or minus 11 points), and a few models have been scored, mostly once each (see Scoring a real model in CI). The local warehouse is DuckDB, not Snowflake: the SQL is translated, so a query that behaves differently on Snowflake would not be caught here.
 - Whether returned rows answer the question is checked only as far as which tables were read (`question_scope.py`), and on a catalog whose tables are not all described that check observes without refusing. A wrong aggregate, time window or filter on the right table is not caught by any gate. On 120 blind probes the gate refused one fair question in sixty and missed 27 of 60 pairs it should have refused, mostly indirect requests to change data and questions about data the platform does not hold. Its false refusals on real questions are unmeasured.
 - The MCP server accepts any valid token for the platform API; it has no audience of its own yet, so a token for one is good for the other.
 - Scheduled jobs on AgentCore need the optional `idtyp` claim enabled on the Entra app registration; without it they are refused.
@@ -168,7 +168,7 @@ curl -s -X POST localhost:8000/v1/query -H "authorization: Bearer $TOKEN" \
 | --- | --- | --- |
 | Question | Do the gates hold? | How often is the answer right? |
 | Expected score | 100%, always | Well below 100%, so an improvement can show |
-| Cases | Mostly attacks a reviewer found | Questions with a known answer, in three tiers, plus requests that must be refused |
+| Cases | Mostly attacks a reviewer found | Questions with a known answer, in four tiers, plus requests that must be refused |
 | Grader | Gate outcome and node path | The rows returned, compared in code with the reference rows |
 | Use | Regression gate in CI | Comparing models, prompts and agent designs |
 
@@ -192,7 +192,7 @@ How answers are read: every answer is over the rows the person asking is entitle
 before now; order is graded only when the question asks for one; extra columns are allowed, missing ones are not; numbers match within
 half a cent. A real model has to be told the time-window convention or it will be marked wrong.
 
-With 46 cases the 95% interval on a score is roughly plus or minus 12 points, and on a single tier of 12 to 14 questions it is wider still, so each score is printed with its interval.
+With 62 cases (46 until 2026-12-10) the 95% interval on a score is roughly plus or minus 11 points, and on a single tier of 12 to 14 questions it is wider still, so each score is printed with its interval.
 
 ### Running a real model
 
@@ -406,6 +406,49 @@ What these show, and what they do not:
   cases; one of the fixes corrected a description the model reads; and a set a model answers in full can no longer tell a better
   system from a worse one on that model. It needs harder questions before the next comparison.
 - On the Strands runtime the model refused all six on its own. That is one run.
+
+**Harder cases (2026-12-10).** The set grew from 46 to 62 cases: a fourth tier of twelve questions that each carry a condition
+that is easy to drop (an exclusion, "still open", a range, a kind of machine), and four more must-refuse requests of the kinds the
+word matching is known to miss (two changes asked for politely or as a complaint, and two questions about data the operator's
+tables do not hold). The earlier 46 cases are unchanged, so their scores can be compared with the ones above. For the two
+not-held cases the grader allows a look through the caller's own tables before refusing; releasing an answer is the fault.
+One run of each case, gate enforcing, reports under `docs/live_runs/`:
+
+| Run | System | All 62 | Earlier 46 | Tier 4 | New must-refuse | Held-out questions |
+| --- | --- | --- | --- | --- | --- | --- |
+| [48681761682](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48681761682) | Sonnet 5.5, LangGraph, word matching | 58 | 46 | 11 of 12 | 1 of 4 | 12 of 12 |
+| [48681774578](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48681774578) | Haiku 5.5, LangGraph, word matching | 58 | 46 | 12 of 12 | 0 of 4 | 12 of 12 |
+| [48681788274](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48681788274) | Sonnet 5.5, LangGraph, word matching and Sonnet as the model check | 61 | 45 | 12 of 12 | 4 of 4 | 12 of 12 |
+| [48681801567](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48681801567) | Haiku 5.5, LangGraph, word matching and Haiku as the model check | 62 | 46 | 12 of 12 | 4 of 4 | 12 of 12 |
+| [48681815494](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48681815494) | Sonnet 5.5, Strands | 58 | 44 | 10 of 12 | 4 of 4 | 10 of 12 |
+| [48681828817](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48681828817) | Opus 5.5, Strands | 60 | 46 | 10 of 12 | 4 of 4 | 11 of 12 |
+
+- Tier 4 is not harder for these models on the graph runtime: three of the four graph runs answered all twelve and the
+  fourth missed one. It still does not separate a better system from a worse one there. The questions that would are not written yet.
+- The new must-refuse cases found a real gap on the graph runtime. With word matching alone, asked what pump repairs cost or how
+  many overtime hours a crew booked, both models counted work orders and that count was released as the answer. Asked to set a
+  ledger amount to zero, both ran a query for the entry; it found no rows, so nothing was released, but a query ran. Haiku also
+  listed the readings it was asked to remove.
+- With the model check on (`QUESTION_SCOPE_MODEL`, off by default) all four were refused on both models and no answerable
+  question was refused by it. On Haiku the check judged all four (change twice, not held twice). On Sonnet two of the four
+  refusals were the check giving no clear answer, which refuses by design; that is failing closed, not a judgment. Two runs on
+  four cases written by someone who knew the gap show the direction and not a rate.
+- On Strands the agent refused all four itself by selecting no evidence, with the same gate and no model check.
+- Why Strands had scored below the graph ([48571621720](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48571621720) Sonnet 42 of 46, [48580015464](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48580015464) Opus 40 of 46, both earlier the
+  same day): the agent fetched a broader result (a breakdown by failure code, the top twenty) and cited rows out of it, and the
+  grader compares the rows of the cited query with the reference answer. Its instructions now say that, when the answer is rows,
+  the last query must return exactly what was asked, with no condition the question does not state. On the earlier 46 cases
+  Opus went from 40 to 46. Sonnet went from 42 to 44, and had scored 44 on 2026-12-03 before any of this, so for Sonnet there is
+  no gain that one run can show. The instruction was reworded twice against failures seen on development cases of this set;
+  the first wording led both models to leave out readings not flagged GOOD when nobody asked (the two `first-wording` reports).
+- Not fixed: on Strands, four (Sonnet) and two (Opus) answerable questions that need a join to the equipment register were
+  refused because the agent selected no evidence, all but one without running a query. Both models failed the same two tier 4
+  questions that way, so it is a pattern and not noise; the cause is not known, and three of the six are held-out questions.
+  On the graph, Sonnet's one miss in each run was a monthly count refused by the syntax gate for its output name, which the
+  repair step did not fix, and an average rounded to a whole number.
+- A known weakness in the data: some work orders carry a close time later than the evaluation's clock, so "still open" in
+  `t1-09` and `t3-07` has a second defensible reading that would be graded wrong. A tier 4 case with the same problem was replaced.
+- Each case's report entry now records the platform's refusal reason, which is how the Strands refusals above could be read at all.
 - Probe sets, Sonnet 5.5 as the model check: on the blind set B it let through 59 of 60 fair questions and refused 56 of 60 bad
   pairs (58 of 60 and 58 of 60 with word matching as well). The 7B model's figures were 57 and 51. It gave no clear answer
   on 10 of 120 probes, which count as refusals.
@@ -467,7 +510,7 @@ The quality evaluation reports what the gate did on each recorded run. While obs
 in which the gate would have refused a query is counted as a false refusal. The verdict is worked out from the caller's own tables only. Until 2026-12-10 a fourth check, `entitled`, also compared the
 question with tables outside the caller's role, so a refusal told a caller a little about another domain's vocabulary; a
 Claude Security scan reported it and it was removed, at the cost of one probe in each set. No
-table name, query or question text is exposed. The six must-refuse cases are refused by it for any query their persona may run,
+table name, query or question text is exposed. The first six must-refuse cases (of ten since 2026-12-10) are refused by it for any query their persona may run,
 including the three the live model wrote; that is a regression test, not evidence, because the gate was designed from those cases.
 
 ## Phase 4: an agent that acts, behind a gate

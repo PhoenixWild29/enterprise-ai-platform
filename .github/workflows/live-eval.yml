@@ -26,7 +26,7 @@ on:
         description: Runs of every case (2 or more checks that verdicts repeat)
         default: "1"
       task:
-        description: quality runs the 46-case evaluation; probes scores the question-scope gate, with the model, on its probe sets
+        description: quality runs the 62-case evaluation; probes scores the question-scope gate, with the model, on its probe sets
         type: choice
         options: [quality, probes]
         default: quality

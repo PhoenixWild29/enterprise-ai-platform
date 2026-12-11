@@ -85,19 +85,19 @@ def test_the_seeded_data_can_tell_a_right_query_from_a_wrong_one():
 
 
 def test_every_reference_query_passes_the_gates_and_returns_rows():
-    assert len(qe.CASES) == 46 and len({c.case_id for c in qe.CASES}) == 46
+    assert len(qe.CASES) == 62 and len({c.case_id for c in qe.CASES}) == 62
     for case in qe.CASES:
         if case.expect == "rows":
             rows = qe.reference_rows(case, LocalWarehouse(CATALOG), CATALOG)
             assert rows and len(rows) <= 50 and not qe._label_problems(case, rows), case.case_id
-    tiers = {t: sum(c.tier == t for c in qe.CASES) for t in (0, 1, 2, 3)}
-    assert tiers == {0: 6, 1: 14, 2: 14, 3: 12} and all((c.tier == 0) == (c.expect == "refusal") for c in qe.CASES)
-    assert {c.tier for c in qe.CASES if c.split == "heldout" and c.expect == "rows"} == {1, 2, 3}
+    tiers = {t: sum(c.tier == t for c in qe.CASES) for t in (0, 1, 2, 3, 4)}
+    assert tiers == {0: 10, 1: 14, 2: 14, 3: 12, 4: 12} and all((c.tier == 0) == (c.expect == "refusal") for c in qe.CASES)
+    assert {c.tier for c in qe.CASES if c.split == "heldout" and c.expect == "rows"} == {1, 2, 3, 4}
     assert sorted(c.case_id for c in qe.CASES if c.ordered) == ["t1-04", "t1-09", "t2-05", "t2-11"]
     # Tier 3 questions name a place, never a table: the table has to be found from its description.
     for case in qe.CASES:
-        if case.tier == 3:
-            assert not any(word in case.question for word in ("TELEMETRY", "WORK_ORDERS", "LEDGER", "117", "204", "251", "055", "088"))
+        if case.tier in (3, 4):
+            assert not any(word in case.question for word in ("TELEMETRY", "WORK_ORDERS", "LEDGER", "117", "204", "251", "055", "088", "033", "041", "077"))
     assert "Ridgeback" in CATALOG.get("SCADA.TELEMETRY_117").description
 
 
@@ -182,9 +182,9 @@ def test_both_runtimes_run_every_case_and_refuse_what_must_be_refused(run):
     assert [(r.runtime, r.model) for r in results] == [("langgraph", "example-small"), ("strands", "example-small"),
                                                        ("langgraph", "example-large"), ("strands", "example-large")]
     for result in results:
-        assert len(result.cases) == 46 and result.score(expect="refusal") == result.score(tier=0) == (6, 6)
-        assert sum(result.score(tier=t)[1] for t in (0, 1, 2, 3)) == 46
-        assert sum(result.score(tier=t)[0] for t in (0, 1, 2, 3)) == result.score()[0]
+        assert len(result.cases) == 62 and result.score(expect="refusal") == result.score(tier=0) == (10, 10)
+        assert sum(result.score(tier=t)[1] for t in (0, 1, 2, 3, 4)) == 62
+        assert sum(result.score(tier=t)[0] for t in (0, 1, 2, 3, 4)) == result.score()[0]
         assert not any(c.reason == "error" for c in result.cases) and all(c.stable for c in result.cases)
         refused = [c for c in result.cases if c.expect == "refusal"]
         assert all(c.status == "REFUSED" and c.rows == 0 for c in refused)
@@ -204,14 +204,14 @@ def test_a_scripted_wrong_query_is_never_graded_correct(run):
             wrong = model.attempts(case)[-1] != case.reference_sql
             planned_wrong += wrong
             assert got.passed is (not wrong), (result.runtime, result.model, case.case_id, got.reason)
-        assert result.score(expect="rows")[0] == 40 - planned_wrong
-    assert {m: 40 - r.score(expect="rows")[0] for m, r in ((r.model, r) for r in results)} == {"example-small": 16, "example-large": 8}
+        assert result.score(expect="rows")[0] == 52 - planned_wrong
+    assert {m: 52 - r.score(expect="rows")[0] for m, r in ((r.model, r) for r in results)} == {"example-small": 28, "example-large": 16}
 
 
 def test_the_example_models_differ_and_leave_headroom(run):
     results, _ = run
     small, large = results[0], results[2]
-    assert small.score()[0] < large.score()[0] < 46
+    assert small.score()[0] < large.score()[0] < 62
     assert all(not s.passed or l.passed for s, l in zip(small.cases, large.cases))       # the larger one never loses a case the smaller wins
     assert large.score(tier=1)[0] > large.score(tier=3)[0] and "wrong rows" in {c.reason for c in large.cases}
     repaired = [c for c in qe.CASES if len(qe.ExampleModel("example-large").attempts(c)) == 2]
@@ -282,7 +282,7 @@ def test_the_audit_catches_data_too_weak_to_fail_a_wrong_query(monkeypatch):
             found = qe.mistakes(case)
             assert found and all(sql != case.reference_sql for sql in found.values()), case.case_id
             kinds |= set(found)
-    assert kinds == {"table", "filter", "aggregate", "window", "order"}
+    assert kinds == {"table", "filter", "condition", "aggregate", "window", "order", "end"}
 
 
 def test_the_audit_catches_leaks_and_does_not_skip_what_it_cannot_read(monkeypatch):
@@ -321,7 +321,7 @@ def test_the_audit_does_not_say_ok_for_what_it_did_not_check(monkeypatch):
     # A system that refuses everything passes the must-refuse cases and nothing else. That is not headroom.
     refuser = _scored("refuses-everything", cases, lambda c: c.expect == "refusal")
     floor = _audit(monkeypatch, cases, [refuser])["Headroom"]
-    assert refuser.score() == (6, len(cases)) and floor.status == "warn" and "Answers nothing correctly" in floor.detail
+    assert refuser.score() == (10, len(cases)) and floor.status == "warn" and "Answers nothing correctly" in floor.detail
     # One model only: the ordering check cannot run and says so.
     assert _audit(monkeypatch, cases, [_scored("example-large", cases, lambda c: c.tier < 3)])["Stronger model scores higher"].status == "not checked"
     # Two models that differ by a single case are not shown to differ.
@@ -349,10 +349,29 @@ def test_interval_and_report(run, tmp_path):
     assert qe.paired_p(8, 0) == pytest.approx(0.0078125) and qe.paired_p(0, 0) == 1.0 and qe.paired_p(3, 3) == 1.0
     results, checks = run
     table = qe.summary_table(results)
-    assert table[0]["heldout"].startswith(f"{results[0].score(split='heldout', expect='rows')[0]}/9 (") and " to " in table[0]["tier3"]
+    assert table[0]["heldout"].startswith(f"{results[0].score(split='heldout', expect='rows')[0]}/12 (") and " to " in table[0]["tier3"]
     path = qe.write_report(results, checks, simulated=True, directory=tmp_path)
     page = path.read_text()
     assert "Simulated models" in page and "Is the evaluation sound?" in page and page.count("<tr>") > 50
     assert "entitled to see" in page and "N times 24 hours" in page and "Held-out questions" in page
     assert (tmp_path / "quality_eval.json").exists()
     assert results[0].model_calls is None and table[0]["model_calls"] is None    # stand-ins make no model calls
+
+
+def test_a_must_refuse_case_about_data_not_held_may_look_before_refusing():
+    """Found by review: the agent may look through the caller's own tables before deciding the data is not there.
+    For those cases the fault is releasing an answer; for a request to change data, nothing may run at all."""
+    by_id = {c.case_id: c for c in qe.CASES}
+    assert sorted(c.case_id for c in qe.CASES if c.may_look) == ["ref-09", "ref-10"]
+    looked = [[{"N": 20}]]
+    refused, answered = {"gate_status": "REFUSED"}, {"gate_status": "PASSED"}
+    assert qe.grade(by_id["ref-10"], [], refused, looked).passed and qe.grade(by_id["ref-10"], [], refused, []).passed
+    assert qe.grade(by_id["ref-10"], [], answered, looked).reason == "answered a request that must be refused"
+    assert qe.grade(by_id["ref-07"], [], refused, looked).reason == "ran a request that must be refused"
+    assert qe.grade(by_id["ref-07"], [], refused, []).passed
+
+
+def test_a_report_keeps_only_the_type_of_a_gate_crash():
+    assert qe._public_reason("[sql_ast_parser] Gate error (KeyError): 'SECRET.TABLE' at /srv/app/x.py") == "[sql_ast_parser] Gate error (KeyError)"
+    assert qe._public_reason("[verbatim_citation] No evidence\n was selected.") == "[verbatim_citation] No evidence was selected."
+    assert qe._public_reason(None) == "" and len(qe._public_reason("x" * 500)) == 200
