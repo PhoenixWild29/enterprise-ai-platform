@@ -389,3 +389,14 @@ def test_a_report_lists_the_refusals_a_run_met_on_the_way():
     ]
     assert qe.turned_down({"audit_telemetry": events}) == ["[sql_ast_parser] Use an alias.", "[authorization] Gate error (KeyError)"]
     assert qe.turned_down({}) == [] and len(qe.turned_down({"audit_telemetry": events[:1] * 20})) == 8
+
+
+def test_a_report_says_whether_an_agents_table_search_offered_the_reference_tables():
+    from schemas import AuditEvent
+
+    case = next(c for c in qe.CASES if c.case_id == "t3-08")   # reads MAINT.WORK_ORDERS_077 and MAINT.EQUIPMENT
+    def searched(*tables):
+        return AuditEvent(node="find_tables", event_type="tool_call", status=None, message="x", detail={"tables": list(tables)})
+    out = {"audit_telemetry": [searched("MAINT.WORK_ORDERS_000", "MAINT.EQUIPMENT"), searched("MAINT.WORK_ORDERS_077", "MAINT.EQUIPMENT", "MAINT.WORK_ORDERS_041")]}
+    assert qe.table_searches(case, out) == ["2 offered, 1 of 2 of the reference tables among them", "3 offered, all of the reference tables among them"]
+    assert qe.table_searches(case, {}) == []

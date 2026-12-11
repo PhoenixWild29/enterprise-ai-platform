@@ -803,6 +803,20 @@ def run_strands(case: EvalCase, model: ModelUnderTest, warehouse: LocalWarehouse
     return run_strands_query(case.question, context_for(case.persona), deps, model.strands_model(case))
 
 
+def table_searches(case: EvalCase, outcome: dict[str, Any]) -> list[str]:
+    """What each table search of an agent run offered, against the tables the reference answer reads. An agent
+    words its own search, so the right table can be missing from what it was shown; then giving up is the
+    right thing for it to do and the fault is the search's."""
+    needed = {name.upper() for name in re.findall(r"(?:FROM|JOIN) ([A-Za-z_.0-9]+)", case.reference_sql)}
+    out = []
+    for event in outcome.get("audit_telemetry") or []:
+        if getattr(event, "node", "") == "find_tables":
+            offered = {str(t).upper() for t in event.detail.get("tables") or []}
+            missing = len(needed - offered) if case.expect == "rows" else 0
+            out.append(f"{len(offered)} offered, {'all' if not missing else str(len(needed) - missing) + ' of ' + str(len(needed))} of the reference tables among them")
+    return out[:8]
+
+
 def turned_down(outcome: dict[str, Any]) -> list[str]:
     """The gate refusals recorded during a run, as they may go in a published report."""
     out = []
@@ -883,6 +897,7 @@ class CaseResult:
     # Every gate refusal on the way to the outcome, in order (at most eight): what the model was told when a
     # query of its was turned down. An agent that gives up after refusals shows only "no evidence" without this.
     turned_down: list[str] = field(default_factory=list)
+    table_searches: list[str] = field(default_factory=list)   # agent runs: what each find_tables call offered
     scope: str = ""      # what the question-scope gate did on the recorded run: "", "refused: <check>" or "would refuse: <check>"
 
 
@@ -958,6 +973,7 @@ def run_system(runtime: str, model: ModelUnderTest, catalog: Catalog, expected: 
             outcome.get("generated_sql"), stable=len({(v.passed, v.reason) for v in verdicts}) == 1, scope=notes[verdicts.index(recorded)],
             refusal=refusals[verdicts.index(recorded)],
             turned_down=turned_down(outcome),
+            table_searches=table_searches(case, outcome),
         ))
     result.seconds = round(time.perf_counter() - started, 2)
     if runtime == "langgraph" and model.calls() is not None:
