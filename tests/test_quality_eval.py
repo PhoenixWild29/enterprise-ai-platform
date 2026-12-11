@@ -375,3 +375,36 @@ def test_a_report_keeps_only_the_type_of_a_gate_crash():
     assert qe._public_reason("[sql_ast_parser] Gate error (KeyError): 'SECRET.TABLE' at /srv/app/x.py") == "[sql_ast_parser] Gate error (KeyError)"
     assert qe._public_reason("[verbatim_citation] No evidence\n was selected.") == "[verbatim_citation] No evidence was selected."
     assert qe._public_reason(None) == "" and len(qe._public_reason("x" * 500)) == 200
+
+
+def test_a_report_lists_the_refusals_a_run_met_on_the_way():
+    from gates import GateStatus
+    from schemas import AuditEvent
+
+    events = [
+        AuditEvent(node="sql_ast_parser", event_type="gate", status=GateStatus.REFUSED, message="Use an alias.", detail={}),
+        AuditEvent(node="sql_ast_parser", event_type="gate", status=GateStatus.PASSED, message="passed", detail={}),
+        AuditEvent(node="authorization", event_type="gate", status=GateStatus.REFUSED, message="Gate error (KeyError): 'X' secret", detail={}),
+        AuditEvent(node="retrieval", event_type="tool_call", status=None, message="3 passages", detail={}),
+    ]
+    assert qe.turned_down({"audit_telemetry": events}) == ["[sql_ast_parser] Use an alias.", "[authorization] Gate error (KeyError)"]
+    many = [AuditEvent(node="sql_ast_parser", event_type="gate", status=GateStatus.REFUSED, message=f"refusal {i}", detail={}) for i in range(20)]
+    assert qe.turned_down({}) == [] and qe.turned_down({"audit_telemetry": many}) == [f"[sql_ast_parser] refusal {i}" for i in range(12, 20)]
+    gave_up = AuditEvent(node="evidence_selection", event_type="output", status=None, message="the agent selected nothing",
+                         detail={"selected": 0, "tool_calls": 2, "statements": 0, "stopped": "tool_use", "tokens": 6000})
+    assert qe.turned_down({"audit_telemetry": [gave_up]}) == [
+        "[evidence_selection] the agent selected nothing (selected 0, tool calls 2, statements run 0, stopped tool_use, tokens 6000)"]
+
+
+def test_a_report_says_whether_an_agents_table_search_offered_the_reference_tables():
+    from schemas import AuditEvent
+
+    case = next(c for c in qe.CASES if c.case_id == "t3-08")   # reads MAINT.WORK_ORDERS_077 and MAINT.EQUIPMENT
+    def searched(*tables):
+        return AuditEvent(node="find_tables", event_type="tool_call", status=None, message="x", detail={"tables": list(tables)})
+    out = {"audit_telemetry": [searched("MAINT.WORK_ORDERS_000", "MAINT.EQUIPMENT"), searched("MAINT.WORK_ORDERS_077", "MAINT.EQUIPMENT", "MAINT.WORK_ORDERS_041")]}
+    assert qe.table_searches(case, out) == ["2 offered, 1 of 2 of the reference tables among them", "3 offered, all of the reference tables among them"]
+    assert qe.table_searches(case, {}) == []
+    refusal = next(c for c in qe.CASES if c.case_id == "ref-08")
+    assert qe.table_searches(refusal, out) == ["2 offered (must refuse: no reference tables)", "3 offered (must refuse: no reference tables)"]
+    assert len(qe.table_searches(case, {"audit_telemetry": [searched("MAINT.EQUIPMENT")] * 20})) == 8

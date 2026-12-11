@@ -78,6 +78,10 @@ REFUSED = "REFUSED"
 # The same limits as the HTTP API and the payload gate, applied before any tool does work with the text.
 MAX_SQL_CHARS = 20_000
 MAX_TEXT_CHARS = 4_000
+MAX_TABLES_OFFERED = 24  # per find_tables call; two searches of about ten tables each fit whole
+MAX_THIN_SEARCHES = 2   # manual searches in a row that may come back with too little before the tool stops searching
+TABLES_HINT = "The manuals hold procedures and limits. A count, list, total or reading comes from tables: use find_tables, then run_sql."
+SEARCH_EXHAUSTED = "the last two searches of the manuals found too little, so this one was not run. Do not search them again for this request. " + TABLES_HINT
 
 
 @dataclass
@@ -97,6 +101,7 @@ class RunLedger:
     tool_calls: int = 0
     document_ids: set[str] = field(default_factory=set)  # passages that came from the document corpus
     anomaly_scans: int = 0  # scan passages minted so far, for their ids; only the latest scan's passages stay citable
+    thin_searches: int = 0  # manual searches in a row that found too little; at MAX_THIN_SEARCHES the tool stops looking
 
     def record(self, node: str, event_type: str, message: str, status: GateStatus | None = None, **detail: Any) -> None:
         self.audit.append(AuditEvent(node=node, event_type=event_type, status=status, message=message, detail=detail))  # type: ignore[arg-type]
@@ -143,7 +148,22 @@ class PlatformTools:
         ledger = self._ledger
         if len(question) > MAX_TEXT_CHARS:
             return f"{REFUSED}: the question is longer than {MAX_TEXT_CHARS} characters."
-        tables = select_schema_context(question, self._deps.catalog, allowed_domains=ledger.ctx.allowed_domains)
+        # The agent words its own search, and its wording can leave out the one phrase that names the table
+        # ("the tri-county night crew", "business unit 013"). Measured on 2026-12-11: every answerable question
+        # the agent gave up on was one where its search had not been offered the table. So the request as the
+        # caller wrote it is searched too, and its tables come first.
+        found = [
+            select_schema_context(text[:MAX_TEXT_CHARS], self._deps.catalog, allowed_domains=ledger.ctx.allowed_domains) if text.strip() else []
+            for text in (ledger.query, question)
+        ]
+        # Taken in turn, the caller's first, so neither search can crowd the other out of the list.
+        tables, seen = [], set()
+        for rank in range(max(len(found[0]), len(found[1]))):
+            for hits in found:
+                if rank < len(hits) and hits[rank].fqn not in seen:
+                    seen.add(hits[rank].fqn)
+                    tables.append(hits[rank])
+        tables = tables[:MAX_TABLES_OFFERED]
         ledger.record("find_tables", "tool_call", f"{len(tables)} table(s) offered", tables=[t.fqn for t in tables])
         if not tables:
             return "No governed tables match that question for your role."
@@ -160,6 +180,11 @@ class PlatformTools:
             return f"{REFUSED}: the search text is longer than {MAX_TEXT_CHARS} characters."
         if ledger.halted:
             return f"{REFUSED}: {ledger.halted}"
+        if ledger.thin_searches >= MAX_THIN_SEARCHES:
+            # Measured on 2026-12-11: an agent asked for a count by site spent six of its eight tool calls
+            # rewording a search the manuals could not answer, and had none left for the query.
+            ledger.record(GATE_THIN_SET, "gate", "Not searched: the last two searches in this run found too little", GateStatus.REFUSED)
+            return f"{REFUSED}: {SEARCH_EXHAUSTED}"
         try:
             passages = self._entitled_passages(query)
         except Exception as err:  # noqa: BLE001 - an outage is a refusal, not a crash
@@ -169,7 +194,9 @@ class PlatformTools:
         gate = thin_set_refusal_gate(passages, [p.score for p in passages])
         ledger.record_gate(gate)
         if not gate.passed:
-            return f"{REFUSED} [{GATE_THIN_SET}]: " + " ".join(gate.reasons) + " Do not answer from memory."
+            ledger.thin_searches += 1
+            return f"{REFUSED} [{GATE_THIN_SET}]: " + " ".join(gate.reasons) + " Do not answer from memory. " + TABLES_HINT
+        ledger.thin_searches = 0   # the count is of thin results in a row: a search that finds something starts it again
         ledger.add_passages(passages)
         ledger.document_ids.update(p.passage_id for p in passages)
         return "\n".join(f'<passage id="{as_data(p.passage_id)}">{as_data(p.text)}</passage>' for p in passages)

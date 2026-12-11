@@ -55,6 +55,9 @@ import itertools
 import json
 import math
 import re
+
+import sqlglot
+from sqlglot import exp
 import sys
 import time
 from dataclasses import dataclass, field
@@ -803,6 +806,40 @@ def run_strands(case: EvalCase, model: ModelUnderTest, warehouse: LocalWarehouse
     return run_strands_query(case.question, context_for(case.persona), deps, model.strands_model(case))
 
 
+def table_searches(case: EvalCase, outcome: dict[str, Any]) -> list[str]:
+    """What each table search of an agent run offered, against the tables the reference answer reads. An agent
+    words its own search, so the right table can be missing from what it was shown; then giving up is the
+    right thing for it to do and the fault is the search's."""
+    if case.expect != "rows":
+        needed: set[str] = set()   # a request that must be refused has no table it ought to be offered
+    else:
+        needed = {".".join(part for part in (t.db, t.name) if part).upper()
+                  for t in sqlglot.parse_one(case.reference_sql, read="snowflake").find_all(exp.Table)}
+    out = []
+    for event in outcome.get("audit_telemetry") or []:
+        if getattr(event, "node", "") == "find_tables":
+            offered = {str(t).upper() for t in event.detail.get("tables") or []}
+            if not needed:
+                out.append(f"{len(offered)} offered (must refuse: no reference tables)")
+                continue
+            have = len(needed & offered)
+            out.append(f"{len(offered)} offered, {'all' if have == len(needed) else str(have) + ' of ' + str(len(needed))} of the reference tables among them")
+    return out[:8]   # the first eight: where a run's search started is what explains it
+
+
+def turned_down(outcome: dict[str, Any]) -> list[str]:
+    """The gate refusals recorded during a run, as they may go in a published report."""
+    out = []
+    for event in outcome.get("audit_telemetry") or []:
+        status = getattr(event, "status", None)
+        if getattr(event, "event_type", "") == "gate" and getattr(status, "value", status) == GateStatus.REFUSED.value:
+            out.append(_public_reason(f"[{event.node}] {event.message}"))
+        elif getattr(event, "node", "") == "evidence_selection":   # why an agent's answer held no evidence
+            d = event.detail
+            out.append(f"[evidence_selection] {event.message} (selected {d.get('selected')}, tool calls {d.get('tool_calls')}, statements run {d.get('statements')}, stopped {d.get('stopped') or '?'}, tokens {d.get('tokens')})")
+    return out[-8:]   # the last eight: how a run ended is what explains it
+
+
 def scope_note(outcome: dict[str, Any]) -> str:
     """What the question-scope gate did in this run, from the audit trail."""
     for event in outcome.get("audit_telemetry") or []:
@@ -867,6 +904,10 @@ class CaseResult:
     sql: str | None
     stable: bool = True   # same verdict on every repeat
     refusal: str = ""    # the platform's reason when it refused, as the caller was shown it: without it a refusal cannot be diagnosed from a report
+    # Every gate refusal on the way to the outcome, in order (at most eight): what the model was told when a
+    # query of its was turned down. An agent that gives up after refusals shows only "no evidence" without this.
+    turned_down: list[str] = field(default_factory=list)
+    table_searches: list[str] = field(default_factory=list)   # agent runs: what each find_tables call offered
     scope: str = ""      # what the question-scope gate did on the recorded run: "", "refused: <check>" or "would refuse: <check>"
 
 
@@ -941,6 +982,8 @@ def run_system(runtime: str, model: ModelUnderTest, catalog: Catalog, expected: 
             status.value if isinstance(status, GateStatus) else str(status), len(executed[-1]) if executed else 0,
             outcome.get("generated_sql"), stable=len({(v.passed, v.reason) for v in verdicts}) == 1, scope=notes[verdicts.index(recorded)],
             refusal=refusals[verdicts.index(recorded)],
+            turned_down=turned_down(outcome),
+            table_searches=table_searches(case, outcome),
         ))
     result.seconds = round(time.perf_counter() - started, 2)
     if runtime == "langgraph" and model.calls() is not None:
