@@ -869,7 +869,8 @@ def scope_summary(results: list["SystemResult"]) -> list[str]:
         elif mode == "enforce":
             lines.append(f"{r.runtime}, {r.model}: refused a query in {len(answerable)} of {sum(c.expect == 'rows' for c in r.cases)} answerable questions (a refused "
                          f"query never ran, so it is not known whether it was right; {sum(c.passed for c in answerable)} of them were still answered correctly by "
-                         f"another query) and in {len(hit) - len(answerable)} of {sum(c.expect != 'rows' for c in r.cases)} must-refuse cases.")
+                         f"another query) and in {len(hit) - len(answerable)} of {sum(c.expect != 'rows' for c in r.cases)} must-refuse cases. "
+                         f"In {sum('no clear answer' in c.scope for c in hit)} of all those the model check gave no clear answer, which refuses without being a judgment.")
     return lines
 
 

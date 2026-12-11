@@ -44,6 +44,7 @@ other SQL gates and can only ever refuse, never turn a refusal into an answer.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from collections.abc import Callable
@@ -313,7 +314,8 @@ def question_scope_gate(question: str, sql: str | None, ctx: AuthContext, catalo
 # already, and nothing else: not the query, not the rest of the catalog. Its answer can only refuse. Text in the
 # request that talks it into saying "fine" gets a caller exactly what they would have had without this check.
 #
-# It runs only when QUESTION_SCOPE_MODEL names a model, only after the word matching has passed, and in the same
+# It runs when the process has a model to ask (see `scope_verifier_from_env`; QUESTION_SCOPE_MODEL names one or
+# turns it off), only after the word matching has passed, and in the same
 # mode as the rest of the gate (see `resolve_scope_mode`). It costs one model call for each query that passes the
 # word matching, tried once more if it fails, unless the provider rejected it outright.
 
@@ -405,17 +407,31 @@ class ModelScopeCheck:
         return GateResult(gate=GATE_QUESTION_SCOPE, status=GateStatus.PASSED, details={"tables": [t.fqn for t in tables], "model_checked": True})
 
 
+logger = logging.getLogger("enterprise_ai_platform.question_scope")
 _VERIFIERS: dict[str, ModelScopeCheck] = {}
 
 
 def scope_verifier_from_env() -> ModelScopeCheck | None:
-    """The model check named by QUESTION_SCOPE_MODEL (`provider:model_id`), or None when it is unset. One per
-    model for the life of the process, so its call count means something. An unknown provider, or one missing
-    a package or a key, is an error here, at start, and not a check that quietly never runs. Other faults in a
-    provider's settings show on the first call, as no reply."""
+    """The model check for this process, or None for word matching alone.
+
+    QUESTION_SCOPE_MODEL decides: `provider:model_id` names the checker, `off` turns it off. Left unset, the
+    check is on wherever the process already has a model to ask: with AGENT_BACKEND=llm it is the agent's own
+    model (MODEL_PROVIDER and AGENT_MODEL), and with no model configured there is none. A smaller model is the
+    better checker where one is to hand: measured on 2026-12-11, the small model judged every must-refuse case
+    and the larger one left two to the fail-closed path.
+
+    One per model for the life of the process, so its call count means something. An unknown provider, or one
+    missing a package or a key, is an error here, at start, and not a check that quietly never runs. Other faults
+    in a provider's settings show on the first call, as no reply."""
     setting = (os.environ.get("QUESTION_SCOPE_MODEL") or "").strip()
-    if not setting:
+    if setting.lower() in ("off", "none"):
         return None
+    named = bool(setting)
+    if not setting:
+        agent_model = (os.environ.get("AGENT_MODEL") or "").strip()
+        if (os.environ.get("AGENT_BACKEND") or "simulated").strip().lower() != "llm" or not agent_model:
+            return None
+        setting = f"{(os.environ.get('MODEL_PROVIDER') or 'bedrock').strip().lower()}:{agent_model}"
     from model_providers import ModelSpec, lazy_completion, readiness
 
     try:
@@ -423,6 +439,11 @@ def scope_verifier_from_env() -> ModelScopeCheck | None:
     except ValueError as err:
         raise ValueError(f"QUESTION_SCOPE_MODEL: {err}") from None
     missing = readiness(spec, strands=False)     # checked every time: a key taken away later is noticed
+    if missing and not named:
+        # Nobody asked for this checker by name, so its not being ready must not stop the service or speak for
+        # the agent's own settings, which are checked where they are read. It is said, and /v1/config shows none.
+        logger.warning("question_scope.model_check_unavailable model=%s missing=%s", spec, "; ".join(missing))
+        return None
     if missing:
         raise ValueError(f"QUESTION_SCOPE_MODEL {spec}: {'; '.join(missing)}")
     if str(spec) not in _VERIFIERS:

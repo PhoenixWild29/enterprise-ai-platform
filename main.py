@@ -301,6 +301,7 @@ def config_report(caller: AuthContext = Depends(current_user)) -> dict[str, Any]
         raise HTTPException(status.HTTP_403_FORBIDDEN, f"Configuration requires the {REVIEWER_ROLE} role.")
     return {
         "env": APP_ENV, "catalog_tables": len(GRAPH_CATALOG), "question_scope": DEPS.question_scope,
+        "question_scope_model": getattr(DEPS.scope_verifier, "name", None) or "none (word matching only)",
         "identity_provider": ACTIVE_IDP.name, "checkpoint_backend": CHECKPOINT_BACKEND,
         "agent_backend": RUNTIME.agent_backend, "warehouse_backend": RUNTIME.warehouse_backend,
         "retriever_backend": RUNTIME.retriever_backend, "catalog": RUNTIME.catalog_source,

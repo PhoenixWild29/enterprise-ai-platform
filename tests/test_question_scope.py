@@ -557,3 +557,30 @@ def test_the_scorer_scores_the_model_alone_and_with_the_word_matching():
     assert total("words", "answer") == [50, 0] and total("words", "refuse") == [33, 17]
     assert total("model", "answer") == [50, 0] and total("model", "refuse") == [25, 25]            # it only knows the three kinds it is asked about
     assert total("both", "answer") == [50, 0] and total("both", "refuse")[0] > 40
+
+
+def test_the_model_check_is_on_wherever_the_process_has_a_model_and_off_can_be_said(monkeypatch):
+    """2026-12-11: with the check on, both models refused all ten must-refuse cases in three repeats and the gate
+    refused no answerable question, so it no longer needs asking for. With no model configured nothing changes."""
+    import question_scope as qs
+
+    for name in ("QUESTION_SCOPE_MODEL", "AGENT_BACKEND", "AGENT_MODEL", "MODEL_PROVIDER"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+    assert qs.scope_verifier_from_env() is None                                   # no model configured: word matching only
+    monkeypatch.setenv("AGENT_MODEL", "qwen2.5-coder:7b")
+    assert qs.scope_verifier_from_env() is None                                   # a model named but the agents are simulated
+    monkeypatch.setenv("AGENT_BACKEND", "llm")
+    monkeypatch.setenv("MODEL_PROVIDER", "ollama")
+    assert qs.scope_verifier_from_env().name == "ollama:qwen2.5-coder:7b"         # the agent's own model, unasked
+    monkeypatch.setenv("MODEL_PROVIDER", "anthropic")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    assert qs.scope_verifier_from_env() is None                                   # not asked for by name and not ready: said in the log, not an error
+    monkeypatch.setenv("MODEL_PROVIDER", "ollama")
+    monkeypatch.setenv("QUESTION_SCOPE_MODEL", "off")
+    assert qs.scope_verifier_from_env() is None
+    monkeypatch.setenv("QUESTION_SCOPE_MODEL", "ollama:llama3.2:3b")
+    assert qs.scope_verifier_from_env().name == "ollama:llama3.2:3b"              # a named checker wins over the agent's model
+    monkeypatch.setenv("QUESTION_SCOPE_MODEL", "anthropic:claude-haiku-5-5")
+    with pytest.raises(ValueError):                                               # asked for by name and not ready: stops the start
+        qs.scope_verifier_from_env()
