@@ -454,8 +454,8 @@ One run of each case, gate enforcing, reports under `docs/live_runs/`:
   wrote it and takes the two searches' tables in turn.
 - After that, one run each on Strands: Sonnet [48783893327](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48783893327) 62 of 62 and Opus [48784928101](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48784928101) 62 of 62, and for all 52
   answerable questions in each every search offered the reference tables. Those two ran before a review changed how the two
-  searches are merged (in turn, where it had been the caller's first with a cut); see the Verification status table for the run
-  on the merged form. The five Sonnet runs before the fix scored 56 to 59 ([48776665666](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48776665666), [48777805647](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48777805647),
+  searches are merged (in turn, where it had been the caller's first with a cut); on the merged form Sonnet scored 62 of 62
+  again ([48788769629](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48788769629)); Opus was not re-run. The five Sonnet runs before the fix scored 56 to 59 ([48776665666](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48776665666), [48777805647](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48777805647),
   [48779494972](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48779494972), [48780654640](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48780654640), [48782736366](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48782736366)), so one run at 62 is not a rate; what the reports show is that the
   cause seen in every earlier refusal did not occur. Two guesses made before the reports could show the cause cost a run each
   and are not in the code: a token limit, and a prompt line about replying without a tool call.
