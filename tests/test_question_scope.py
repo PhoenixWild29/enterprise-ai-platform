@@ -559,28 +559,48 @@ def test_the_scorer_scores_the_model_alone_and_with_the_word_matching():
     assert total("both", "answer") == [50, 0] and total("both", "refuse")[0] > 40
 
 
-def test_the_model_check_is_on_wherever_the_process_has_a_model_and_off_can_be_said(monkeypatch):
+def test_a_service_with_llm_agents_checks_with_their_own_model_unless_told_otherwise(monkeypatch):
     """2026-12-11: with the check on, both models refused all ten must-refuse cases in three repeats and the gate
-    refused no answerable question, so it no longer needs asking for. With no model configured nothing changes."""
+    refused no answerable question, so a service that has models no longer needs to ask for it. It is decided
+    from the configuration the service is built with: the environment alone never switches it on."""
     import question_scope as qs
+    import runtime
 
     for name in ("QUESTION_SCOPE_MODEL", "AGENT_BACKEND", "AGENT_MODEL", "MODEL_PROVIDER"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-    assert qs.scope_verifier_from_env() is None                                   # no model configured: word matching only
-    monkeypatch.setenv("AGENT_MODEL", "qwen2.5-coder:7b")
-    assert qs.scope_verifier_from_env() is None                                   # a model named but the agents are simulated
+    asked: list[str] = []
+
+    def complete(prompt: str, **_: object) -> str:
+        asked.append(prompt)
+        return ""
+
+    monkeypatch.setattr(runtime, "model_completions", lambda config: {role: complete for role in ("router", "sql", "synth", "verifier", "judge")})
+    llm = runtime.RuntimeConfig.from_env()
+    llm = runtime.replace(llm, agent_backend="llm", model_provider="ollama")
+    simulated = runtime.replace(llm, agent_backend="simulated")
+
+    assert runtime.build_agent_deps(simulated).scope_verifier is None            # no model: word matching alone
+    checker = runtime.build_agent_deps(llm).scope_verifier
+    assert checker is not None and checker.name == runtime.AGENTS_OWN_MODEL
+    checker("How many readings?", [])
+    assert asked                                                                  # it asks the very completion the router uses
+
+    # The environment saying llm does not reach a service built as simulated, or a bare AgentDeps (tests, evaluations).
     monkeypatch.setenv("AGENT_BACKEND", "llm")
-    monkeypatch.setenv("MODEL_PROVIDER", "ollama")
-    assert qs.scope_verifier_from_env().name == "ollama:qwen2.5-coder:7b"         # the agent's own model, unasked
-    monkeypatch.setenv("MODEL_PROVIDER", "anthropic")
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    assert qs.scope_verifier_from_env() is None                                   # not asked for by name and not ready: said in the log, not an error
-    monkeypatch.setenv("MODEL_PROVIDER", "ollama")
-    monkeypatch.setenv("QUESTION_SCOPE_MODEL", "off")
-    assert qs.scope_verifier_from_env() is None
+    monkeypatch.setenv("AGENT_MODEL", "anything")
+    assert runtime.build_agent_deps(simulated).scope_verifier is None and qs.scope_verifier_from_env() is None
+    assert AgentDeps().scope_verifier is None
+
+    for off in ("off", " OFF ", "none"):
+        monkeypatch.setenv("QUESTION_SCOPE_MODEL", off)
+        assert runtime.build_agent_deps(llm).scope_verifier is None and qs.scope_verifier_from_env() is None
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
     monkeypatch.setenv("QUESTION_SCOPE_MODEL", "ollama:llama3.2:3b")
-    assert qs.scope_verifier_from_env().name == "ollama:llama3.2:3b"              # a named checker wins over the agent's model
+    try:
+        assert runtime.build_agent_deps(llm).scope_verifier.name == "ollama:llama3.2:3b"   # a named checker wins
+    finally:
+        qs._VERIFIERS.pop("ollama:llama3.2:3b", None)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.setenv("QUESTION_SCOPE_MODEL", "anthropic:claude-haiku-5-5")
-    with pytest.raises(ValueError):                                               # asked for by name and not ready: stops the start
+    with pytest.raises(ValueError):                                               # named and not ready: stops the start
         qs.scope_verifier_from_env()

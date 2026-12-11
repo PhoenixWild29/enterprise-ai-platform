@@ -4,7 +4,7 @@
   BASELINES_PATH      healthy baselines for flag_anomalies (default: none, every reading gets the z-score)
   QUESTION_SCOPE      auto (default) | enforce | observe | off    auto enforces when every table has a description
   QUESTION_SCOPE_MODEL  provider:model_id of a model that also reads the request | off
-                      (default: the agent's model when AGENT_BACKEND=llm, otherwise none and word matching only)
+                      (default: with AGENT_BACKEND=llm the agents' own router model, otherwise none and word matching only)
   AGENT_BACKEND       simulated (default) | llm            needs AGENT_MODEL
   MODEL_PROVIDER      bedrock (default) | any provider in model_providers.py
                       bedrock uses bedrock_models.py for per-role models and budgets, and AGENT_MODEL must be a
@@ -122,6 +122,9 @@ def catalog_problems(config: RuntimeConfig, catalog: Catalog) -> list[str]:
     return problems
 
 
+AGENTS_OWN_MODEL = "the agents' own model (router role)"   # the name /v1/config shows for a checker nobody named
+
+
 def build_agent_deps(config: RuntimeConfig | None = None) -> AgentDeps:
     config = config or RuntimeConfig.from_env()
     catalog = load_catalog(config)
@@ -140,6 +143,15 @@ def build_agent_deps(config: RuntimeConfig | None = None) -> AgentDeps:
                 models["synth"], catalog, synthesis_mode=mode, router_complete=models["router"],
                 sql_complete=models["sql"], verifier_complete=models["verifier"],
             )
+            if not (os.environ.get("QUESTION_SCOPE_MODEL") or "").strip():
+                # Nobody named a checker and nobody said off, and this service has models: the question-scope
+                # gate asks one of them. It is the very completion the router uses (the small model on Bedrock,
+                # metered and budgeted like every other call), so it needs no settings of its own, and it can
+                # only be down when the agents are down too. Measured 2026-12-11: with the check on, every
+                # must-refuse case was refused in three repeats on two models and no answerable question was.
+                from question_scope import ModelScopeCheck
+
+                deps = replace(deps, scope_verifier=ModelScopeCheck(models["router"], name=AGENTS_OWN_MODEL))
         case other:
             raise RuntimeError(f"Unknown AGENT_BACKEND '{other}' (use simulated or llm).")
 
