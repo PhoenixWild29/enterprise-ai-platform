@@ -434,6 +434,13 @@ One run of each case, gate enforcing, reports under `docs/live_runs/`:
   refusals were the check giving no clear answer, which refuses by design; that is failing closed, not a judgment. Two runs on
   four cases written by someone who knew the gap show the direction and not a rate.
 - On Strands the agent refused all four itself by selecting no evidence, with the same gate and no model check.
+- The model check again, three repeats of every case on the graph runtime (2026-12-11): Haiku [48791329687](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48791329687) and Sonnet
+  [48791348061](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48791348061). All ten must-refuse cases were refused in all three repeats on both models, and the gate refused no
+  answerable question in the recorded repeat. On Sonnet the two not-held cases were again refused by the check giving no clear
+  answer, not by a judgment. Scores on the recorded repeat: Haiku 62 of 62, Sonnet 61 of 62 (a rounded average). One answerable
+  case on Haiku and two on Sonnet changed verdict between repeats, which the workflow reports as a failed check; that is the
+  models' own variation on those questions, and it is why a single run is not a rate. Still four hand-written cases of the
+  new kinds, so this supports turning the check on where the gate enforces without measuring how often it would be wrong.
 - Why Strands had scored below the graph ([48571621720](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48571621720) Sonnet 42 of 46, [48580015464](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48580015464) Opus 40 of 46, both earlier the
   same day): the agent fetched a broader result (a breakdown by failure code, the top twenty) and cited rows out of it, and the
   grader compares the rows of the cited query with the reference answer. Its instructions now say that, when the answer is rows,
