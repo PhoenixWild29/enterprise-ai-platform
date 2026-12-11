@@ -78,6 +78,7 @@ REFUSED = "REFUSED"
 # The same limits as the HTTP API and the payload gate, applied before any tool does work with the text.
 MAX_SQL_CHARS = 20_000
 MAX_TEXT_CHARS = 4_000
+MAX_TABLES_OFFERED = 14  # per find_tables call: the caller's own wording first, then the agent's
 MAX_THIN_SEARCHES = 2   # manual searches per run that may come back with too little before the tool stops searching
 TABLES_HINT = "The manuals hold procedures and limits. A count, list, total or reading comes from tables: use find_tables, then run_sql."
 SEARCH_EXHAUSTED = "the manuals were searched and hold nothing usable for this request. Do not search them again. " + TABLES_HINT
@@ -147,7 +148,17 @@ class PlatformTools:
         ledger = self._ledger
         if len(question) > MAX_TEXT_CHARS:
             return f"{REFUSED}: the question is longer than {MAX_TEXT_CHARS} characters."
-        tables = select_schema_context(question, self._deps.catalog, allowed_domains=ledger.ctx.allowed_domains)
+        # The agent words its own search, and its wording can leave out the one phrase that names the table
+        # ("the tri-county night crew", "business unit 013"). Measured on 2026-12-11: every answerable question
+        # the agent gave up on was one where its search had not been offered the table. So the request as the
+        # caller wrote it is searched too, and its tables come first.
+        tables, seen = [], set()
+        for text in (ledger.query, question):
+            for spec in select_schema_context(text, self._deps.catalog, allowed_domains=ledger.ctx.allowed_domains) if text.strip() else []:
+                if spec.fqn not in seen:
+                    seen.add(spec.fqn)
+                    tables.append(spec)
+        tables = tables[:MAX_TABLES_OFFERED]
         ledger.record("find_tables", "tool_call", f"{len(tables)} table(s) offered", tables=[t.fqn for t in tables])
         if not tables:
             return "No governed tables match that question for your role."

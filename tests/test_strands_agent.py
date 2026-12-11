@@ -251,3 +251,20 @@ def test_an_answer_with_no_evidence_records_which_kind_of_nothing_it_was():
     out, _ = _run([_answer(("not an id", "x" * 40))])
     notes = [e for e in out["audit_telemetry"] if e.node == "evidence_selection"]
     assert notes and notes[0].message == "every selection had a malformed id or too short a quote" and notes[0].detail["selected"] == 1
+
+
+def test_find_tables_also_searches_the_request_as_the_caller_wrote_it():
+    """Measured on 2026-12-11: the agent's own search wording dropped the phrase that names the table, the table
+    was not offered, and the agent gave up on a question it could have answered."""
+    from platform_tools import MAX_TABLES_OFFERED, PlatformTools, RunLedger
+    from quality_eval import build_eval_catalog
+
+    catalog = build_eval_catalog()
+    asked = "How many work orders did the tri-county night crew raise at each site in the last 120 days?"
+    tools = PlatformTools(AgentDeps(catalog=catalog), RunLedger(query=asked, ctx=_user(), trace_id="t"))
+    out = tools.find_tables("work orders by site")                      # what an agent might type
+    lines = out.splitlines()
+    assert lines[0].startswith("- MAINT.WORK_ORDERS_077 ") and any(line.startswith("- MAINT.EQUIPMENT ") for line in lines)
+    assert len(lines) <= MAX_TABLES_OFFERED and len(lines) == len({line.split(" ")[1] for line in lines})
+    alone = PlatformTools(AgentDeps(catalog=catalog), RunLedger(query="", ctx=_user(), trace_id="t")).find_tables("work orders by site")
+    assert "MAINT.WORK_ORDERS_077" not in alone                          # the agent's wording alone does not find it
