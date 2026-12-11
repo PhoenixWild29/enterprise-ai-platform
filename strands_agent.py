@@ -228,7 +228,7 @@ def run_strands_query(
     agent: Agent | None = None
     failure: str | None = None
     answer = EvidenceAnswer()
-    readable = False
+    readable, stopped = False, ""
     try:
         agent = Agent(
             model=model, tools=tools, system_prompt=prompt, callback_handler=None,
@@ -240,6 +240,7 @@ def run_strands_query(
             f"<question>{as_data(query)}</question>",
             limits={"turns": MAX_TURNS, "total_tokens": max_total_tokens or int(os.environ.get("MAX_TOKENS_PER_REQUEST", DEFAULT_MAX_TOKENS_PER_REQUEST))},
         )
+        stopped = re.sub(r"[^a-z_]", "", str(getattr(result, "stop_reason", "") or "").lower())[:40]   # a label, never model text
         if isinstance(result.structured_output, EvidenceAnswer):
             answer, readable = result.structured_output, True
     except Exception as err:  # noqa: BLE001 - a failed agent run releases nothing
@@ -267,7 +268,8 @@ def run_strands_query(
                else "the agent selected nothing" if not answer.evidence
                else "every selection had a malformed id or too short a quote")
         ledger.record("evidence_selection", "output", why, None,
-                      selected=len(answer.evidence), tool_calls=ledger.tool_calls, statements=len(ledger.executed_sql))
+                      selected=len(answer.evidence), tool_calls=ledger.tool_calls, statements=len(ledger.executed_sql),
+                      stopped=stopped, tokens=usage.get("total_tokens"))
     cited_documents = {item["passage_id"] for item in items} & ledger.document_ids
     if cited_documents and not cited_documents <= platform.documents_relevant_to_question():
         # The agent picks its own search strings. A document is released only if it also

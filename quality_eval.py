@@ -812,7 +812,7 @@ def turned_down(outcome: dict[str, Any]) -> list[str]:
             out.append(_public_reason(f"[{event.node}] {event.message}"))
         elif getattr(event, "node", "") == "evidence_selection":   # why an agent's answer held no evidence
             d = event.detail
-            out.append(f"[evidence_selection] {event.message} (selected {d.get('selected')}, tool calls {d.get('tool_calls')}, statements run {d.get('statements')})")
+            out.append(f"[evidence_selection] {event.message} (selected {d.get('selected')}, tool calls {d.get('tool_calls')}, statements run {d.get('statements')}, stopped {d.get('stopped') or '?'}, tokens {d.get('tokens')})")
     return out[-8:]
 
 
