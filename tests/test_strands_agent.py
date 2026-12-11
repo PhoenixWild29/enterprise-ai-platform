@@ -241,3 +241,13 @@ def test_manual_search_stops_looking_after_two_thin_results():
     assert TABLES_HINT in replies[0] and TABLES_HINT in replies[1]
     assert all(SEARCH_EXHAUSTED in r for r in replies[2:])
     assert not ledger.passages and ledger.thin_searches == 2
+
+
+def test_an_answer_with_no_evidence_records_which_kind_of_nothing_it_was():
+    out, _ = _run([_answer()])                    # a readable selection that selects nothing
+    notes = [e for e in out["audit_telemetry"] if e.node == "evidence_selection"]
+    assert out["gate_status"].value == "REFUSED" and len(notes) == 1
+    assert notes[0].message == "the agent selected nothing" and notes[0].detail["selected"] == 0
+    out, _ = _run([_answer(("not an id", "x" * 40))])
+    notes = [e for e in out["audit_telemetry"] if e.node == "evidence_selection"]
+    assert notes and notes[0].message == "every selection had a malformed id or too short a quote" and notes[0].detail["selected"] == 1

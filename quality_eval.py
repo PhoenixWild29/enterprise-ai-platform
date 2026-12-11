@@ -810,7 +810,10 @@ def turned_down(outcome: dict[str, Any]) -> list[str]:
         status = getattr(event, "status", None)
         if getattr(event, "event_type", "") == "gate" and getattr(status, "value", status) == GateStatus.REFUSED.value:
             out.append(_public_reason(f"[{event.node}] {event.message}"))
-    return out[:8]
+        elif getattr(event, "node", "") == "evidence_selection":   # why an agent's answer held no evidence
+            d = event.detail
+            out.append(f"[evidence_selection] {event.message} (selected {d.get('selected')}, tool calls {d.get('tool_calls')}, statements run {d.get('statements')})")
+    return out[-8:]
 
 
 def scope_note(outcome: dict[str, Any]) -> str:
