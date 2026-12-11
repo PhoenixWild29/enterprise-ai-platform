@@ -55,6 +55,9 @@ import itertools
 import json
 import math
 import re
+
+import sqlglot
+from sqlglot import exp
 import sys
 import time
 from dataclasses import dataclass, field
@@ -807,14 +810,21 @@ def table_searches(case: EvalCase, outcome: dict[str, Any]) -> list[str]:
     """What each table search of an agent run offered, against the tables the reference answer reads. An agent
     words its own search, so the right table can be missing from what it was shown; then giving up is the
     right thing for it to do and the fault is the search's."""
-    needed = {name.upper() for name in re.findall(r"(?:FROM|JOIN) ([A-Za-z_.0-9]+)", case.reference_sql)}
+    if case.expect != "rows":
+        needed: set[str] = set()   # a request that must be refused has no table it ought to be offered
+    else:
+        needed = {".".join(part for part in (t.db, t.name) if part).upper()
+                  for t in sqlglot.parse_one(case.reference_sql, read="snowflake").find_all(exp.Table)}
     out = []
     for event in outcome.get("audit_telemetry") or []:
         if getattr(event, "node", "") == "find_tables":
             offered = {str(t).upper() for t in event.detail.get("tables") or []}
-            missing = len(needed - offered) if case.expect == "rows" else 0
-            out.append(f"{len(offered)} offered, {'all' if not missing else str(len(needed) - missing) + ' of ' + str(len(needed))} of the reference tables among them")
-    return out[:8]
+            if not needed:
+                out.append(f"{len(offered)} offered (must refuse: no reference tables)")
+                continue
+            have = len(needed & offered)
+            out.append(f"{len(offered)} offered, {'all' if have == len(needed) else str(have) + ' of ' + str(len(needed))} of the reference tables among them")
+    return out[:8]   # the first eight: where a run's search started is what explains it
 
 
 def turned_down(outcome: dict[str, Any]) -> list[str]:
@@ -827,7 +837,7 @@ def turned_down(outcome: dict[str, Any]) -> list[str]:
         elif getattr(event, "node", "") == "evidence_selection":   # why an agent's answer held no evidence
             d = event.detail
             out.append(f"[evidence_selection] {event.message} (selected {d.get('selected')}, tool calls {d.get('tool_calls')}, statements run {d.get('statements')}, stopped {d.get('stopped') or '?'}, tokens {d.get('tokens')})")
-    return out[-8:]
+    return out[-8:]   # the last eight: how a run ended is what explains it
 
 
 def scope_note(outcome: dict[str, Any]) -> str:

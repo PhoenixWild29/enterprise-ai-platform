@@ -1,4 +1,5 @@
 import re
+import re
 """The Strands agent, driven offline by a scripted model."""
 from auth import IDP, TELEMETRY_SP_CLIENT_ID, TELEMETRY_SP_SECRET, authenticate_service, authenticate_user
 from graph import AgentDeps
@@ -221,11 +222,11 @@ def test_memory_is_recalled_as_data_and_writes_are_gated():
     assert all(r.scope is MemoryScope.USER for r in memory.recall(dana))
 
 
-def test_manual_search_stops_looking_after_two_thin_results():
+def test_manual_search_stops_after_two_thin_results_in_a_row():
     """Measured on 2026-12-11: asked for a count by site, the agent reworded a manual search six times and had
-    no tool calls left for the query. The tool now says where such answers come from and stops after two."""
-    from graph import AgentDeps
+    no tool calls left for the query. The tool now says where such answers come from and stops after two in a row."""
     from platform_tools import MAX_THIN_SEARCHES, SEARCH_EXHAUSTED, TABLES_HINT, PlatformTools, RunLedger
+    from gates import GateStatus
 
     asked: list[str] = []
 
@@ -241,6 +242,43 @@ def test_manual_search_stops_looking_after_two_thin_results():
     assert TABLES_HINT in replies[0] and TABLES_HINT in replies[1]
     assert all(SEARCH_EXHAUSTED in r for r in replies[2:])
     assert not ledger.passages and ledger.thin_searches == 2
+    refused = [e for e in ledger.audit if e.event_type == "gate" and e.status is GateStatus.REFUSED]
+    assert len(refused) == 5                                                 # the stop is in the trail like any refusal
+
+
+def test_a_manual_search_that_finds_something_starts_the_count_again():
+    """Found by review: the count never went back down, so a request that needed a real lookup after two
+    poor ones was told the manuals held nothing."""
+    from platform_tools import PlatformTools, RunLedger
+
+    ledger = RunLedger(query="q", ctx=_user(), trace_id="t")
+    tools = PlatformTools(AgentDeps(), ledger)
+    assert tools.search_manuals("open work orders P-101").startswith("REFUSED") and ledger.thin_searches == 1
+    assert "sop-pump-014" in tools.search_manuals("pump bearing temperature alarm limit") and ledger.thin_searches == 0
+    assert tools.search_manuals("open work orders P-101").startswith("REFUSED")
+    assert tools.search_manuals("work order count for P-101").startswith("REFUSED") and ledger.thin_searches == 2
+    assert "sop-pump-014" not in tools.search_manuals("pump bearing temperature alarm limit")   # two in a row: stopped
+
+
+def test_find_tables_lets_neither_search_crowd_out_the_other():
+    """Found by review: with the caller's tables first and a cut after them, the agent's own search lost the
+    parent table it needed (the cost centres for a ledger) whenever the caller's question was about something else."""
+    import platform_tools
+    from platform_tools import PlatformTools, RunLedger
+    from quality_eval import build_eval_catalog, context_for
+
+    catalog = build_eval_catalog()
+    asked = "How many work orders did the tri-county night crew raise at each site in the last 120 days?"
+    tools = PlatformTools(AgentDeps(catalog=catalog), RunLedger(query=asked, ctx=context_for("fay"), trace_id="t"))
+    names = [line.split(" ")[1] for line in tools.find_tables("total spend for business unit 013 by cost center owner").splitlines()]
+    assert {"FIN.LEDGER_013", "FIN.COST_CENTERS", "MAINT.WORK_ORDERS_077", "MAINT.EQUIPMENT"} <= set(names)
+    assert names[0] == "MAINT.WORK_ORDERS_077" and names[1] == "FIN.LEDGER_013"      # taken in turn
+    old = platform_tools.MAX_TABLES_OFFERED
+    platform_tools.MAX_TABLES_OFFERED = 3
+    try:
+        assert len(tools.find_tables("total spend for business unit 013").splitlines()) == 3
+    finally:
+        platform_tools.MAX_TABLES_OFFERED = old
 
 
 def test_an_answer_with_no_evidence_records_which_kind_of_nothing_it_was():
@@ -251,6 +289,7 @@ def test_an_answer_with_no_evidence_records_which_kind_of_nothing_it_was():
     out, _ = _run([_answer(("not an id", "x" * 40))])
     notes = [e for e in out["audit_telemetry"] if e.node == "evidence_selection"]
     assert notes and notes[0].message == "every selection had a malformed id or too short a quote" and notes[0].detail["selected"] == 1
+    assert re.fullmatch(r"[a-z_]{0,40}", notes[0].detail["stopped"]) and isinstance(notes[0].detail["tool_calls"], int)
 
 
 def test_find_tables_also_searches_the_request_as_the_caller_wrote_it():

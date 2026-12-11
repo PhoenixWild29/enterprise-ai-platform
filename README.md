@@ -441,21 +441,26 @@ One run of each case, gate enforcing, reports under `docs/live_runs/`:
   Opus went from 40 to 46. Sonnet went from 42 to 44, and had scored 44 on 2026-12-03 before any of this, so for Sonnet there is
   no gain that one run can show. The instruction was reworded twice against failures seen on development cases of this set;
   the first wording led both models to leave out readings not flagged GOOD when nobody asked (the two `first-wording` reports).
+- The Strands refusals of answerable questions were found and fixed on 2026-12-11, so the two Strands rows above are
+  superseded. Reports now record, per case, every gate refusal met on the way, why an answer held no evidence, and whether
+  each of the agent's table searches offered the tables the reference answer reads. That showed two causes. First, the agent
+  reworded a manual search up to six times for a question about counts ([48772596069](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48772596069)) and had no tool calls left for the
+  query; the search now says where such answers come from and stops after two thin results in a row. Second, and the larger
+  one: the agent words its own table search, and its wording dropped the phrase that names the table ("the tri-county night
+  crew", "business unit 013"). In [48780654640](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48780654640), of the 52 answerable questions: 41 had every search offer the reference
+  tables and all 41 were answered; 4 were offered them only on a later search and were answered; 7 were never offered them,
+  of which 5 were refused and 2 were answered anyway (the model named the table itself). So not being offered the table does
+  not always end in a refusal, but every refusal was a case of it. `find_tables` now also searches the request as the caller
+  wrote it and takes the two searches' tables in turn.
+- After that, one run each on Strands: Sonnet [48783893327](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48783893327) 62 of 62 and Opus [48784928101](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48784928101) 62 of 62, and for all 52
+  answerable questions in each every search offered the reference tables. Those two ran before a review changed how the two
+  searches are merged (in turn, where it had been the caller's first with a cut); see the Verification status table for the run
+  on the merged form. The five Sonnet runs before the fix scored 56 to 59 ([48776665666](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48776665666), [48777805647](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48777805647),
+  [48779494972](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48779494972), [48780654640](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48780654640), [48782736366](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48782736366)), so one run at 62 is not a rate; what the reports show is that the
+  cause seen in every earlier refusal did not occur. Two guesses made before the reports could show the cause cost a run each
+  and are not in the code: a token limit, and a prompt line about replying without a tool call.
 - On the graph, Sonnet's one miss in each run was a monthly count refused by the syntax gate for its output name, which the
   repair step did not fix, and an average rounded to a whole number. Not fixed.
-- The Strands refusals of answerable questions were found and fixed on 2026-12-11. Reports now record, per case, every gate
-  refusal met on the way, why an answer held no evidence, and whether each of the agent's table searches offered the tables the
-  reference answer reads. That showed two causes. First, the agent reworded a manual search up to six times for a question
-  about counts and had no tool calls left for the query; the search now says where such answers come from and stops after two
-  thin results. Second, and the larger one: the agent words its own table search, its wording dropped the phrase that names
-  the table ("the tri-county night crew", "business unit 013"), the table was not offered, and the agent gave up, which was
-  the right thing for it to do. In [48780654640](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48780654640) every one of the 41 questions whose search offered the reference tables
-  was answered correctly and all five misses were searches that had not. `find_tables` now also searches the request as the
-  caller wrote it and lists those tables first. After that, one run each: Sonnet [48783893327](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48783893327) 62 of 62 and Opus
-  [48784928101](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48784928101) 62 of 62, with every search offering the reference tables. Two guesses made before the reports could show
-  the cause cost a run each and are not in the code: a token limit, and a prompt line about replying without a tool call.
-  The Sonnet runs in between scored 56 to 59 on the same code, so one run at 62 is not a rate; what the reports do show is
-  that the cause seen in every earlier miss did not occur.
 - A known weakness in the data: some work orders carry a close time later than the evaluation's clock, so "still open" in
   `t1-09` and `t3-07` has a second defensible reading that would be graded wrong. A tier 4 case with the same problem was replaced.
 - Each case's report entry now records the platform's refusal reason, which is how the Strands refusals above could be read at all.

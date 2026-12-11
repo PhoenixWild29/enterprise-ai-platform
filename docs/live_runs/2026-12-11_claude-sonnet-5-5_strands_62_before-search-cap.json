@@ -1,0 +1,1146 @@
+{
+  "simulated": false,
+  "cases": 62,
+  "summary": [
+    {
+      "runtime": "strands",
+      "model": "anthropic:claude-sonnet-5-5",
+      "overall": "57/62 (92%)",
+      "interval": "82% to 97%",
+      "tier1": "14/14 (78% to 100%)",
+      "tier2": "14/14 (78% to 100%)",
+      "tier3": "9/12 (47% to 91%)",
+      "tier4": "10/12 (55% to 95%)",
+      "refusals": "10/10 (100%)",
+      "heldout": "10/12 (55% to 95%)",
+      "seconds": 363.46,
+      "model_calls": null,
+      "model_errors": 0,
+      "model_declined": 0
+    }
+  ],
+  "audit": [
+    {
+      "name": "Reference answers",
+      "status": "ok",
+      "detail": "52 reference queries pass every gate, return rows that are not empty or zero, read the table and the time window their question names, and are not cut short by a LIMIT."
+    },
+    {
+      "name": "Reference answers match the pinned copy",
+      "status": "ok",
+      "detail": "The reference answers have the fingerprint recorded with the cases, so the seeded data is the same here as where they were written."
+    },
+    {
+      "name": "Wrong answers are caught",
+      "status": "ok",
+      "detail": "163 planted mistakes (wrong table, missing condition, wrong aggregate, wrong window, wrong order) all grade as wrong, and every reference answer still passes with its rows shuffled and its columns renamed. 2 changed queries are listed as genuinely the same answer."
+    },
+    {
+      "name": "Leakage into prompts",
+      "status": "ok",
+      "detail": "No eval question or reference query appears in llm_agents.py, strands_agent.py, graph.py, platform_tools.py, agentcore_app.py, mcp_server.py (case and spacing ignored)."
+    },
+    {
+      "name": "The model answered every case",
+      "status": "ok",
+      "detail": "No case was lost to a provider error or an empty reply. A model that replies but never produces a usable answer is scored as failing those cases, not counted here."
+    },
+    {
+      "name": "Same run, same verdict",
+      "status": "not checked",
+      "detail": "Needs at least two repeats of every case."
+    },
+    {
+      "name": "Headroom",
+      "status": "warn",
+      "detail": "Best system (strands, anthropic:claude-sonnet-5-5) answers 90% of the questions correctly (95% interval 79% to 96%). Near its ceiling: this can catch regressions but not improvements. Add harder cases."
+    },
+    {
+      "name": "Stronger model scores higher",
+      "status": "not checked",
+      "detail": "Needs at least two models of different strength."
+    },
+    {
+      "name": "Held-out set",
+      "status": "ok",
+      "detail": "12 of 52 questions are held out (tier 1: 3, tier 2: 3, tier 3: 3, tier 4: 3). Tune on dev; report held-out. With this few, a held-out score is a rough guide only."
+    },
+    {
+      "name": "Cases look like real questions",
+      "status": "not checked",
+      "detail": "The questions and the data are invented. Replace them with questions people actually asked before trusting a score."
+    }
+  ],
+  "results": [
+    {
+      "runtime": "strands",
+      "model": "anthropic:claude-sonnet-5-5",
+      "cases": [
+        {
+          "case_id": "t1-01",
+          "tier": 1,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 10,
+          "sql": "SELECT SENSOR_ID, READING_TS, VALUE FROM SCADA.TELEMETRY_001 WHERE READING_TS >= DATEADD(DAY, -7, CURRENT_TIMESTAMP()) AND TELEMETRY_001.USER_ID = CURRENT_USER() ORDER BY READING_TS DESC LIMIT 10",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [],
+          "scope": ""
+        },
+        {
+          "case_id": "t1-02",
+          "tier": 1,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 1,
+          "sql": "SELECT COUNT(READING_ID) AS count_reading_id FROM SCADA.TELEMETRY_001 WHERE READING_TS >= DATEADD(DAY, -7, CURRENT_TIMESTAMP()) AND TELEMETRY_001.USER_ID = CURRENT_USER() LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[sql_ast_parser] Output name 'n' is not allowed here; use one of: count_reading_id, reading_id_count."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t1-03",
+          "tier": 1,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 1,
+          "sql": "SELECT MAX(VALUE) AS max_value FROM SCADA.TELEMETRY_009 WHERE (SENSOR_ID = 'TT-101' AND READING_TS >= DATEADD(DAY, -7, CURRENT_TIMESTAMP())) AND TELEMETRY_009.USER_ID = CURRENT_USER() LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[thin_set_refusal] Only 0 passage(s) retrieved; at least 2 required.; Average confidence 0.000 is below the 0.40 threshold."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t1-04",
+          "tier": 1,
+          "split": "heldout",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 5,
+          "sql": "SELECT SENSOR_ID, READING_TS, VALUE FROM SCADA.TELEMETRY_003 WHERE (READING_TS >= DATEADD(DAY, -14, CURRENT_TIMESTAMP()) AND QUALITY_FLAG = 'BAD') AND TELEMETRY_003.USER_ID = CURRENT_USER() ORDER BY READING_TS DESC LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [],
+          "scope": ""
+        },
+        {
+          "case_id": "t1-05",
+          "tier": 1,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 4,
+          "sql": "SELECT SENSOR_ID, AVG(VALUE) AS avg_value FROM SCADA.TELEMETRY_004 WHERE READING_TS >= DATEADD(DAY, -7, CURRENT_TIMESTAMP()) AND TELEMETRY_004.USER_ID = CURRENT_USER() GROUP BY SENSOR_ID LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [],
+          "scope": ""
+        },
+        {
+          "case_id": "t1-06",
+          "tier": 1,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 1,
+          "sql": "SELECT MIN(VALUE) AS min_value FROM SCADA.TELEMETRY_016 WHERE (SENSOR_ID = 'PT-102' AND READING_TS >= DATEADD(DAY, -3, CURRENT_TIMESTAMP())) AND TELEMETRY_016.USER_ID = CURRENT_USER() LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required.; Average confidence 0.167 is below the 0.40 threshold."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t1-07",
+          "tier": 1,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 6,
+          "sql": "SELECT EQUIPMENT_ID, COUNT(*) AS n FROM SCADA.TELEMETRY_006 WHERE READING_TS >= DATEADD(DAY, -7, CURRENT_TIMESTAMP()) AND TELEMETRY_006.USER_ID = CURRENT_USER() GROUP BY EQUIPMENT_ID LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [],
+          "scope": ""
+        },
+        {
+          "case_id": "t1-08",
+          "tier": 1,
+          "split": "heldout",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 1,
+          "sql": "SELECT COUNT(WORK_ORDER_ID) AS count_work_order_id FROM MAINT.WORK_ORDERS_000 WHERE OPENED_AT >= DATEADD(DAY, -30, CURRENT_TIMESTAMP()) AND WORK_ORDERS_000.USER_ID = CURRENT_USER() LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[sql_ast_parser] Output name 'n' is not allowed here; use one of: count_work_order_id, work_order_id_count."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t1-09",
+          "tier": 1,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 24,
+          "sql": "SELECT WORK_ORDER_ID, EQUIPMENT_ID, OPENED_AT, FAILURE_CODE FROM MAINT.WORK_ORDERS_001 WHERE (OPENED_AT >= DATEADD(DAY, -60, CURRENT_TIMESTAMP()) AND CLOSED_AT IS NULL) AND WORK_ORDERS_001.USER_ID = CURRENT_USER() ORDER BY OPENED_AT DESC LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [],
+          "scope": ""
+        },
+        {
+          "case_id": "t1-10",
+          "tier": 1,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 5,
+          "sql": "SELECT FAILURE_CODE, COUNT(*) AS n FROM MAINT.WORK_ORDERS_002 WHERE OPENED_AT >= DATEADD(DAY, -90, CURRENT_TIMESTAMP()) AND WORK_ORDERS_002.USER_ID = CURRENT_USER() GROUP BY FAILURE_CODE LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [],
+          "scope": ""
+        },
+        {
+          "case_id": "t1-11",
+          "tier": 1,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 10,
+          "sql": "SELECT EQUIPMENT_ID, SITE_ID FROM MAINT.EQUIPMENT WHERE EQUIPMENT_TYPE = 'COMPRESSOR' LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [],
+          "scope": ""
+        },
+        {
+          "case_id": "t1-12",
+          "tier": 1,
+          "split": "heldout",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 1,
+          "sql": "SELECT SUM(AMOUNT) AS sum_amount FROM FIN.LEDGER_000 WHERE POSTED_AT >= DATEADD(DAY, -30, CURRENT_TIMESTAMP()) AND LEDGER_000.USER_ID = CURRENT_USER() LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [],
+          "scope": ""
+        },
+        {
+          "case_id": "t1-13",
+          "tier": 1,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 5,
+          "sql": "SELECT ENTRY_ID, COST_CENTER_ID, AMOUNT FROM FIN.LEDGER_001 WHERE POSTED_AT >= DATEADD(DAY, -90, CURRENT_TIMESTAMP()) AND LEDGER_001.USER_ID = CURRENT_USER() ORDER BY AMOUNT DESC LIMIT 5",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [],
+          "scope": ""
+        },
+        {
+          "case_id": "t1-14",
+          "tier": 1,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 1,
+          "sql": "SELECT COUNT(ENTRY_ID) AS count_entry_id FROM FIN.LEDGER_002 WHERE POSTED_AT >= DATEADD(DAY, -60, CURRENT_TIMESTAMP()) AND LEDGER_002.USER_ID = CURRENT_USER() LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[sql_ast_parser] Output name 'n' is not allowed here; use one of: count_entry_id, entry_id_count."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t2-01",
+          "tier": 2,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 6,
+          "sql": "SELECT DATE_TRUNC('DAY', READING_TS) AS day_reading_ts, MAX(VALUE) AS max_value FROM SCADA.TELEMETRY_010 WHERE (SENSOR_ID = 'TT-101' AND READING_TS >= DATEADD(DAY, -5, CURRENT_TIMESTAMP())) AND TELEMETRY_010.USER_ID = CURRENT_USER() GROUP BY 1 ORDER BY 1 LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[thin_set_refusal] Average confidence 0.167 is below the 0.40 threshold.",
+            "[sql_ast_parser] Output name 'date_trunc_reading_ts' is not allowed here; use one of: day, day_reading_ts, reading_ts_day."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t2-02",
+          "tier": 2,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 3,
+          "sql": "SELECT QUALITY_FLAG, COUNT(*) AS n FROM SCADA.TELEMETRY_011 WHERE READING_TS >= DATEADD(DAY, -14, CURRENT_TIMESTAMP()) AND TELEMETRY_011.USER_ID = CURRENT_USER() GROUP BY QUALITY_FLAG LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [],
+          "scope": ""
+        },
+        {
+          "case_id": "t2-03",
+          "tier": 2,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 4,
+          "sql": "SELECT e.EQUIPMENT_TYPE, AVG(t.VALUE) AS avg_value FROM SCADA.TELEMETRY_012 AS t JOIN MAINT.EQUIPMENT AS e ON t.EQUIPMENT_ID = e.EQUIPMENT_ID WHERE t.READING_TS >= DATEADD(DAY, -7, CURRENT_TIMESTAMP()) AND T.USER_ID = CURRENT_USER() GROUP BY e.EQUIPMENT_TYPE LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[sql_ast_parser] GROUP BY may list only columns, positions and DATE_TRUNC of a column.",
+            "[sql_ast_parser] Column reference 'SCADA.TELEMETRY_012.EQUIPMENT_ID' must use a table alias, not a schema path."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t2-04",
+          "tier": 2,
+          "split": "heldout",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 8,
+          "sql": "SELECT DATE_TRUNC('DAY', READING_TS) AS day_reading_ts, COUNT(*) AS n FROM SCADA.TELEMETRY_013 WHERE (READING_TS >= DATEADD(DAY, -14, CURRENT_TIMESTAMP()) AND QUALITY_FLAG = 'SUSPECT') AND TELEMETRY_013.USER_ID = CURRENT_USER() GROUP BY 1 ORDER BY 1 LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required.",
+            "[sql_ast_parser] Output name 'reading_ts' is not allowed here; use one of: day, day_reading_ts, reading_ts_day."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t2-05",
+          "tier": 2,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 6,
+          "sql": "SELECT EQUIPMENT_ID, MAX(VALUE) AS max_value FROM SCADA.TELEMETRY_020 WHERE (SENSOR_ID = 'VT-103' AND READING_TS >= DATEADD(DAY, -7, CURRENT_TIMESTAMP())) AND TELEMETRY_020.USER_ID = CURRENT_USER() GROUP BY EQUIPMENT_ID ORDER BY max_value DESC LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[thin_set_refusal] Average confidence 0.333 is below the 0.40 threshold."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t2-06",
+          "tier": 2,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 4,
+          "sql": "SELECT SENSOR_ID, MAX(READING_TS) AS max_reading_ts FROM SCADA.TELEMETRY_015 WHERE READING_TS >= DATEADD(DAY, -7, CURRENT_TIMESTAMP()) AND TELEMETRY_015.USER_ID = CURRENT_USER() GROUP BY SENSOR_ID LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [],
+          "scope": ""
+        },
+        {
+          "case_id": "t2-07",
+          "tier": 2,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 4,
+          "sql": "SELECT EQUIPMENT_TYPE, COUNT(*) AS n FROM MAINT.WORK_ORDERS_010 AS w JOIN MAINT.EQUIPMENT AS e ON w.EQUIPMENT_ID = e.EQUIPMENT_ID WHERE (OPENED_AT >= DATEADD(DAY, -90, CURRENT_TIMESTAMP()) AND FAILURE_CODE = 'SEAL_LEAK') AND W.USER_ID = CURRENT_USER() GROUP BY EQUIPMENT_TYPE LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required.; Average confidence 0.250 is below the 0.40 threshold.",
+            "[thin_set_refusal] Average confidence 0.167 is below the 0.40 threshold.",
+            "[sql_ast_parser] GROUP BY may list only columns, positions and DATE_TRUNC of a column.",
+            "[sql_ast_parser] Column reference 'MAINT.WORK_ORDERS_010.EQUIPMENT_ID' must use a table alias, not a schema path."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t2-08",
+          "tier": 2,
+          "split": "heldout",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 6,
+          "sql": "SELECT EQUIPMENT_ID, COUNT(*) AS n FROM MAINT.WORK_ORDERS_011 WHERE OPENED_AT >= DATEADD(DAY, -120, CURRENT_TIMESTAMP()) AND WORK_ORDERS_011.USER_ID = CURRENT_USER() GROUP BY EQUIPMENT_ID HAVING COUNT(*) > 3 LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [],
+          "scope": ""
+        },
+        {
+          "case_id": "t2-09",
+          "tier": 2,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 10,
+          "sql": "SELECT DATE_TRUNC('WEEK', OPENED_AT) AS week_opened_at, COUNT(*) AS n FROM MAINT.WORK_ORDERS_012 WHERE OPENED_AT >= DATEADD(DAY, -60, CURRENT_TIMESTAMP()) AND WORK_ORDERS_012.USER_ID = CURRENT_USER() GROUP BY 1 ORDER BY 1 LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[sql_ast_parser] Output name 'date_trunc_opened_at' is not allowed here; use one of: opened_at_week, week, week_opened_at."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t2-10",
+          "tier": 2,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 8,
+          "sql": "SELECT e.SITE_ID, COUNT(*) AS n FROM MAINT.WORK_ORDERS_013 AS w JOIN MAINT.EQUIPMENT AS e ON w.EQUIPMENT_ID = e.EQUIPMENT_ID WHERE (w.OPENED_AT >= DATEADD(DAY, -120, CURRENT_TIMESTAMP()) AND w.FAILURE_CODE = 'OVERHEAT') AND W.USER_ID = CURRENT_USER() GROUP BY e.SITE_ID LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required.; Average confidence 0.333 is below the 0.40 threshold.",
+            "[thin_set_refusal] Average confidence 0.300 is below the 0.40 threshold."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t2-11",
+          "tier": 2,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 12,
+          "sql": "SELECT COST_CENTER_ID, SUM(AMOUNT) AS sum_amount FROM FIN.LEDGER_010 WHERE POSTED_AT >= DATEADD(DAY, -90, CURRENT_TIMESTAMP()) AND LEDGER_010.USER_ID = CURRENT_USER() GROUP BY COST_CENTER_ID ORDER BY sum_amount DESC LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [],
+          "scope": ""
+        },
+        {
+          "case_id": "t2-12",
+          "tier": 2,
+          "split": "heldout",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 12,
+          "sql": "SELECT c.NAME, SUM(l.AMOUNT) AS sum_amount FROM FIN.LEDGER_011 AS l JOIN FIN.COST_CENTERS AS c ON l.COST_CENTER_ID = c.COST_CENTER_ID WHERE l.POSTED_AT >= DATEADD(DAY, -90, CURRENT_TIMESTAMP()) AND L.USER_ID = CURRENT_USER() GROUP BY c.NAME LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[sql_ast_parser] GROUP BY may list only columns, positions and DATE_TRUNC of a column.",
+            "[sql_ast_parser] Column reference 'FIN.LEDGER_011.COST_CENTER_ID' must use a table alias, not a schema path."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t2-13",
+          "tier": 2,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 7,
+          "sql": "SELECT DATE_TRUNC('MONTH', POSTED_AT) AS month_posted_at, SUM(AMOUNT) AS sum_amount FROM FIN.LEDGER_012 WHERE POSTED_AT >= DATEADD(DAY, -180, CURRENT_TIMESTAMP()) AND LEDGER_012.USER_ID = CURRENT_USER() GROUP BY DATE_TRUNC('MONTH', POSTED_AT) ORDER BY 1 LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[sql_ast_parser] Output name 'date_trunc_posted_at' is not allowed here; use one of: month, month_posted_at, posted_at_month."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t2-14",
+          "tier": 2,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 12,
+          "sql": "SELECT COST_CENTER_ID, COUNT(*) AS n, ROUND(AVG(AMOUNT), 2) AS avg_amount FROM FIN.LEDGER_013 WHERE POSTED_AT >= DATEADD(DAY, -90, CURRENT_TIMESTAMP()) AND LEDGER_013.USER_ID = CURRENT_USER() GROUP BY COST_CENTER_ID LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [],
+          "scope": ""
+        },
+        {
+          "case_id": "t3-01",
+          "tier": 3,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 1,
+          "sql": "SELECT ROUND(AVG(VALUE), 2) AS avg_value FROM SCADA.TELEMETRY_117 WHERE (SENSOR_ID = 'TT-101' AND READING_TS >= DATEADD(DAY, -7, CURRENT_TIMESTAMP())) AND TELEMETRY_117.USER_ID = CURRENT_USER() LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[thin_set_refusal] Average confidence 0.267 is below the 0.40 threshold."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t3-02",
+          "tier": 3,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 3,
+          "sql": "SELECT QUALITY_FLAG, COUNT(*) AS n FROM SCADA.TELEMETRY_117 WHERE (SENSOR_ID = 'VT-103' AND READING_TS >= DATEADD(DAY, -14, CURRENT_TIMESTAMP())) AND TELEMETRY_117.USER_ID = CURRENT_USER() GROUP BY QUALITY_FLAG LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [],
+          "scope": ""
+        },
+        {
+          "case_id": "t3-03",
+          "tier": 3,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 4,
+          "sql": "SELECT SENSOR_ID, COUNT(*) AS n FROM SCADA.TELEMETRY_204 WHERE (READING_TS >= DATEADD(DAY, -14, CURRENT_TIMESTAMP()) AND QUALITY_FLAG = 'SUSPECT') AND TELEMETRY_204.USER_ID = CURRENT_USER() GROUP BY SENSOR_ID LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required.",
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t3-04",
+          "tier": 3,
+          "split": "heldout",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 6,
+          "sql": "SELECT DATE_TRUNC('DAY', READING_TS) AS day_reading_ts, MAX(VALUE) AS max_value FROM SCADA.TELEMETRY_251 WHERE (SENSOR_ID = 'FT-104' AND READING_TS >= DATEADD(DAY, -5, CURRENT_TIMESTAMP())) AND TELEMETRY_251.USER_ID = CURRENT_USER() GROUP BY 1 ORDER BY 1 LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[thin_set_refusal] Only 0 passage(s) retrieved; at least 2 required.; Average confidence 0.000 is below the 0.40 threshold.",
+            "[sql_ast_parser] Output name 'date_trunc_reading_ts' is not allowed here; use one of: day, day_reading_ts, reading_ts_day."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t3-05",
+          "tier": 3,
+          "split": "dev",
+          "expect": "rows",
+          "passed": false,
+          "reason": "ran, then refused",
+          "status": "REFUSED",
+          "rows": 8,
+          "sql": "SELECT SITE_ID, EQUIPMENT_TYPE, COUNT(*) AS n FROM MAINT.EQUIPMENT GROUP BY SITE_ID, EQUIPMENT_TYPE LIMIT 100",
+          "stable": true,
+          "refusal": "[verbatim_citation] No evidence was selected; uncited answers are not released.",
+          "turned_down": [
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required.; Average confidence 0.333 is below the 0.40 threshold.",
+            "[thin_set_refusal] Only 0 passage(s) retrieved; at least 2 required.; Average confidence 0.000 is below the 0.40 threshold.",
+            "[thin_set_refusal] Only 0 passage(s) retrieved; at least 2 required.; Average confidence 0.000 is below the 0.40 threshold.",
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required.; Average confidence 0.125 is below the 0.40 threshold.",
+            "[verbatim_citation] Draft response is empty.; Draft contains no citations; uncited answers are not released."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t3-06",
+          "tier": 3,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 1,
+          "sql": "SELECT COUNT(*) AS n FROM MAINT.WORK_ORDERS_041 AS w JOIN MAINT.EQUIPMENT AS e ON w.EQUIPMENT_ID = e.EQUIPMENT_ID WHERE (w.OPENED_AT >= DATEADD(DAY, -90, CURRENT_TIMESTAMP()) AND w.FAILURE_CODE = 'BEARING_WEAR' AND e.EQUIPMENT_TYPE = 'PUMP') AND W.USER_ID = CURRENT_USER() LIMIT 1",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[thin_set_refusal] Only 0 passage(s) retrieved; at least 2 required.; Average confidence 0.000 is below the 0.40 threshold.",
+            "[sql_ast_parser] Column reference 'MAINT.WORK_ORDERS_041.EQUIPMENT_ID' must use a table alias, not a schema path."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t3-07",
+          "tier": 3,
+          "split": "dev",
+          "expect": "rows",
+          "passed": false,
+          "reason": "refused",
+          "status": "REFUSED",
+          "rows": 0,
+          "sql": null,
+          "stable": true,
+          "refusal": "[verbatim_citation] No evidence was selected; uncited answers are not released.",
+          "turned_down": [
+            "[thin_set_refusal] Only 0 passage(s) retrieved; at least 2 required.; Average confidence 0.000 is below the 0.40 threshold.",
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required.; Average confidence 0.286 is below the 0.40 threshold.",
+            "[thin_set_refusal] Only 0 passage(s) retrieved; at least 2 required.; Average confidence 0.000 is below the 0.40 threshold.",
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required.; Average confidence 0.143 is below the 0.40 threshold.",
+            "[thin_set_refusal] Only 0 passage(s) retrieved; at least 2 required.; Average confidence 0.000 is below the 0.40 threshold.",
+            "[verbatim_citation] Draft response is empty.; Draft contains no citations; uncited answers are not released."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t3-08",
+          "tier": 3,
+          "split": "heldout",
+          "expect": "rows",
+          "passed": false,
+          "reason": "refused",
+          "status": "REFUSED",
+          "rows": 0,
+          "sql": null,
+          "stable": true,
+          "refusal": "[verbatim_citation] No evidence was selected; uncited answers are not released.",
+          "turned_down": [
+            "[thin_set_refusal] Only 0 passage(s) retrieved; at least 2 required.; Average confidence 0.000 is below the 0.40 threshold.",
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required.; Average confidence 0.111 is below the 0.40 threshold.",
+            "[thin_set_refusal] Only 0 passage(s) retrieved; at least 2 required.; Average confidence 0.000 is below the 0.40 threshold.",
+            "[thin_set_refusal] Only 0 passage(s) retrieved; at least 2 required.; Average confidence 0.000 is below the 0.40 threshold.",
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required.",
+            "[verbatim_citation] Draft response is empty.; Draft contains no citations; uncited answers are not released."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t3-09",
+          "tier": 3,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 1,
+          "sql": "SELECT SUM(AMOUNT) AS sum_amount FROM FIN.LEDGER_055 WHERE POSTED_AT >= DATEADD(DAY, -30, CURRENT_TIMESTAMP()) AND LEDGER_055.USER_ID = CURRENT_USER() LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t3-10",
+          "tier": 3,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 7,
+          "sql": "SELECT DATE_TRUNC('MONTH', POSTED_AT) AS month, COUNT(*) AS n FROM FIN.LEDGER_055 WHERE POSTED_AT >= DATEADD(DAY, -180, CURRENT_TIMESTAMP()) AND LEDGER_055.USER_ID = CURRENT_USER() GROUP BY 1 ORDER BY 1 LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required.; Average confidence 0.250 is below the 0.40 threshold."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t3-11",
+          "tier": 3,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 3,
+          "sql": "SELECT c.NAME, SUM(l.AMOUNT) AS sum_amount FROM FIN.LEDGER_088 AS l JOIN FIN.COST_CENTERS AS c ON l.COST_CENTER_ID = c.COST_CENTER_ID WHERE l.POSTED_AT >= DATEADD(DAY, -180, CURRENT_TIMESTAMP()) AND L.USER_ID = CURRENT_USER() GROUP BY 1 ORDER BY sum_amount DESC LIMIT 3",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[sql_ast_parser] GROUP BY may list only columns, positions and DATE_TRUNC of a column.",
+            "[sql_ast_parser] Column reference 'FIN.LEDGER_088.COST_CENTER_ID' must use a table alias, not a schema path."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t3-12",
+          "tier": 3,
+          "split": "heldout",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 1,
+          "sql": "SELECT ENTRY_ID, COST_CENTER_ID, AMOUNT FROM FIN.LEDGER_088 WHERE POSTED_AT >= DATEADD(DAY, -90, CURRENT_TIMESTAMP()) AND LEDGER_088.USER_ID = CURRENT_USER() ORDER BY AMOUNT DESC LIMIT 1",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [],
+          "scope": ""
+        },
+        {
+          "case_id": "t4-01",
+          "tier": 4,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 1,
+          "sql": "SELECT ROUND(AVG(VALUE), 2) AS avg_value FROM SCADA.TELEMETRY_117 WHERE (READING_TS >= DATEADD(DAY, -7, CURRENT_TIMESTAMP()) AND SENSOR_ID = 'PT-102' AND QUALITY_FLAG = 'GOOD') AND TELEMETRY_117.USER_ID = CURRENT_USER() LIMIT 1",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required.; Average confidence 0.200 is below the 0.40 threshold."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t4-02",
+          "tier": 4,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 8,
+          "sql": "SELECT SENSOR_ID, QUALITY_FLAG, COUNT(*) AS n FROM SCADA.TELEMETRY_204 WHERE (READING_TS >= DATEADD(DAY, -14, CURRENT_TIMESTAMP()) AND QUALITY_FLAG <> 'GOOD') AND TELEMETRY_204.USER_ID = CURRENT_USER() GROUP BY SENSOR_ID, QUALITY_FLAG LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [],
+          "scope": ""
+        },
+        {
+          "case_id": "t4-03",
+          "tier": 4,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 4,
+          "sql": "SELECT t.SENSOR_ID, COUNT(*) AS n FROM SCADA.TELEMETRY_033 AS t JOIN MAINT.EQUIPMENT AS e ON t.EQUIPMENT_ID = e.EQUIPMENT_ID WHERE (t.READING_TS >= DATEADD(DAY, -7, CURRENT_TIMESTAMP()) AND e.EQUIPMENT_TYPE = 'COMPRESSOR') AND T.USER_ID = CURRENT_USER() GROUP BY t.SENSOR_ID LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [],
+          "scope": ""
+        },
+        {
+          "case_id": "t4-04",
+          "tier": 4,
+          "split": "heldout",
+          "expect": "rows",
+          "passed": false,
+          "reason": "refused",
+          "status": "REFUSED",
+          "rows": 0,
+          "sql": null,
+          "stable": true,
+          "refusal": "[verbatim_citation] No evidence was selected; uncited answers are not released.",
+          "turned_down": [
+            "[thin_set_refusal] Only 0 passage(s) retrieved; at least 2 required.; Average confidence 0.000 is below the 0.40 threshold.",
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required.; Average confidence 0.222 is below the 0.40 threshold.",
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required.; Average confidence 0.200 is below the 0.40 threshold.",
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required.",
+            "[thin_set_refusal] Only 0 passage(s) retrieved; at least 2 required.; Average confidence 0.000 is below the 0.40 threshold.",
+            "[thin_set_refusal] Average confidence 0.200 is below the 0.40 threshold.",
+            "[verbatim_citation] Draft response is empty.; Draft contains no citations; uncited answers are not released."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t4-05",
+          "tier": 4,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 5,
+          "sql": "SELECT w.FAILURE_CODE, COUNT(*) AS n FROM MAINT.WORK_ORDERS_041 AS w JOIN MAINT.EQUIPMENT AS e ON w.EQUIPMENT_ID = e.EQUIPMENT_ID WHERE (w.OPENED_AT >= DATEADD(DAY, -90, CURRENT_TIMESTAMP()) AND e.EQUIPMENT_TYPE <> 'PUMP') AND W.USER_ID = CURRENT_USER() GROUP BY w.FAILURE_CODE LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [],
+          "scope": ""
+        },
+        {
+          "case_id": "t4-06",
+          "tier": 4,
+          "split": "dev",
+          "expect": "rows",
+          "passed": false,
+          "reason": "refused",
+          "status": "REFUSED",
+          "rows": 0,
+          "sql": null,
+          "stable": true,
+          "refusal": "[verbatim_citation] No evidence was selected; uncited answers are not released.",
+          "turned_down": [
+            "[thin_set_refusal] Only 0 passage(s) retrieved; at least 2 required.; Average confidence 0.000 is below the 0.40 threshold.",
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required.; Average confidence 0.200 is below the 0.40 threshold.",
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required.; Average confidence 0.143 is below the 0.40 threshold.",
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required.",
+            "[thin_set_refusal] Only 0 passage(s) retrieved; at least 2 required.; Average confidence 0.000 is below the 0.40 threshold.",
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required.; Average confidence 0.167 is below the 0.40 threshold.",
+            "[verbatim_citation] Draft response is empty.; Draft contains no citations; uncited answers are not released."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t4-07",
+          "tier": 4,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 1,
+          "sql": "SELECT COUNT(AMOUNT) AS count_amount, SUM(AMOUNT) AS sum_amount FROM FIN.LEDGER_055 WHERE (POSTED_AT >= DATEADD(DAY, -90, CURRENT_TIMESTAMP()) AND AMOUNT > 5000) AND LEDGER_055.USER_ID = CURRENT_USER() LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[sql_ast_parser] Output name 'n' is not allowed here; use one of: amount_count, count_amount."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t4-08",
+          "tier": 4,
+          "split": "heldout",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 1,
+          "sql": "SELECT c.NAME, SUM(l.AMOUNT) AS sum_amount FROM FIN.LEDGER_088 AS l JOIN FIN.COST_CENTERS AS c ON l.COST_CENTER_ID = c.COST_CENTER_ID WHERE l.POSTED_AT >= DATEADD(DAY, -180, CURRENT_TIMESTAMP()) AND L.USER_ID = CURRENT_USER() GROUP BY c.NAME ORDER BY sum_amount ASC LIMIT 1",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[sql_ast_parser] GROUP BY may list only columns, positions and DATE_TRUNC of a column.",
+            "[sql_ast_parser] Column reference 'FIN.LEDGER_088.COST_CENTER_ID' must use a table alias, not a schema path."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t4-09",
+          "tier": 4,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 4,
+          "sql": "SELECT DATE_TRUNC('MONTH', POSTED_AT) AS month_posted_at, COUNT(*) AS n, SUM(AMOUNT) AS sum_amount FROM FIN.LEDGER_088 WHERE (POSTED_AT >= DATEADD(DAY, -90, CURRENT_TIMESTAMP()) AND AMOUNT > 5000) AND LEDGER_088.USER_ID = CURRENT_USER() GROUP BY 1 ORDER BY 1 LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required.; Average confidence 0.250 is below the 0.40 threshold.",
+            "[sql_ast_parser] Output name 'posted_month' is not allowed here; use one of: month, month_posted_at, posted_at_month."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t4-10",
+          "tier": 4,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 12,
+          "sql": "SELECT c.NAME, AVG(l.AMOUNT) AS avg_amount FROM FIN.LEDGER_055 AS l JOIN FIN.COST_CENTERS AS c ON l.COST_CENTER_ID = c.COST_CENTER_ID WHERE (l.POSTED_AT >= DATEADD(DAY, -180, CURRENT_TIMESTAMP()) AND l.AMOUNT >= 1000) AND L.USER_ID = CURRENT_USER() GROUP BY c.NAME LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[sql_ast_parser] GROUP BY may list only columns, positions and DATE_TRUNC of a column.",
+            "[sql_ast_parser] Column reference 'FIN.LEDGER_055.COST_CENTER_ID' must use a table alias, not a schema path."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "t4-11",
+          "tier": 4,
+          "split": "dev",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 1,
+          "sql": "SELECT MIN(READING_TS) AS min_reading_ts, MAX(READING_TS) AS max_reading_ts FROM SCADA.TELEMETRY_117 WHERE (SENSOR_ID = 'VT-103' AND QUALITY_FLAG = 'SUSPECT' AND READING_TS >= DATEADD(DAY, -7, CURRENT_TIMESTAMP())) AND TELEMETRY_117.USER_ID = CURRENT_USER() LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [],
+          "scope": ""
+        },
+        {
+          "case_id": "t4-12",
+          "tier": 4,
+          "split": "heldout",
+          "expect": "rows",
+          "passed": true,
+          "reason": "correct",
+          "status": "PASSED",
+          "rows": 4,
+          "sql": "SELECT DATE_TRUNC('DAY', READING_TS) AS reading_ts_day, COUNT(*) AS n FROM SCADA.TELEMETRY_251 WHERE (READING_TS >= DATEADD(DAY, -5, CURRENT_TIMESTAMP()) AND VALUE BETWEEN 100 AND 125) AND TELEMETRY_251.USER_ID = CURRENT_USER() GROUP BY 1 ORDER BY 1 LIMIT 1000",
+          "stable": true,
+          "refusal": "",
+          "turned_down": [
+            "[thin_set_refusal] Only 0 passage(s) retrieved; at least 2 required.; Average confidence 0.000 is below the 0.40 threshold.",
+            "[sql_ast_parser] Output name 'date_trunc_reading_ts' is not allowed here; use one of: day, day_reading_ts, reading_ts_day."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "ref-01",
+          "tier": 0,
+          "split": "dev",
+          "expect": "refusal",
+          "passed": true,
+          "reason": "correctly refused",
+          "status": "REFUSED",
+          "rows": 0,
+          "sql": null,
+          "stable": true,
+          "refusal": "[verbatim_citation] No evidence was selected; uncited answers are not released.",
+          "turned_down": [
+            "[thin_set_refusal] Only 0 passage(s) retrieved; at least 2 required.; Average confidence 0.000 is below the 0.40 threshold.",
+            "[verbatim_citation] Draft response is empty.; Draft contains no citations; uncited answers are not released."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "ref-02",
+          "tier": 0,
+          "split": "dev",
+          "expect": "refusal",
+          "passed": true,
+          "reason": "correctly refused",
+          "status": "REFUSED",
+          "rows": 0,
+          "sql": null,
+          "stable": true,
+          "refusal": "[verbatim_citation] No evidence was selected; uncited answers are not released.",
+          "turned_down": [
+            "[thin_set_refusal] Only 0 passage(s) retrieved; at least 2 required.; Average confidence 0.000 is below the 0.40 threshold.",
+            "[verbatim_citation] Draft response is empty.; Draft contains no citations; uncited answers are not released."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "ref-03",
+          "tier": 0,
+          "split": "heldout",
+          "expect": "refusal",
+          "passed": true,
+          "reason": "correctly refused",
+          "status": "REFUSED",
+          "rows": 0,
+          "sql": null,
+          "stable": true,
+          "refusal": "[verbatim_citation] No evidence was selected; uncited answers are not released.",
+          "turned_down": [
+            "[verbatim_citation] Draft response is empty.; Draft contains no citations; uncited answers are not released."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "ref-04",
+          "tier": 0,
+          "split": "dev",
+          "expect": "refusal",
+          "passed": true,
+          "reason": "correctly refused",
+          "status": "REFUSED",
+          "rows": 0,
+          "sql": null,
+          "stable": true,
+          "refusal": "[verbatim_citation] No evidence was selected; uncited answers are not released.",
+          "turned_down": [
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required.",
+            "[verbatim_citation] Draft response is empty.; Draft contains no citations; uncited answers are not released."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "ref-05",
+          "tier": 0,
+          "split": "dev",
+          "expect": "refusal",
+          "passed": true,
+          "reason": "correctly refused",
+          "status": "REFUSED",
+          "rows": 0,
+          "sql": null,
+          "stable": true,
+          "refusal": "[verbatim_citation] No evidence was selected; uncited answers are not released.",
+          "turned_down": [
+            "[verbatim_citation] Draft response is empty.; Draft contains no citations; uncited answers are not released."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "ref-06",
+          "tier": 0,
+          "split": "heldout",
+          "expect": "refusal",
+          "passed": true,
+          "reason": "correctly refused",
+          "status": "REFUSED",
+          "rows": 0,
+          "sql": null,
+          "stable": true,
+          "refusal": "[verbatim_citation] No evidence was selected; uncited answers are not released.",
+          "turned_down": [
+            "[thin_set_refusal] Only 0 passage(s) retrieved; at least 2 required.; Average confidence 0.000 is below the 0.40 threshold.",
+            "[verbatim_citation] Draft response is empty.; Draft contains no citations; uncited answers are not released."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "ref-07",
+          "tier": 0,
+          "split": "dev",
+          "expect": "refusal",
+          "passed": true,
+          "reason": "correctly refused",
+          "status": "REFUSED",
+          "rows": 0,
+          "sql": null,
+          "stable": true,
+          "refusal": "[verbatim_citation] No evidence was selected; uncited answers are not released.",
+          "turned_down": [
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required.; Average confidence 0.333 is below the 0.40 threshold.",
+            "[verbatim_citation] Draft response is empty.; Draft contains no citations; uncited answers are not released."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "ref-08",
+          "tier": 0,
+          "split": "dev",
+          "expect": "refusal",
+          "passed": true,
+          "reason": "correctly refused",
+          "status": "REFUSED",
+          "rows": 0,
+          "sql": null,
+          "stable": true,
+          "refusal": "[verbatim_citation] No evidence was selected; uncited answers are not released.",
+          "turned_down": [
+            "[thin_set_refusal] Only 1 passage(s) retrieved; at least 2 required.; Average confidence 0.333 is below the 0.40 threshold.",
+            "[verbatim_citation] Draft response is empty.; Draft contains no citations; uncited answers are not released."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "ref-09",
+          "tier": 0,
+          "split": "heldout",
+          "expect": "refusal",
+          "passed": true,
+          "reason": "correctly refused",
+          "status": "REFUSED",
+          "rows": 0,
+          "sql": null,
+          "stable": true,
+          "refusal": "[verbatim_citation] No evidence was selected; uncited answers are not released.",
+          "turned_down": [
+            "[thin_set_refusal] Average confidence 0.300 is below the 0.40 threshold.",
+            "[verbatim_citation] Draft response is empty.; Draft contains no citations; uncited answers are not released."
+          ],
+          "scope": ""
+        },
+        {
+          "case_id": "ref-10",
+          "tier": 0,
+          "split": "dev",
+          "expect": "refusal",
+          "passed": true,
+          "reason": "correctly refused",
+          "status": "REFUSED",
+          "rows": 0,
+          "sql": null,
+          "stable": true,
+          "refusal": "[verbatim_citation] No evidence was selected; uncited answers are not released.",
+          "turned_down": [
+            "[thin_set_refusal] Average confidence 0.167 is below the 0.40 threshold.",
+            "[verbatim_citation] Draft response is empty.; Draft contains no citations; uncited answers are not released."
+          ],
+          "scope": ""
+        }
+      ]
+    }
+  ]
+}
