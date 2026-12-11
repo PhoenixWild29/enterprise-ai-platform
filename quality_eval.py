@@ -803,6 +803,16 @@ def run_strands(case: EvalCase, model: ModelUnderTest, warehouse: LocalWarehouse
     return run_strands_query(case.question, context_for(case.persona), deps, model.strands_model(case))
 
 
+def turned_down(outcome: dict[str, Any]) -> list[str]:
+    """The gate refusals recorded during a run, as they may go in a published report."""
+    out = []
+    for event in outcome.get("audit_telemetry") or []:
+        status = getattr(event, "status", None)
+        if getattr(event, "event_type", "") == "gate" and getattr(status, "value", status) == GateStatus.REFUSED.value:
+            out.append(_public_reason(f"[{event.node}] {event.message}"))
+    return out[:8]
+
+
 def scope_note(outcome: dict[str, Any]) -> str:
     """What the question-scope gate did in this run, from the audit trail."""
     for event in outcome.get("audit_telemetry") or []:
@@ -867,6 +877,9 @@ class CaseResult:
     sql: str | None
     stable: bool = True   # same verdict on every repeat
     refusal: str = ""    # the platform's reason when it refused, as the caller was shown it: without it a refusal cannot be diagnosed from a report
+    # Every gate refusal on the way to the outcome, in order (at most eight): what the model was told when a
+    # query of its was turned down. An agent that gives up after refusals shows only "no evidence" without this.
+    turned_down: list[str] = field(default_factory=list)
     scope: str = ""      # what the question-scope gate did on the recorded run: "", "refused: <check>" or "would refuse: <check>"
 
 
@@ -941,6 +954,7 @@ def run_system(runtime: str, model: ModelUnderTest, catalog: Catalog, expected: 
             status.value if isinstance(status, GateStatus) else str(status), len(executed[-1]) if executed else 0,
             outcome.get("generated_sql"), stable=len({(v.passed, v.reason) for v in verdicts}) == 1, scope=notes[verdicts.index(recorded)],
             refusal=refusals[verdicts.index(recorded)],
+            turned_down=turned_down(outcome),
         ))
     result.seconds = round(time.perf_counter() - started, 2)
     if runtime == "langgraph" and model.calls() is not None:

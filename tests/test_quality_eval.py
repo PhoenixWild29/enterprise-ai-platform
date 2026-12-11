@@ -375,3 +375,17 @@ def test_a_report_keeps_only_the_type_of_a_gate_crash():
     assert qe._public_reason("[sql_ast_parser] Gate error (KeyError): 'SECRET.TABLE' at /srv/app/x.py") == "[sql_ast_parser] Gate error (KeyError)"
     assert qe._public_reason("[verbatim_citation] No evidence\n was selected.") == "[verbatim_citation] No evidence was selected."
     assert qe._public_reason(None) == "" and len(qe._public_reason("x" * 500)) == 200
+
+
+def test_a_report_lists_the_refusals_a_run_met_on_the_way():
+    from gates import GateStatus
+    from schemas import AuditEvent
+
+    events = [
+        AuditEvent(node="sql_ast_parser", event_type="gate", status=GateStatus.REFUSED, message="Use an alias.", detail={}),
+        AuditEvent(node="sql_ast_parser", event_type="gate", status=GateStatus.PASSED, message="passed", detail={}),
+        AuditEvent(node="authorization", event_type="gate", status=GateStatus.REFUSED, message="Gate error (KeyError): 'X' secret", detail={}),
+        AuditEvent(node="retrieval", event_type="tool_call", status=None, message="3 passages", detail={}),
+    ]
+    assert qe.turned_down({"audit_telemetry": events}) == ["[sql_ast_parser] Use an alias.", "[authorization] Gate error (KeyError)"]
+    assert qe.turned_down({}) == [] and len(qe.turned_down({"audit_telemetry": events[:1] * 20})) == 8
