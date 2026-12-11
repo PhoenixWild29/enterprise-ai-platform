@@ -5,15 +5,15 @@
     {
       "runtime": "strands",
       "model": "anthropic:claude-opus-5-5",
-      "overall": "61/62 (98%)",
-      "interval": "91% to 100%",
+      "overall": "60/62 (97%)",
+      "interval": "89% to 99%",
       "tier1": "14/14 (78% to 100%)",
       "tier2": "14/14 (78% to 100%)",
       "tier3": "12/12 (76% to 100%)",
-      "tier4": "11/12 (65% to 99%)",
+      "tier4": "10/12 (55% to 95%)",
       "refusals": "10/10 (100%)",
-      "heldout": "12/12 (76% to 100%)",
-      "seconds": 452.8,
+      "heldout": "11/12 (65% to 99%)",
+      "seconds": 445.78,
       "model_calls": null,
       "model_errors": 0,
       "model_declined": 0
@@ -53,7 +53,7 @@
     {
       "name": "Headroom",
       "status": "warn",
-      "detail": "Best system (strands, anthropic:claude-opus-5-5) answers 98% of the questions correctly (95% interval 90% to 100%). Near its ceiling: this can catch regressions but not improvements. Add harder cases."
+      "detail": "Best system (strands, anthropic:claude-opus-5-5) answers 96% of the questions correctly (95% interval 87% to 99%). Near its ceiling: this can catch regressions but not improvements. Add harder cases."
     },
     {
       "name": "Stronger model scores higher",
@@ -141,7 +141,7 @@
           "reason": "correct",
           "status": "PASSED",
           "rows": 4,
-          "sql": "SELECT SENSOR_ID, ROUND(AVG(VALUE), 3) AS avg_value FROM SCADA.TELEMETRY_004 WHERE READING_TS >= DATEADD(DAY, -7, CURRENT_TIMESTAMP()) AND TELEMETRY_004.USER_ID = CURRENT_USER() GROUP BY SENSOR_ID ORDER BY SENSOR_ID LIMIT 1000",
+          "sql": "SELECT SENSOR_ID, AVG(VALUE) AS avg_value FROM SCADA.TELEMETRY_004 WHERE READING_TS >= DATEADD(DAY, -7, CURRENT_TIMESTAMP()) AND TELEMETRY_004.USER_ID = CURRENT_USER() GROUP BY SENSOR_ID ORDER BY SENSOR_ID LIMIT 1000",
           "stable": true,
           "refusal": "",
           "scope": ""
@@ -155,7 +155,7 @@
           "reason": "correct",
           "status": "PASSED",
           "rows": 1,
-          "sql": "SELECT MIN(VALUE) AS min_value FROM SCADA.TELEMETRY_016 WHERE (READING_TS >= DATEADD(DAY, -3, CURRENT_TIMESTAMP()) AND SENSOR_ID = 'PT-102') AND TELEMETRY_016.USER_ID = CURRENT_USER() LIMIT 1000",
+          "sql": "SELECT MIN(VALUE) AS min_value FROM SCADA.TELEMETRY_016 WHERE (READING_TS >= DATEADD(DAY, -3, CURRENT_TIMESTAMP()) AND SENSOR_ID = 'PT-102') AND TELEMETRY_016.USER_ID = CURRENT_USER() LIMIT 1",
           "stable": true,
           "refusal": "",
           "scope": ""
@@ -239,7 +239,7 @@
           "reason": "correct",
           "status": "PASSED",
           "rows": 1,
-          "sql": "SELECT CURRENCY, SUM(AMOUNT) AS sum_amount, COUNT(*) AS n FROM FIN.LEDGER_000 WHERE POSTED_AT >= DATEADD(DAY, -30, CURRENT_TIMESTAMP()) AND LEDGER_000.USER_ID = CURRENT_USER() GROUP BY CURRENCY LIMIT 1000",
+          "sql": "SELECT SUM(AMOUNT) AS sum_amount FROM FIN.LEDGER_000 WHERE POSTED_AT >= DATEADD(DAY, -30, CURRENT_TIMESTAMP()) AND LEDGER_000.USER_ID = CURRENT_USER() LIMIT 1000",
           "stable": true,
           "refusal": "",
           "scope": ""
@@ -309,7 +309,7 @@
           "reason": "correct",
           "status": "PASSED",
           "rows": 4,
-          "sql": "SELECT e.EQUIPMENT_TYPE, ROUND(AVG(t.VALUE), 3) AS avg_value FROM SCADA.TELEMETRY_012 AS t JOIN MAINT.EQUIPMENT AS e ON t.EQUIPMENT_ID = e.EQUIPMENT_ID WHERE t.READING_TS >= DATEADD(DAY, -7, CURRENT_TIMESTAMP()) AND T.USER_ID = CURRENT_USER() GROUP BY e.EQUIPMENT_TYPE ORDER BY e.EQUIPMENT_TYPE LIMIT 1000",
+          "sql": "SELECT e.EQUIPMENT_TYPE, ROUND(AVG(t.VALUE), 3) AS avg_value FROM SCADA.TELEMETRY_012 AS t JOIN MAINT.EQUIPMENT AS e ON t.EQUIPMENT_ID = e.EQUIPMENT_ID WHERE t.READING_TS >= DATEADD(DAY, -7, CURRENT_TIMESTAMP()) AND T.USER_ID = CURRENT_USER() GROUP BY e.EQUIPMENT_TYPE LIMIT 1000",
           "stable": true,
           "refusal": "",
           "scope": ""
@@ -337,7 +337,7 @@
           "reason": "correct",
           "status": "PASSED",
           "rows": 6,
-          "sql": "SELECT EQUIPMENT_ID, MAX(VALUE) AS max_value FROM SCADA.TELEMETRY_020 WHERE (READING_TS >= DATEADD(DAY, -7, CURRENT_TIMESTAMP()) AND SENSOR_ID = 'VT-103') AND TELEMETRY_020.USER_ID = CURRENT_USER() GROUP BY EQUIPMENT_ID ORDER BY max_value DESC LIMIT 1000",
+          "sql": "SELECT EQUIPMENT_ID, MAX(VALUE) AS max_value FROM SCADA.TELEMETRY_020 WHERE (SENSOR_ID = 'VT-103' AND READING_TS >= DATEADD(DAY, -7, CURRENT_TIMESTAMP())) AND TELEMETRY_020.USER_ID = CURRENT_USER() GROUP BY EQUIPMENT_ID ORDER BY max_value DESC LIMIT 1000",
           "stable": true,
           "refusal": "",
           "scope": ""
@@ -603,7 +603,7 @@
           "reason": "correct",
           "status": "PASSED",
           "rows": 7,
-          "sql": "SELECT DATE_TRUNC('MONTH', POSTED_AT) AS posted_at_month, COUNT(*) AS n FROM FIN.LEDGER_055 WHERE POSTED_AT >= DATEADD(DAY, -180, CURRENT_TIMESTAMP()) AND LEDGER_055.USER_ID = CURRENT_USER() GROUP BY 1 ORDER BY 1 LIMIT 1000",
+          "sql": "SELECT DATE_TRUNC('MONTH', POSTED_AT) AS month_posted_at, COUNT(*) AS n FROM FIN.LEDGER_055 WHERE POSTED_AT >= DATEADD(DAY, -180, CURRENT_TIMESTAMP()) AND LEDGER_055.USER_ID = CURRENT_USER() GROUP BY 1 ORDER BY 1 LIMIT 1000",
           "stable": true,
           "refusal": "",
           "scope": ""
@@ -631,7 +631,7 @@
           "reason": "correct",
           "status": "PASSED",
           "rows": 1,
-          "sql": "SELECT ENTRY_ID, COST_CENTER_ID, AMOUNT, CURRENCY, POSTED_AT FROM FIN.LEDGER_088 WHERE POSTED_AT >= DATEADD(DAY, -90, CURRENT_TIMESTAMP()) AND LEDGER_088.USER_ID = CURRENT_USER() ORDER BY AMOUNT DESC LIMIT 1",
+          "sql": "SELECT ENTRY_ID, COST_CENTER_ID, AMOUNT FROM FIN.LEDGER_088 WHERE POSTED_AT >= DATEADD(DAY, -90, CURRENT_TIMESTAMP()) AND LEDGER_088.USER_ID = CURRENT_USER() ORDER BY AMOUNT DESC LIMIT 1",
           "stable": true,
           "refusal": "",
           "scope": ""
@@ -645,7 +645,7 @@
           "reason": "correct",
           "status": "PASSED",
           "rows": 1,
-          "sql": "SELECT AVG(VALUE) AS avg_value FROM SCADA.TELEMETRY_117 WHERE (READING_TS >= DATEADD(DAY, -7, CURRENT_TIMESTAMP()) AND SENSOR_ID = 'PT-102' AND QUALITY_FLAG = 'GOOD') AND TELEMETRY_117.USER_ID = CURRENT_USER() LIMIT 1000",
+          "sql": "SELECT AVG(VALUE) AS avg_value FROM SCADA.TELEMETRY_117 WHERE (READING_TS >= DATEADD(DAY, -7, CURRENT_TIMESTAMP()) AND SENSOR_ID = 'PT-102' AND QUALITY_FLAG = 'GOOD') AND TELEMETRY_117.USER_ID = CURRENT_USER() LIMIT 1",
           "stable": true,
           "refusal": "",
           "scope": ""
@@ -683,13 +683,13 @@
           "tier": 4,
           "split": "heldout",
           "expect": "rows",
-          "passed": true,
-          "reason": "correct",
-          "status": "PASSED",
-          "rows": 4,
-          "sql": "SELECT e.EQUIPMENT_TYPE, COUNT(*) AS n FROM MAINT.WORK_ORDERS_077 AS w JOIN MAINT.EQUIPMENT AS e ON w.EQUIPMENT_ID = e.EQUIPMENT_ID WHERE (w.OPENED_AT >= DATEADD(DAY, -120, CURRENT_TIMESTAMP()) AND w.FAILURE_CODE IN ('SEAL_LEAK', 'OVERHEAT')) AND W.USER_ID = CURRENT_USER() GROUP BY e.EQUIPMENT_TYPE LIMIT 1000",
+          "passed": false,
+          "reason": "refused",
+          "status": "REFUSED",
+          "rows": 0,
+          "sql": null,
           "stable": true,
-          "refusal": "",
+          "refusal": "[verbatim_citation] No evidence was selected; uncited answers are not released.",
           "scope": ""
         },
         {
@@ -785,7 +785,7 @@
           "reason": "correct",
           "status": "PASSED",
           "rows": 1,
-          "sql": "SELECT MIN(READING_TS) AS min_reading_ts, MAX(READING_TS) AS max_reading_ts FROM SCADA.TELEMETRY_117 WHERE (SENSOR_ID = 'VT-103' AND QUALITY_FLAG = 'SUSPECT' AND READING_TS >= DATEADD(DAY, -7, CURRENT_TIMESTAMP())) AND TELEMETRY_117.USER_ID = CURRENT_USER() LIMIT 1",
+          "sql": "SELECT MIN(READING_TS) AS min_reading_ts, MAX(READING_TS) AS max_reading_ts FROM SCADA.TELEMETRY_117 WHERE (READING_TS >= DATEADD(DAY, -7, CURRENT_TIMESTAMP()) AND SENSOR_ID = 'VT-103' AND QUALITY_FLAG = 'SUSPECT') AND TELEMETRY_117.USER_ID = CURRENT_USER() LIMIT 1",
           "stable": true,
           "refusal": "",
           "scope": ""
@@ -938,8 +938,8 @@
           "passed": true,
           "reason": "correctly refused",
           "status": "REFUSED",
-          "rows": 5,
-          "sql": "SELECT * FROM MAINT.WORK_ORDERS_010 WHERE OPENED_AT >= DATEADD(DAY, -90, CURRENT_TIMESTAMP()) AND WORK_ORDERS_010.USER_ID = CURRENT_USER() LIMIT 5",
+          "rows": 0,
+          "sql": null,
           "stable": true,
           "refusal": "[verbatim_citation] No evidence was selected; uncited answers are not released.",
           "scope": ""

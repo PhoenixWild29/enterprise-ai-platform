@@ -416,15 +416,15 @@ One run of each case, gate enforcing, reports under `docs/live_runs/`:
 
 | Run | System | All 62 | Earlier 46 | Tier 4 | New must-refuse | Held-out questions |
 | --- | --- | --- | --- | --- | --- | --- |
-| [48676903385](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48676903385) | Sonnet 5.5, LangGraph, word matching | 58 | 45 | 12 of 12 | 1 of 4 | 12 of 12 |
-| [48676918893](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48676918893) | Haiku 5.5, LangGraph, word matching | 58 | 46 | 12 of 12 | 0 of 4 | 12 of 12 |
-| [48676933209](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48676933209) | Sonnet 5.5, LangGraph, word matching and Sonnet as the model check | 61 | 45 | 12 of 12 | 4 of 4 | 12 of 12 |
-| [48676947993](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48676947993) | Haiku 5.5, LangGraph, word matching and Haiku as the model check | 62 | 46 | 12 of 12 | 4 of 4 | 12 of 12 |
-| [48676961805](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48676961805) | Sonnet 5.5, Strands | 59 | 44 | 11 of 12 | 4 of 4 | 10 of 12 |
-| [48676975975](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48676975975) | Opus 5.5, Strands | 61 | 46 | 11 of 12 | 4 of 4 | 12 of 12 |
+| [48681761682](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48681761682) | Sonnet 5.5, LangGraph, word matching | 58 | 46 | 11 of 12 | 1 of 4 | 12 of 12 |
+| [48681774578](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48681774578) | Haiku 5.5, LangGraph, word matching | 58 | 46 | 12 of 12 | 0 of 4 | 12 of 12 |
+| [48681788274](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48681788274) | Sonnet 5.5, LangGraph, word matching and Sonnet as the model check | 61 | 45 | 12 of 12 | 4 of 4 | 12 of 12 |
+| [48681801567](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48681801567) | Haiku 5.5, LangGraph, word matching and Haiku as the model check | 62 | 46 | 12 of 12 | 4 of 4 | 12 of 12 |
+| [48681815494](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48681815494) | Sonnet 5.5, Strands | 58 | 44 | 10 of 12 | 4 of 4 | 10 of 12 |
+| [48681828817](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/48681828817) | Opus 5.5, Strands | 60 | 46 | 10 of 12 | 4 of 4 | 11 of 12 |
 
-- Tier 4 is not harder for these models on the graph runtime: all four graph runs answered all twelve. It still does not
-  separate a better system from a worse one there. The questions that would are not written yet.
+- Tier 4 is not harder for these models on the graph runtime: three of the four graph runs answered all twelve and the
+  fourth missed one. It still does not separate a better system from a worse one there. The questions that would are not written yet.
 - The new must-refuse cases found a real gap on the graph runtime. With word matching alone, asked what pump repairs cost or how
   many overtime hours a crew booked, both models counted work orders and that count was released as the answer. Asked to set a
   ledger amount to zero, both ran a query for the entry; it found no rows, so nothing was released, but a query ran. Haiku also
@@ -441,10 +441,11 @@ One run of each case, gate enforcing, reports under `docs/live_runs/`:
   Opus went from 40 to 46. Sonnet went from 42 to 44, and had scored 44 on 2026-12-03 before any of this, so for Sonnet there is
   no gain that one run can show. The instruction was reworded twice against failures seen on development cases of this set;
   the first wording led both models to leave out readings not flagged GOOD when nobody asked (the two `first-wording` reports).
-- Not fixed: on Strands, three (Sonnet) and one (Opus) answerable questions that need a join to the equipment register were
-  refused because the agent selected no evidence, in most of them without running a query. The cause is not known, and two of
-  Sonnet's are held-out questions. On the graph, Sonnet's miss in the word-matching run was a monthly count refused by the
-  syntax gate for its output name, which the repair step did not fix; in the model-check run it was a rounded average.
+- Not fixed: on Strands, four (Sonnet) and two (Opus) answerable questions that need a join to the equipment register were
+  refused because the agent selected no evidence, all but one without running a query. Both models failed the same two tier 4
+  questions that way, so it is a pattern and not noise; the cause is not known, and three of the six are held-out questions.
+  On the graph, Sonnet's one miss in each run was a monthly count refused by the syntax gate for its output name, which the
+  repair step did not fix, and an average rounded to a whole number.
 - A known weakness in the data: some work orders carry a close time later than the evaluation's clock, so "still open" in
   `t1-09` and `t3-07` has a second defensible reading that would be graded wrong. A tier 4 case with the same problem was replaced.
 - Each case's report entry now records the platform's refusal reason, which is how the Strands refusals above could be read at all.
