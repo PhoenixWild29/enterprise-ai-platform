@@ -27,7 +27,7 @@ from gates import (
     sql_ast_gate,
     thin_set_refusal_gate,
 )
-from graph import MAX_PASSAGES, AgentDeps, _rows_to_passages
+from graph import MAX_PASSAGES, AgentDeps, _rows_to_passages, retrieve_for
 from llm_agents import MAX_SPAN_CHARS, as_data, describe_table, select_schema_context
 from question_scope import GATE_QUESTION_SCOPE, check_scope, observe_scope
 from schemas import AuditEvent, GateResult, GateStatus, Passage
@@ -116,7 +116,7 @@ class PlatformTools:
         self._lock = threading.Lock()  # one tool at a time: a halt is seen by every later call
 
     def _entitled_passages(self, query: str) -> list[Passage]:
-        found = self._deps.retriever(query)
+        found = retrieve_for(self._deps.retriever, query, self._ledger.ctx.allowed_domains)
         entitled = [
             p for p in found
             if p.domain is not None and p.domain in self._ledger.ctx.allowed_domains
@@ -147,7 +147,8 @@ class PlatformTools:
         ledger.record("find_tables", "tool_call", f"{len(tables)} table(s) offered", tables=[t.fqn for t in tables])
         if not tables:
             return "No governed tables match that question for your role."
-        return "\n".join(f"- {describe_table(t)}" for t in tables)
+        visible = frozenset(self._deps.catalog.visible_to(ledger.ctx.allowed_domains).tables)
+        return "\n".join(f"- {describe_table(t, visible)}" for t in tables)
 
     # -- documents ----------------------------------------------------------
 

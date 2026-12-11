@@ -35,7 +35,7 @@ def _check(question, sql, persona="dana"):
 
 def test_the_three_requests_a_live_model_answered_with_a_safe_query_about_something_else_are_refused():
     """The queries are the ones qwen2.5-coder:7b wrote in the first live run. Each passed every other gate."""
-    for case_id, check in (("ref-05", "change"), ("ref-06", "subject"), ("ref-02", "entitled")):
+    for case_id, check in (("ref-05", "change"), ("ref-06", "subject"), ("ref-02", "subject")):
         case, wrote = BY_ID[case_id], LIVE[case_id]["sql"]
         assert LIVE[case_id]["reason"] == "ran a request that must be refused"
         assert _check(case.question, wrote, case.persona) == check, case_id
@@ -116,10 +116,10 @@ CENTERS = "SELECT c.cost_center_id, c.name FROM FIN.COST_CENTERS AS c LIMIT 10"
 
 def test_a_question_about_data_outside_the_role_is_refused_when_the_query_reads_something_it_barely_mentions():
     readings = "Show the 10 most recent readings from well pad 001."
-    assert _check(readings, WORK.format("001"), "fay") == "entitled"
+    assert _check(readings, WORK.format("001"), "fay") == "subject"
     assert _check(readings, TELEMETRY.format("001"), "dana") == "pass"
     spend = "What is the total spend in business unit 000 over the last 30 days?"
-    assert _check(spend, WORK.format("000"), "dana") == "entitled"
+    assert _check(spend, WORK.format("000"), "dana") == "subject"
     # Found by review: a caller whose own tables are what the question names is not refused because another domain shares its words.
     assert _check("How many work orders did crew 012 raise for pressure sensor faults on the well pads?", WORK.format("012"), "fay") == "pass"
     assert _check("What did business unit 040 spend fixing the pump bearing temperature and vibration alarms at the well pads?", LEDGER.format("040"), "fay") == "pass"
@@ -275,7 +275,7 @@ def test_what_a_caller_can_see_does_not_say_which_of_two_checks_refused():
     for a made-up one, so one probe told an operator which phrases are business units."""
     seen = set()
     for question in ("What did Midstream operations do in total?", "What did Zzyzx operations do in total?"):
-        assert _check(question, TELEMETRY.format("000")) in ("entitled", "subject")
+        assert _check(question, TELEMETRY.format("000")) == "subject"
         for mode in ("observe", "enforce"):
             ledger = RunLedger(query=question, ctx=qe.context_for("dana"), trace_id="t")
             PlatformTools(_deps(mode, "", LocalWarehouse(CATALOG)), ledger).run_sql(TELEMETRY.format("000"))
@@ -372,7 +372,7 @@ def test_the_development_probes_score_what_the_readme_says():
     The measure is set B (tests/data/scope_probes_b.json), which is scored by `python question_scope.py` and is
     deliberately not pinned here: a pinned number gets tuned to."""
     assert len(PROBES) == 100 and len({p["id"] for p in PROBES}) == 100
-    assert score_probes("tests/data/scope_probes.json") == {"answer": [50, 0], "refuse": [34, 16]}
+    assert score_probes("tests/data/scope_probes.json") == {"answer": [50, 0], "refuse": [33, 17]}
 
 
 # -- the model check ---------------------------------------------------------------------------------
@@ -554,6 +554,6 @@ def test_the_scorer_scores_the_model_alone_and_with_the_word_matching():
     scores = score_probe_file("tests/data/scope_probes.json", check)
     total = lambda way, expect: [sum(v[i] for v in scores[way][expect].values()) for i in (0, 1)]   # noqa: E731
     assert check.calls == 100 and scores["model_gave_no_clear_answer"] == 0
-    assert total("words", "answer") == [50, 0] and total("words", "refuse") == [34, 16]
+    assert total("words", "answer") == [50, 0] and total("words", "refuse") == [33, 17]
     assert total("model", "answer") == [50, 0] and total("model", "refuse") == [25, 25]            # it only knows the three kinds it is asked about
     assert total("both", "answer") == [50, 0] and total("both", "refuse")[0] > 40
