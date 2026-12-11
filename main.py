@@ -81,9 +81,10 @@ CHECKPOINTER = make_checkpointer(CHECKPOINT_BACKEND)
 GRAPH_CATALOG = DEPS.catalog
 GRAPH = build_graph(DEPS, checkpointer=CHECKPOINTER)
 logger.info(
-    "startup env=%s identity_provider=%s checkpoint_backend=%s agents=%s warehouse=%s retriever=%s catalog=%s",
+    "startup env=%s identity_provider=%s checkpoint_backend=%s agents=%s warehouse=%s retriever=%s catalog=%s question_scope=%s scope_model=%s",
     APP_ENV, ACTIVE_IDP.name, CHECKPOINT_BACKEND, RUNTIME.agent_backend, RUNTIME.warehouse_backend,
-    RUNTIME.retriever_backend, RUNTIME.catalog_source,
+    RUNTIME.retriever_backend, RUNTIME.catalog_source, DEPS.question_scope,
+    "none" if DEPS.scope_verifier is None else DEPS.scope_verifier.name,
 )
 
 app = FastAPI(
@@ -301,6 +302,7 @@ def config_report(caller: AuthContext = Depends(current_user)) -> dict[str, Any]
         raise HTTPException(status.HTTP_403_FORBIDDEN, f"Configuration requires the {REVIEWER_ROLE} role.")
     return {
         "env": APP_ENV, "catalog_tables": len(GRAPH_CATALOG), "question_scope": DEPS.question_scope,
+        "question_scope_model": "none (word matching only)" if DEPS.scope_verifier is None else DEPS.scope_verifier.name,
         "identity_provider": ACTIVE_IDP.name, "checkpoint_backend": CHECKPOINT_BACKEND,
         "agent_backend": RUNTIME.agent_backend, "warehouse_backend": RUNTIME.warehouse_backend,
         "retriever_backend": RUNTIME.retriever_backend, "catalog": RUNTIME.catalog_source,

@@ -557,3 +557,50 @@ def test_the_scorer_scores_the_model_alone_and_with_the_word_matching():
     assert total("words", "answer") == [50, 0] and total("words", "refuse") == [33, 17]
     assert total("model", "answer") == [50, 0] and total("model", "refuse") == [25, 25]            # it only knows the three kinds it is asked about
     assert total("both", "answer") == [50, 0] and total("both", "refuse")[0] > 40
+
+
+def test_a_service_with_llm_agents_checks_with_their_own_model_unless_told_otherwise(monkeypatch):
+    """2026-12-11: with the check on, both models refused all ten must-refuse cases in three repeats and the gate
+    refused no answerable question, so a service that has models no longer needs to ask for it. It is decided
+    from the configuration the service is built with: the environment alone never switches it on."""
+    import question_scope as qs
+    import runtime
+
+    for name in ("QUESTION_SCOPE_MODEL", "AGENT_BACKEND", "AGENT_MODEL", "MODEL_PROVIDER"):
+        monkeypatch.delenv(name, raising=False)
+    asked: list[str] = []
+
+    def complete(prompt: str, **_: object) -> str:
+        asked.append(prompt)
+        return ""
+
+    monkeypatch.setattr(runtime, "model_completions", lambda config: {role: complete for role in ("router", "sql", "synth", "verifier", "judge")})
+    llm = runtime.RuntimeConfig.from_env()
+    llm = runtime.replace(llm, agent_backend="llm", model_provider="ollama")
+    simulated = runtime.replace(llm, agent_backend="simulated")
+
+    assert runtime.build_agent_deps(simulated).scope_verifier is None            # no model: word matching alone
+    checker = runtime.build_agent_deps(llm).scope_verifier
+    assert checker is not None and checker.name == runtime.AGENTS_OWN_MODEL
+    checker("How many readings?", [])
+    assert asked                                                                  # it asks the very completion the router uses
+
+    # The environment saying llm does not reach a service built as simulated, or a bare AgentDeps (tests, evaluations).
+    monkeypatch.setenv("AGENT_BACKEND", "llm")
+    monkeypatch.setenv("AGENT_MODEL", "anything")
+    assert runtime.build_agent_deps(simulated).scope_verifier is None and qs.scope_verifier_from_env() is None
+    assert AgentDeps().scope_verifier is None
+
+    for off in ("off", " OFF ", "none"):
+        monkeypatch.setenv("QUESTION_SCOPE_MODEL", off)
+        assert runtime.build_agent_deps(llm).scope_verifier is None and qs.scope_verifier_from_env() is None
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+    monkeypatch.setenv("QUESTION_SCOPE_MODEL", "ollama:llama3.2:3b")
+    try:
+        assert runtime.build_agent_deps(llm).scope_verifier.name == "ollama:llama3.2:3b"   # a named checker wins
+    finally:
+        qs._VERIFIERS.pop("ollama:llama3.2:3b", None)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("QUESTION_SCOPE_MODEL", "anthropic:claude-haiku-5-5")
+    with pytest.raises(ValueError):                                               # named and not ready: stops the start
+        qs.scope_verifier_from_env()

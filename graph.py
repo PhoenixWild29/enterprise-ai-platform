@@ -302,7 +302,7 @@ class AgentDeps:
     synthesizer: Synthesizer = extractive_synthesizer
     baselines: dict[str, Baseline] = field(default_factory=dict)  # healthy behaviour per equipment id, for flag_anomalies
     question_scope: str = field(default_factory=scope_mode)        # observe | enforce | off, or auto: the catalog decides
-    scope_verifier: ModelScopeCheck | None = field(default_factory=scope_verifier_from_env)   # from QUESTION_SCOPE_MODEL
+    scope_verifier: ModelScopeCheck | None = field(default_factory=scope_verifier_from_env)   # the checker QUESTION_SCOPE_MODEL names; runtime.build_agent_deps supplies the agents' own model
 
     def __post_init__(self) -> None:
         # Resolved once, here, against this catalog. A copy made with dataclasses.replace keeps the resolved

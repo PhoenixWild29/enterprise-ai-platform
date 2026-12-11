@@ -313,7 +313,9 @@ def question_scope_gate(question: str, sql: str | None, ctx: AuthContext, catalo
 # already, and nothing else: not the query, not the rest of the catalog. Its answer can only refuse. Text in the
 # request that talks it into saying "fine" gets a caller exactly what they would have had without this check.
 #
-# It runs only when QUESTION_SCOPE_MODEL names a model, only after the word matching has passed, and in the same
+# It runs when QUESTION_SCOPE_MODEL names a model, or when the service runs LLM agents and the setting is not
+# `off` (then it is the agents' own model: see `runtime.build_agent_deps`), only after the word matching has
+# passed, and in the same
 # mode as the rest of the gate (see `resolve_scope_mode`). It costs one model call for each query that passes the
 # word matching, tried once more if it fails, unless the provider rejected it outright.
 
@@ -405,16 +407,22 @@ class ModelScopeCheck:
         return GateResult(gate=GATE_QUESTION_SCOPE, status=GateStatus.PASSED, details={"tables": [t.fqn for t in tables], "model_checked": True})
 
 
+SCOPE_MODEL_OFF = ("off", "none")   # QUESTION_SCOPE_MODEL values that mean word matching alone
 _VERIFIERS: dict[str, ModelScopeCheck] = {}
 
 
 def scope_verifier_from_env() -> ModelScopeCheck | None:
-    """The model check named by QUESTION_SCOPE_MODEL (`provider:model_id`), or None when it is unset. One per
-    model for the life of the process, so its call count means something. An unknown provider, or one missing
-    a package or a key, is an error here, at start, and not a check that quietly never runs. Other faults in a
-    provider's settings show on the first call, as no reply."""
+    """The model check QUESTION_SCOPE_MODEL names (`provider:model_id`), or None when it is unset or `off`.
+
+    Unset does not always mean no check: a service that runs LLM agents gives the gate the agents' own model
+    (see `runtime.build_agent_deps`), because that needs nothing this function can see. Whether to do that is
+    decided there, from the configuration the service was built with, and not here from the environment.
+
+    One per model for the life of the process, so its call count means something. An unknown provider, or one
+    missing a package or a key, is an error here, at start, and not a check that quietly never runs. Other faults
+    in a provider's settings show on the first call, as no reply."""
     setting = (os.environ.get("QUESTION_SCOPE_MODEL") or "").strip()
-    if not setting:
+    if not setting or setting.lower() in SCOPE_MODEL_OFF:
         return None
     from model_providers import ModelSpec, lazy_completion, readiness
 
