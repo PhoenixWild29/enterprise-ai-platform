@@ -29,6 +29,7 @@ from collections.abc import Callable
 from typing import Any, Literal
 
 from gates import (
+    with_allowed_output_names,
     NOT_IN_CATALOG,
     DEFAULT_CATALOG,
     TOOL_SNOWFLAKE_QUERY,
@@ -70,6 +71,8 @@ def strip_sql(raw: str) -> str:
     fenced = re.search(r"```(?:sql)?\s*(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
     if fenced:
         text = fenced.group(1).strip()
+    else:   # a fence opened and never closed (seen live): the query is what follows it
+        text = re.sub(r"^```(?:sql)?\s*", "", text, flags=re.IGNORECASE).strip()
     return text.rstrip(";").strip()
 
 
@@ -213,6 +216,15 @@ class LLMSQLGenerator:
                 problems = self._problems(sql, allowed_domains)
             except SQLSecurityError:
                 return sql  # never coach the model around a security refusal
+            if problems and all(problem.startswith("Output name ") for problem in problems):
+                # Only the labels are wrong. Put allowed ones on in code rather than ask the model again:
+                # asked twice, it has kept its own label. The relabelled query still has to pass the gates.
+                relabelled = with_allowed_output_names(sql)
+                try:
+                    if relabelled != sql and not self._problems(relabelled, allowed_domains):
+                        return relabelled
+                except SQLSecurityError:
+                    return sql
             if not problems or any(NOT_IN_CATALOG in problem for problem in problems):
                 # A table that is not the caller's to read is refused, not repaired: coached to pick
                 # another table, the model would answer a different question from data nobody asked for.

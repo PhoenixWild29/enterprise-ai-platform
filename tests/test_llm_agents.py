@@ -7,6 +7,8 @@ from eval_harness import JudgeInput, RubricDimension, make_llm_judge
 from gates import DEFAULT_CATALOG, sql_ast_gate
 from graph import build_graph, run_query
 from gates import verbatim_citation_gate
+import pytest
+
 from llm_agents import (
     LLMRouter, LLMSQLGenerator, LLMSynthesizer, build_llm_deps, select_schema_context, strip_sql,
 )
@@ -230,3 +232,92 @@ def test_llm_judge_parses_scores_and_fails_closed():
     def down(prompt):
         raise ConnectionError
     assert {s.score for s in make_llm_judge(down)(inp).scores} == {0.0}
+
+
+# -- Output names: relabel in code instead of refusing (2026-12-12) ------------------------------------------------
+
+LIVE_T4_12 = ("SELECT DATE_TRUNC('day', t.READING_TS) AS date_trunc_reading_ts, COUNT(t.READING_ID) AS count_reading_id "
+              "FROM SCADA.TELEMETRY_251 t WHERE t.READING_TS >= DATEADD(hour, -120, CURRENT_TIMESTAMP()) AND t.VALUE BETWEEN 100 AND 125 "
+              "GROUP BY DATE_TRUNC('day', t.READING_TS) ORDER BY date_trunc_reading_ts LIMIT 1000")
+
+
+def test_a_query_refused_only_for_its_labels_is_relabelled_and_then_passes_the_gate():
+    """Four cases across four live runs were refused over a label the model kept after being told the allowed
+    ones twice. The label is fixed in code; the gate still decides."""
+    from gates import sql_ast_gate, with_allowed_output_names
+    from quality_eval import build_eval_catalog
+
+    catalog = build_eval_catalog()
+    before = sql_ast_gate(LIVE_T4_12, catalog)
+    assert not before.passed and before.reasons[0].startswith("Output name 'date_trunc_reading_ts'")
+    fixed = with_allowed_output_names(LIVE_T4_12)
+    assert sql_ast_gate(fixed, catalog).passed, sql_ast_gate(fixed, catalog).reasons
+    assert "date_trunc_reading_ts" not in fixed.lower() and "ORDER BY day" in fixed and " AS day" in fixed
+    assert with_allowed_output_names(fixed) == fixed                      # nothing left to do
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT COUNT(*) AS n FROM SCADA.TELEMETRY_000 AS t WHERE t.reading_ts >= DATEADD(day, -1, CURRENT_TIMESTAMP()) LIMIT 1",              # already allowed
+    "SELECT 'hello' AS greeting FROM SCADA.TELEMETRY_000 AS t LIMIT 1",                                                                    # not an allowed expression
+    "SELECT x.n AS total FROM (SELECT COUNT(*) AS n FROM SCADA.TELEMETRY_000 AS t) AS x LIMIT 1",                                           # a subquery is left alone
+    "this is not sql",
+    "DROP TABLE SCADA.TELEMETRY_000",
+])
+def test_relabelling_leaves_alone_what_it_should_not_touch(sql):
+    from gates import with_allowed_output_names
+
+    assert with_allowed_output_names(sql) == sql
+
+
+def test_relabelling_never_turns_a_refused_query_into_a_passing_one_except_by_its_labels():
+    """The gate's verdict on everything but labels must be the same before and after."""
+    from gates import sql_ast_gate, with_allowed_output_names
+    from quality_eval import CASES, build_eval_catalog, mistakes
+
+    from gates import SQLSecurityError
+
+    catalog = build_eval_catalog()
+
+    def verdict(sql: str) -> tuple[bool, list[str]]:
+        try:
+            result = sql_ast_gate(sql, catalog)
+        except SQLSecurityError as err:
+            return False, [f"security: {err}"]
+        return result.passed, list(result.reasons)
+
+    tried = 0
+    for case in CASES:
+        for sql in [case.reference_sql, *mistakes(case).values()] if case.expect == "rows" else [case.reference_sql]:
+            # Each query as written, and with every label replaced by one of the model's own making.
+            for variant in (sql, re.sub(r" AS ([a-z_]+)(?=,| FROM)", r" AS my_\1_label", sql)):
+                (passed, reasons), (after, _) = verdict(variant), verdict(with_allowed_output_names(variant))
+                label_only = not passed and all(r.startswith("Output name ") for r in reasons)
+                assert after == passed or (label_only and after), variant
+                tried += 1
+    assert tried > 500
+
+
+def test_a_label_of_the_models_own_never_survives():
+    from gates import with_allowed_output_names
+
+    fixed = with_allowed_output_names("SELECT t.value AS my_secret_note, COUNT(*) AS pwned FROM SCADA.TELEMETRY_000 AS t "
+                                      "WHERE t.reading_ts >= DATEADD(day, -1, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY pwned LIMIT 5")
+    assert "my_secret_note" not in fixed and "pwned" not in fixed and " AS value" in fixed
+
+
+def test_the_generator_relabels_instead_of_asking_again_and_never_past_a_security_refusal():
+    from quality_eval import build_eval_catalog
+
+    asked: list[str] = []
+
+    def model(prompt: str) -> str:
+        asked.append(prompt)
+        return LIVE_T4_12
+
+    sql = LLMSQLGenerator(model, build_eval_catalog())("How many readings each day?", Route.TEXT_TO_SQL)
+    assert len(asked) == 1 and " AS day" in sql and "date_trunc_reading_ts" not in sql.lower()
+
+
+def test_an_unclosed_code_fence_is_stripped():
+    assert strip_sql("```sql\nSELECT 1") == "SELECT 1" and strip_sql("```\nSELECT 1;") == "SELECT 1"
+    assert strip_sql("```sql\nSELECT 1\n```\nthanks") == "SELECT 1" and strip_sql("SELECT 1") == "SELECT 1"

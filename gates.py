@@ -332,6 +332,44 @@ def _plain_column(node: exp.Expression | None) -> str | None:
     return None
 
 
+def with_allowed_output_names(sql: str) -> str:
+    """The same query with any output name the policy does not allow replaced by one it does.
+
+    The policy fixes what an output column may be called, so a model cannot put words of its own in front of a
+    caller. Models keep naming DATE_TRUNC('day', ts) `date_trunc_ts` however often the refusal lists the names
+    they may use (four cases across four live runs in December 2026), and the question went unanswered over a
+    label. Renaming is safe where refusing was: the name the model chose never reaches anyone, and the result
+    still has to pass the gate. Only the SELECT list's aliases and references to them in ORDER BY, GROUP BY and
+    HAVING change. Anything this cannot do cleanly is returned untouched, for the gate to refuse as before."""
+    try:
+        root = sqlglot.parse_one(sql, read="snowflake")
+    except Exception:  # noqa: BLE001 - not parseable: not this function's business
+        return sql
+    if not isinstance(root, exp.Select) or any(isinstance(node, exp.Subquery | exp.CTE | exp.Union) for node in root.walk()):
+        return sql
+    taken = {p.alias.lower() for p in root.expressions if isinstance(p, exp.Alias)}
+    renamed: dict[str, str] = {}
+    for projection in root.expressions:
+        if not isinstance(projection, exp.Alias):
+            continue
+        names = _projection_names(projection.unalias())
+        alias = projection.alias.lower()
+        if not names or alias in names:
+            continue
+        free = sorted((n for n in names if n not in taken and n not in renamed.values()), key=lambda n: (len(n), n))
+        if not free or alias in renamed:
+            return sql
+        renamed[alias] = free[0]
+        projection.set("alias", exp.to_identifier(free[0]))
+    if not renamed:
+        return sql
+    for clause in (root.args.get("order"), root.args.get("group"), root.args.get("having")):
+        for column in (clause.find_all(exp.Column) if clause is not None else ()):
+            if not column.table and column.name.lower() in renamed:
+                column.set("this", exp.to_identifier(renamed[column.name.lower()]))
+    return root.sql(dialect="snowflake")
+
+
 def _projection_names(value: exp.Expression) -> frozenset[str] | None:
     """Output names an allowed SELECT-list expression may carry (empty: it may
     not be renamed). None when the expression is not an allowed shape."""
