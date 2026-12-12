@@ -20,19 +20,29 @@ from local_warehouse import LocalWarehouse
 from platform_tools import PlatformTools, RunLedger
 from question_scope import question_scope_gate
 from retrieval import BM25Index, HashingEmbedder, HybridRetriever, VectorIndex, VectorRetriever
+from auth import SNOWFLAKE_ROLE_DOMAINS as ROLE_DOMAINS
 from schemas import Catalog, DataDomain, Passage, Route, TableSpec
 
 REAL = qe.build_eval_catalog()
-PERSONAS = ("dana", "fay", "finance-only")   # the last has no maintenance data, so its ledgers point at a table it cannot see
+# The service has telemetry only, so its tables point at an equipment register it cannot see: the one real
+# caller with a foreign key out of its role. finance-only is not a role the platform issues; it is kept as
+# the same situation from the other side.
+PERSONAS = ("dana", "fay", "telemetry-service", "finance-only")
+DOCUMENT_QUESTION = "bearing temperature alarm limit pump pressure spend approval work order procedure for the unit"
 QUESTIONS = sorted({c.question for c in qe.CASES})[::4] + [
     "pressure", "spend", "telemetry ledger", "cost center owner", "What tables are there?", "zebra quince marmalade",
+    DOCUMENT_QUESTION,
 ]
 
 
 def _ctx(persona: str):
-    if persona != "finance-only":
-        return qe.context_for(persona)
-    return qe.context_for("fay").model_copy(update={"allowed_domains": frozenset({DataDomain.FINANCE})})
+    if persona == "finance-only":
+        return qe.context_for("fay").model_copy(update={"allowed_domains": frozenset({DataDomain.FINANCE})})
+    if persona == "telemetry-service":
+        return qe.context_for("dana").model_copy(update={
+            "principal": "svc-telemetry-rollup@contoso", "snowflake_role": "SVC_TELEMETRY_ROLLUP_ROLE",
+            "allowed_domains": ROLE_DOMAINS["SVC_TELEMETRY_ROLLUP_ROLE"]})
+    return qe.context_for(persona)
 
 
 def _outside(catalog: Catalog, allowed: frozenset[DataDomain], how: str) -> Catalog:
@@ -47,6 +57,8 @@ def _outside(catalog: Catalog, allowed: frozenset[DataDomain], how: str) -> Cata
             tables[fqn] = spec.model_copy(update={"description": "zebra quince marmalade pressure spend readings work orders"})
         elif how == "thinned" and (fqn in parents or hidden.index(fqn) % 2 == 0):
             tables[fqn] = spec        # every second table outside the role is gone; parents stay so foreign keys resolve
+        elif how == "undescribed":
+            tables[fqn] = spec.model_copy(update={"description": ""})
         elif how in ("added", "renamed"):
             tables[fqn] = spec
     if how == "renamed":
@@ -75,7 +87,7 @@ def _passages(allowed: frozenset[DataDomain], how: str) -> list[Passage]:
                     text=f"{d.value} note {i}: the {words.split()[i % 9]} procedure and the {words} for unit {i}.")
             for d in sorted(allowed, key=lambda d: d.value) for i in range(6)]
     others = [d for d in DataDomain if d not in allowed]
-    n = {"reworded": 12, "thinned": 3, "added": 60, "renamed": 12}[how]
+    n = {"base": 12, "reworded": 12, "undescribed": 9, "thinned": 3, "added": 60, "renamed": 12}[how]
     theirs = [Passage(passage_id=f"other-{d.value}-{i}", source=f"doc://{d.value}/{i}", score=0.0, domain=d,
                       text=(f"{words} {how} {i} " * 3)) for d in others for i in range(n)]
     return theirs[::2] + mine + theirs[1::2]
@@ -119,22 +131,31 @@ def _everything_the_caller_sees(persona: str, catalog: Catalog, corpus: list[Pas
     # The whole workflow, both runtimes' tool path and the graph, on each kind of request.
     for question in QUESTIONS[:8]:
         for sql in probes:
-            deps = AgentDeps(catalog=catalog, executor=warehouse, retriever=retrievers["hybrid"], question_scope="enforce",
+            # auto, as a service runs by default: whether the gate enforces is itself something a caller can see
+            deps = AgentDeps(catalog=catalog, executor=warehouse, retriever=retrievers["hybrid"], question_scope="auto",
                              router=lambda q: Route.TEXT_TO_SQL, sql_generator=lambda q, route, domains=None, s=sql: s)
             outcome = run_query(question, ctx, build_graph(deps))
             seen["graph", question, sql] = (str(outcome.get("gate_status")), outcome.get("refusal_reason"), outcome.get("final_response"),
                                             repr(outcome.get("execution_results")), _audit(outcome))
-            tools = PlatformTools(deps, RunLedger(query=question, ctx=ctx, trace_id="t"))
-            seen["run_sql", question, sql] = tools.run_sql(sql)
+            ledger = RunLedger(query=question, ctx=ctx, trace_id="t")
+            seen["run_sql", question, sql] = PlatformTools(deps, ledger).run_sql(sql)
+            seen["run_sql audit", question, sql] = [(e.node, str(getattr(e.status, "value", e.status)), e.message) for e in ledger.audit]
+
+    # A request answered from documents, through the graph, with each retriever and with the default one.
+    for name, retriever in {**retrievers, "keyword": None}.items():
+        deps = AgentDeps(catalog=catalog, executor=warehouse, router=lambda q: Route.RAG, **({"retriever": retriever} if retriever else {}))
+        for question in (DOCUMENT_QUESTION, "What is the bearing temperature alarm limit for pump P-101?"):
+            outcome = run_query(question, ctx, build_graph(deps))
+            seen["documents", name, question] = (str(outcome.get("gate_status")), outcome.get("refusal_reason"), outcome.get("final_response"), _audit(outcome))
     return seen
 
 
 @pytest.mark.parametrize("persona", PERSONAS)
-@pytest.mark.parametrize("how", ["reworded", "thinned", "added", "renamed"])
+@pytest.mark.parametrize("how", ["reworded", "undescribed", "thinned", "added", "renamed"])
 def test_nothing_a_caller_sees_depends_on_what_is_outside_their_role(persona: str, how: str):
     allowed = _ctx(persona).allowed_domains
     assert any(spec.domain not in allowed for spec in REAL.tables.values()), "the persona must have something hidden from it"
-    before = _everything_the_caller_sees(persona, REAL, _passages(allowed, "reworded"))
+    before = _everything_the_caller_sees(persona, REAL, _passages(allowed, "base"))
     after = _everything_the_caller_sees(persona, _outside(REAL, allowed, how), _passages(allowed, how))
     assert before.keys() == after.keys()
     differing = [key for key in before if before[key] != after[key]]
@@ -147,7 +168,17 @@ def test_the_property_test_can_fail():
     inside = REAL.model_copy(update={"tables": {
         fqn: spec.model_copy(update={"description": "zebra"}) if spec.domain in allowed and spec.name.endswith("_117") else spec
         for fqn, spec in REAL.tables.items()}})
-    corpus = _passages(allowed, "reworded")
+    corpus = _passages(allowed, "base")
     assert _everything_the_caller_sees("dana", REAL, corpus) != _everything_the_caller_sees("dana", inside, corpus)
     fewer = [p for p in corpus if p.passage_id != f"own-{sorted(allowed, key=lambda d: d.value)[0].value}-0"]
     assert _everything_the_caller_sees("dana", REAL, corpus) != _everything_the_caller_sees("dana", REAL, fewer)
+
+
+def test_the_observations_are_not_all_refusals():
+    """Found by review: every manual search in this file once came back refused, so no passage text was compared."""
+    allowed = _ctx("dana").allowed_domains
+    seen = _everything_the_caller_sees("dana", REAL, _passages(allowed, "base"))
+    released = [key for key, value in seen.items() if key[0] == "search_manuals" and not str(value).startswith("REFUSED")]
+    answered = [key for key, value in seen.items() if key[0] in ("graph", "documents") and "PASSED" in str(value[0])]
+    enforced = [key for key, value in seen.items() if key[0] == "graph" and "question_scope" in str(value[1])]
+    assert released and answered and enforced, (len(released), len(answered), len(enforced))

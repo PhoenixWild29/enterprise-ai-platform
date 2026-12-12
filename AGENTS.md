@@ -12,21 +12,24 @@ question proves little; the claim that matters is what the system refuses, and t
 
 ## Before a change merges
 
-- `pytest -q` and `python eval_harness.py` must pass (`APP_ENV=test` is set by `tests/conftest.py`).
+- `pytest -q`, `python eval_harness.py` and `python control_eval.py` must pass (`APP_ENV=test` is set by `tests/conftest.py`).
 - The `merge-gate` check rates the change low, medium or high from the files it touches (`tools/merge_gate.py`).
-  Medium and high need an `## Evidence` section in the pull request with a `Tests:` line. High also needs a
-  `Review:` line.
+  A file is high unless the gate lists it as medium or low. Medium and high need an `## Evidence` section in the
+  pull request with a `Tests:` line. High also needs a `Review:` line.
 - A high-risk change gets a review by something other than its author: a person, or an agent that has not seen
   the work being written and is told to break it. Post what it found and what was done about each finding on the
-  pull request. A review nobody can read is not evidence.
+  pull request, once the fixes are pushed. A review nobody can read is not evidence. The repository is public:
+  a weakness that is still open is described there by its kind only, and in full after it is fixed.
 - State what was not shown. "Tested against a fake connection only" is a normal thing to write here.
 
 ## Failure classes seen here, and where each is held
 
 1. **Something outside the caller's role shapes what the caller sees.** A gate verdict that read hidden tables'
    words, a description that named a hidden parent table, a ranking that hidden documents could crowd.
-   Held by `tests/test_role_isolation.py`. A new surface that shows a caller anything goes in
-   `_everything_the_caller_sees` there.
+   The fourth instance was found by the review of that test: whether the gate enforced at all depended on
+   whether hidden tables had descriptions. Held by `tests/test_role_isolation.py`. A new surface that shows a
+   caller anything goes in `_everything_the_caller_sees` there, and a deployment-wide setting worked out from the
+   whole catalog is such a surface.
 2. **A refusal that says more than "no".** Different messages for "not entitled" and "does not exist", or a
    count that includes hidden rows. Held by `tests/test_scan_findings.py`.
 3. **A default that is only safe when someone remembers to set it.** `APP_ENV` unset once meant development.

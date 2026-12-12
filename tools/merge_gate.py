@@ -8,10 +8,14 @@ A green test run says the tests ran. It does not say what was reviewed, what the
 change was merged anyway. This check makes the pull request carry that, in proportion to what the change
 could break:
 
-    low     documentation and saved reports only          nothing asked
-    medium  any other code, test or dependency            an Evidence section with a Tests line
-    high    code that decides who may see or do what,     also a Review line: who or what reviewed it,
-            the gates, the workflows, this file           what was found and what was done about each
+    low     the README, documents under docs/ and         nothing asked
+            saved run reports only
+    medium  the evaluations, simulators, model            an Evidence section with a Tests line
+            plumbing and most tests
+    high    everything else: the code that decides who    also a Review line: who or what reviewed it,
+            may see or do what, the gates, the agents,    what was found and what was done about each
+            workflows, dependencies, this file, and
+            any file not yet listed
 
 It reads the description and the list of changed files and nothing else. It cannot tell whether the review
 happened or was any good: it checks that a claim was made in a place where it can be read and disputed.
@@ -25,46 +29,68 @@ import re
 import subprocess
 import sys
 
-# Code that decides who may see or do what, the gates between a model and the warehouse, and the machinery
-# that checks changes to them. A mistake here is not caught by the answer looking wrong.
-HIGH = (
-    "auth.py", "entra.py", "agentcore_identity.py", "agentcore_app.py", "main.py", "mcp_server.py",
-    "gates.py", "action_gate.py", "question_scope.py", "schemas.py", "graph.py", "platform_tools.py",
-    "retrieval.py", "snowflake_backend.py", "persistence.py",
-    ".github/*", "tools/merge_gate.py", "tests/test_role_isolation.py", "tests/test_scan_findings.py", "tests/conftest.py",
+# A file is high unless it is listed as medium or low. The code that decides who may see or do what, the
+# gates, the agents' instructions, the workflows, dependencies and infrastructure are all high by not being
+# listed, and so is any file nobody has thought about yet.
+#
+# Low: words for people, and reports of runs already made. A report under docs/live_runs that a test reads
+# is still rated low when changed; the list of names cannot tell an added report from an edited one.
+LOW = ("README.md", "LICENSE", "docs/*.md", "docs/live_runs/*.json")
+# Medium: the evaluations, the simulators and the model plumbing, which cannot widen what a caller sees,
+# and tests other than the ones below.
+MEDIUM = (
+    "quality_eval.py", "eval_harness.py", "control_eval.py", "anomaly.py", "fit_baselines.py", "plant_sim.py",
+    "controllers.py", "telemetry_model.py", "local_warehouse.py", "model_providers.py", "bedrock_models.py",
+    "tests/test_*.py",
 )
-# Words for people, and reports of runs already made. AGENTS.md is not here: it steers the agents that write the code.
-LOW = ("README.md", "docs/*", "LICENSE", "*.png", "*.pdf", "*.docx")
+# Tests that hold the role boundary, the gates, the API's refusals and this gate. Weakening one is high.
+HIGH_TESTS = (
+    "tests/test_role_isolation.py", "tests/test_scan_findings.py", "tests/test_merge_gate.py", "tests/test_gates.py",
+    "tests/test_question_scope.py", "tests/test_api.py",
+)
 
 LEVELS = ("low", "medium", "high")
-EMPTY = re.compile(r"^(|-|n/?a|none|no|todo|tbd|\.+)$", re.IGNORECASE)
+_NOTHING = ("", "n/a", "na", "none", "no", "nope", "todo", "tbd", "x", "me", "not applicable", "not needed", "see above", "skipped")
+_INVISIBLE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff\u00ad]")
 
 
 def _matches(path: str, patterns: tuple[str, ...]) -> bool:
-    return any(fnmatch.fnmatch(path, pattern) for pattern in patterns)
+    return any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)   # case matters: Auth.py is not auth.py
 
 
 def risk(paths: list[str]) -> tuple[str, list[str]]:
     """The level for a set of changed files and the files that set it. The riskiest file decides."""
     paths = [posixpath.normpath(p.strip().replace("\\", "/")) for p in paths if p.strip()]   # docs/../auth.py is auth.py
-    high = sorted(p for p in paths if _matches(p, HIGH))
+    low = lambda p: _matches(p, LOW) and "/../" not in f"/{p}/"                                # noqa: E731
+    medium = lambda p: _matches(p, MEDIUM) and not _matches(p, HIGH_TESTS)                     # noqa: E731
+    high = sorted(p for p in paths if not low(p) and not medium(p))
     if high:
         return "high", high
-    medium = sorted(p for p in paths if not _matches(p, LOW))
-    if medium or not paths:   # no files listed is not evidence of a harmless change
-        return "medium", medium
+    rest = sorted(p for p in paths if not low(p))
+    if rest or not paths:   # no files listed is not evidence of a harmless change
+        return "medium", rest
     return "low", []
+
+
+def _readable(body: str) -> str:
+    """The description as a reader sees it: no HTML comments, no fenced blocks, no characters that do not show.
+    A claim nobody can read on the page is not a claim."""
+    body = (body or "").replace("\r\n", "\n")
+    body = re.sub(r"<!--.*?(-->|\Z)", "", body, flags=re.DOTALL)
+    body = re.sub(r"^(```|~~~).*?^\1[^\n]*$", "", body, flags=re.DOTALL | re.MULTILINE)
+    return _INVISIBLE.sub("", body)
 
 
 def evidence(body: str) -> dict[str, str]:
     """The `Label: text` lines under a heading named Evidence, up to the next heading."""
-    section = re.search(r"^#{1,6}\s*Evidence\s*$(.*?)(?=^#{1,6}\s|\Z)", body or "", re.MULTILINE | re.DOTALL | re.IGNORECASE)
+    section = re.search(r"^#{1,6}[ \t]*[*_]*Evidence[*_]*[ \t]*:?[ \t]*#*[ \t]*$(.*?)(?=^#{1,6}[ \t]|\Z)", _readable(body),
+                        re.MULTILINE | re.DOTALL | re.IGNORECASE)
     if not section:
         return {}
     found: dict[str, str] = {}
     label = None
     for line in section.group(1).splitlines():
-        start = re.match(r"^\s*(?:[-*]\s*)?\**([A-Za-z][A-Za-z ]{1,30}?)\**\s*:\**\s*(.*)$", line)
+        start = re.match(r"^\s*(?:>\s*)*(?:[-*+]|\d+[.)])?\s*[*_]*([A-Za-z][A-Za-z ]{1,30}?)[*_]*\s*:[*_]*\s*(.*)$", line)
         if start:
             label = start.group(1).strip().lower()
             found[label] = start.group(2).strip()
@@ -73,26 +99,36 @@ def evidence(body: str) -> dict[str, str]:
     return found
 
 
+def _says_nothing(text: str) -> bool:
+    """True for an empty line, a placeholder, or a placeholder with words after it ("none (really)")."""
+    words = re.sub(r"[^a-z0-9/ ]+", " ", text.lower()).split()
+    plain = " ".join(words)
+    if len(words) < 2:
+        return True
+    return any(plain == nothing or plain.startswith(nothing + " ") for nothing in _NOTHING if nothing)
+
+
 def problems(level: str, body: str) -> list[str]:
     """What the description still has to say before a change at this level may merge."""
     if level == "low":
         return []
     said = evidence(body)
     if not said:
-        return ["Add a section headed `## Evidence` to the pull request description."]
+        return ["Add a section headed `## Evidence` to the pull request description, outside any comment or code block."]
     out = []
     needed = [("tests", "what was run and what it showed")]
     if level == "high":
         needed.append(("review", "who or what reviewed this other than its author, what was found and what was done about each finding"))
     for label, meaning in needed:
-        if EMPTY.match(said.get(label, "")):
+        if _says_nothing(said.get(label, "")):
             out.append(f"Evidence needs a `{label.capitalize()}:` line saying {meaning}.")
     return out
 
 
 def changed_files(base: str) -> list[str]:
-    done = subprocess.run(["git", "diff", "--name-only", f"{base}...HEAD"], capture_output=True, text=True, check=True)
-    return done.stdout.splitlines()
+    # --no-renames: a file moved from auth.py to docs/notes.md is listed under both names, so the old one counts.
+    done = subprocess.run(["git", "diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD"], capture_output=True, text=True, check=True)
+    return [name for name in done.stdout.split("\0") if name]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -104,7 +140,8 @@ def main(argv: list[str] | None = None) -> int:
     level, because = risk(paths)
     lines = [f"Risk: **{level}** ({len(paths)} file(s) changed)"]
     if because:
-        lines.append("Set by: " + ", ".join(f"`{p}`" for p in because[:12]) + (" and more" if len(because) > 12 else ""))
+        shown = [re.sub(r"[^A-Za-z0-9_./-]", "?", p) for p in because[:12]]   # a file name is the author's text
+        lines.append("Set by: " + ", ".join(f"`{p}`" for p in shown) + (" and more" if len(because) > 12 else ""))
     missing = problems(level, os.environ.get("PR_BODY", "")) if "PR_BODY" in os.environ else []
     lines += [f"- {m}" for m in missing] or (["Evidence recorded for this level."] if "PR_BODY" in os.environ and level != "low" else [])
     text = "\n".join(lines)

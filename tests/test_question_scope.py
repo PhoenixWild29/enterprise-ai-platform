@@ -604,3 +604,31 @@ def test_a_service_with_llm_agents_checks_with_their_own_model_unless_told_other
     monkeypatch.setenv("QUESTION_SCOPE_MODEL", "anthropic:claude-haiku-5-5")
     with pytest.raises(ValueError):                                               # named and not ready: stops the start
         qs.scope_verifier_from_env()
+
+
+def test_auto_is_decided_from_the_tables_the_caller_may_read():
+    """Found by review, 2026-12-12: decided once from the whole catalog, blanking the description of one table
+    outside a caller's role turned the gate from enforcing to observing for that caller."""
+    from dataclasses import replace
+
+    from schemas import DataDomain
+
+    dana = qe.context_for("dana")
+    hidden = {fqn: spec.model_copy(update={"description": ""}) if spec.domain is DataDomain.FINANCE else spec for fqn, spec in CATALOG.tables.items()}
+    mine = {fqn: spec.model_copy(update={"description": ""}) if spec.name == "TELEMETRY_117" else spec for fqn, spec in CATALOG.tables.items()}
+    blank_outside, blank_inside = CATALOG.model_copy(update={"tables": hidden}), CATALOG.model_copy(update={"tables": mine})
+
+    def mode(deps):
+        return deps.scope_mode_for(deps.catalog.visible_to(dana.allowed_domains))
+
+    assert mode(AgentDeps(catalog=CATALOG)) == "enforce"
+    outside = AgentDeps(catalog=blank_outside)
+    assert outside.question_scope == "observe"            # what is reported for the deployment as a whole
+    assert mode(outside) == "enforce"                     # and what this caller gets: their own tables are all described
+    assert mode(AgentDeps(catalog=blank_inside)) == "observe"
+    # A mode given by name is that mode for everyone, in a new service or in a copy of one.
+    assert mode(AgentDeps(catalog=blank_outside, question_scope="off")) == "off"
+    assert mode(replace(outside, question_scope="off")) == "off" and mode(replace(outside, question_scope="enforce")) == "enforce"
+    assert mode(replace(AgentDeps(catalog=CATALOG), question_scope="observe")) == "observe"
+    # A copy that changes something else keeps deciding per caller.
+    assert mode(replace(outside, baselines={})) == "enforce" and replace(outside, baselines={}).scope_auto is True

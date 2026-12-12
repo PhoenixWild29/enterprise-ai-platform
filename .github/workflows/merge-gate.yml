@@ -18,12 +18,14 @@ jobs:
         with:
           python-version: "3.12"
       # The rule that judges a change is the one on the base branch, so a pull request cannot lower its own bar.
+      # The base branch as it is now, not as it was when the pull request event was made: a rule tightened on
+      # main since then applies, and files that landed on main since are not counted as this change's.
       - name: Take the gate from the base branch
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: git show "$BASE_SHA:tools/merge_gate.py" > "$RUNNER_TEMP/merge_gate.py" || cp tools/merge_gate.py "$RUNNER_TEMP/merge_gate.py"
+          BASE_REF: ${{ github.base_ref }}
+        run: git show "origin/$BASE_REF:tools/merge_gate.py" > "$RUNNER_TEMP/merge_gate.py" || cp tools/merge_gate.py "$RUNNER_TEMP/merge_gate.py"
       - name: Risk and evidence
         env:
           PR_BODY: ${{ github.event.pull_request.body }}   # passed as data, never written into the script
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: python "$RUNNER_TEMP/merge_gate.py" --base "$BASE_SHA"
+          BASE_REF: ${{ github.base_ref }}
+        run: python "$RUNNER_TEMP/merge_gate.py" --base "origin/$BASE_REF"
