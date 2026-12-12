@@ -1,0 +1,69 @@
+# Working in this repository
+
+This file is for coding agents, and for people reviewing what agents did. It holds what has gone wrong here
+before, so the next session does not have to learn it again. Add to it when a review, a scan or a run teaches
+something that a test cannot hold. If a test can hold it, write the test instead.
+
+## What this is
+
+A governed question-answering platform: gates in code stand between a language model and the warehouse. The
+gates, the evaluation and the tooling are the product. The agent is a replaceable part. A demo that answers a
+question proves little; the claim that matters is what the system refuses, and that claim needs a test or a run.
+
+## Before a change merges
+
+- `pytest -q` and `python eval_harness.py` must pass (`APP_ENV=test` is set by `tests/conftest.py`).
+- The `merge-gate` check rates the change low, medium or high from the files it touches (`tools/merge_gate.py`).
+  Medium and high need an `## Evidence` section in the pull request with a `Tests:` line. High also needs a
+  `Review:` line.
+- A high-risk change gets a review by something other than its author: a person, or an agent that has not seen
+  the work being written and is told to break it. Post what it found and what was done about each finding on the
+  pull request. A review nobody can read is not evidence.
+- State what was not shown. "Tested against a fake connection only" is a normal thing to write here.
+
+## Failure classes seen here, and where each is held
+
+1. **Something outside the caller's role shapes what the caller sees.** A gate verdict that read hidden tables'
+   words, a description that named a hidden parent table, a ranking that hidden documents could crowd.
+   Held by `tests/test_role_isolation.py`. A new surface that shows a caller anything goes in
+   `_everything_the_caller_sees` there.
+2. **A refusal that says more than "no".** Different messages for "not entitled" and "does not exist", or a
+   count that includes hidden rows. Held by `tests/test_scan_findings.py`.
+3. **A default that is only safe when someone remembers to set it.** `APP_ENV` unset once meant development.
+   A default must be the safe value; the unsafe one must be asked for by name.
+4. **Deriving behaviour from the environment instead of from the configuration a service was built with.** The
+   first version of the default model check built a checker for the wrong provider and changed tests and
+   evaluations with the shell's variables. Decide in `runtime.build_agent_deps`, pass it in explicitly.
+5. **A fix made in one place when the weakness is in four.** After fixing an instance, search for its siblings
+   before calling it done.
+6. **A check that cannot fail.** Several tests here once passed with the code they guard deleted. For a new
+   test, remove the change and watch it fail. `test_the_property_test_can_fail` is that idea kept as a test.
+7. **An agent that gives up for a reason the report cannot show.** The Strands agent was refused nothing; it
+   was never offered the right table, because it worded its own search. Before guessing at a model's behaviour,
+   make the report record what the model was given (`turned_down`, `table_searches` in the evaluation report).
+   Two guesses made before doing that cost a paid run each and were wrong.
+
+## Evaluation
+
+- One run is not a rate. Sonnet scored 56 to 59 and then 62 on the same code. Say "one run" when it is one.
+- A model that judges must itself be graded. The model check refuses when its reply is unclear; that is failing
+  closed, not a judgment, and the evaluation summary counts it separately.
+- Cases written by someone who knew the gap show direction, not how often the system is wrong.
+- Changing a case changes `REFERENCE_DIGEST`; the audit in `quality_eval.py` must still pass, including that
+  every planted mistake is graded wrong.
+- Never put a question or a reference query from the evaluation into a prompt.
+
+## Mechanics that have bitten
+
+- Capture the exit code of a test run (`rc=$?`) before piping its output; a pipe to `tail` hides a failure.
+- After `git push`, confirm the remote has the commit before starting a workflow on that branch.
+- `git fetch origin` in a worktree may fetch only the current branch. Fetch `main` by name before branching.
+- A workflow started on a branch tests that branch, not main. Rebase or merge main first.
+- Live runs cost money. Read what a run recorded before starting another.
+
+## Things not to do
+
+- Do not put findings from a security scan in a public log, issue or description before they are fixed.
+- Do not type or paste keys, passwords or payment details anywhere. The owner does that.
+- Do not write deliverables for people as Markdown files. This file and the README are the exceptions a
+  repository needs.

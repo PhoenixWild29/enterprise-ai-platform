@@ -1,0 +1,29 @@
+# Rates a pull request's risk from the files it changes and checks that its description records the
+# evidence that level calls for (tools/merge_gate.py explains the levels). It reads the description and
+# the list of changed files. It holds no secrets and writes nothing but its own job summary.
+name: merge-gate
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]   # edited: fixing the description re-runs the check
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # The rule that judges a change is the one on the base branch, so a pull request cannot lower its own bar.
+      - name: Take the gate from the base branch
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: git show "$BASE_SHA:tools/merge_gate.py" > "$RUNNER_TEMP/merge_gate.py" || cp tools/merge_gate.py "$RUNNER_TEMP/merge_gate.py"
+      - name: Risk and evidence
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}   # passed as data, never written into the script
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python "$RUNNER_TEMP/merge_gate.py" --base "$BASE_SHA"

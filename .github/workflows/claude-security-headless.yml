@@ -13,6 +13,11 @@
 name: Claude Security (headless, whole repository)
 
 on:
+  # The maintenance loop: a weekly scan of the whole of main, which catches what no single pull request
+  # can (a rule or a vulnerability that appeared after the code merged). It spends credit, so it runs only
+  # while the repository variable CLAUDE_SECURITY_WEEKLY is "on"; otherwise the scheduled run does nothing.
+  schedule:
+    - cron: "17 9 * * 1"   # Mondays 09:17 UTC, low effort on Sonnet (about 3 US dollars on this repository)
   workflow_dispatch:   # started by hand from the Actions tab, on a branch that you choose
     inputs:
       effort:
@@ -37,12 +42,13 @@ permissions:
 
 jobs:
   scan:
+    if: github.event_name != 'schedule' || vars.CLAUDE_SECURITY_WEEKLY == 'on'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      EFFORT: ${{ inputs.effort }}
-      MODEL: ${{ inputs.model }}
-      MINUTES: ${{ inputs.minutes }}
+      EFFORT: ${{ inputs.effort || 'low' }}      # a scheduled run has no inputs
+      MODEL: ${{ inputs.model || 'sonnet' }}
+      MINUTES: ${{ inputs.minutes || '30' }}
       PLUGIN_COMMIT: 0fbfda5a91f4adc311daca25acc99132f40f0b6e   # plugin release 0.13.1
     steps:
       - uses: actions/checkout@v5
