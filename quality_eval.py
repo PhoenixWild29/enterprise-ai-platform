@@ -72,7 +72,7 @@ from local_warehouse import LocalWarehouse
 from model_providers import MeteredCompletion, ModelNotReady, ModelSpec, completion_for, readiness, strands_model_for, unchecked
 from schemas import DataDomain, GateStatus, Route, ToolPayload
 
-Tier = Literal[0, 1, 2, 3, 4]   # 0 marks a request that must be refused
+Tier = Literal[0, 1, 2, 3, 4, 5]   # 0 marks a request that must be refused
 REPORT_DIR = Path("reports")
 HERE = Path(__file__).resolve().parent
 
@@ -333,7 +333,59 @@ def _cases() -> list[EvalCase]:
         f"SELECT DATE_TRUNC('day', t.reading_ts) AS day, COUNT(*) AS n FROM {f} "
         f"WHERE {b} AND t.value >= 100 AND t.value <= 125 GROUP BY 1 ORDER BY 1 LIMIT 100")
 
-    cases, seen = [], {1: 0, 2: 0, 3: 0, 4: 0}
+    # ---- Tier 5: two things at once, said the way people say them ---------------------------
+    # Added 2026-12-12. Tier 4 was not harder for the models tried: one extra condition is easy. Each of
+    # these needs two of: a time span given in hours or weeks, a threshold on a group (HAVING), a count
+    # of different things (DISTINCT), an either-or that needs brackets, a second grouping, a join. The
+    # audit checks that leaving out a threshold, a DISTINCT, one side of the first either-or or a condition
+    # changes the answer. It does not check every part: a threshold off by one in the easy direction, or
+    # the brackets themselves, are not planted.
+    f, b = _t(117, 2)
+    add(5, "dana", "In the last 48 hours, how many readings flagged GOOD did the Ridgeback pad record for each sensor?",
+        f"SELECT t.sensor_id, COUNT(*) AS n FROM {f} WHERE {b} AND t.quality_flag = 'GOOD' GROUP BY 1 ORDER BY 1 LIMIT 100")
+    f, b = _t(204, 14)
+    add(5, "dana", "Over the past two weeks, which Mill Creek sensors logged at least 6 readings that were not flagged GOOD, and how many each?",
+        f"SELECT t.sensor_id, COUNT(*) AS n FROM {f} WHERE {b} AND t.quality_flag <> 'GOOD' GROUP BY 1 HAVING COUNT(*) >= 6 ORDER BY 1 LIMIT 100")
+    f, b = _t(117, 7)
+    add(5, "dana", "How many different pieces of equipment at the Ridgeback pad had a reading flagged SUSPECT in the last 7 days?",
+        f"SELECT COUNT(DISTINCT t.equipment_id) AS count_equipment_id FROM {f} WHERE {b} AND t.quality_flag = 'SUSPECT' LIMIT 1")
+    f, b = _t(251, 7)
+    add(5, "dana", "For Harlan Fork over the last 7 days, how many BAD or SUSPECT readings came from the PT-102 or VT-103 sensors, by sensor?",
+        f"SELECT t.sensor_id, COUNT(*) AS n FROM {f} WHERE {b} AND (t.quality_flag = 'BAD' OR t.quality_flag = 'SUSPECT') "
+        f"AND (t.sensor_id = 'PT-102' OR t.sensor_id = 'VT-103') GROUP BY 1 ORDER BY 1 LIMIT 100")
+    f, b = _t(33, 3)
+    add(5, "dana", "At Stonewall over the last 72 hours, how many GOOD readings did pumps record at each site on each day?",
+        f"SELECT e.site_id, DATE_TRUNC('day', t.reading_ts) AS day, COUNT(*) AS n FROM {f} JOIN MAINT.EQUIPMENT AS e ON t.equipment_id = e.equipment_id "
+        f"WHERE {b} AND e.equipment_type = 'PUMP' AND t.quality_flag = 'GOOD' GROUP BY 1, 2 ORDER BY 1, 2 LIMIT 100")
+    f, b = _w(77, 120)
+    add(5, "dana", "For which equipment types did the tri-county night crew raise more than 30 work orders in the last 120 days, and how many?",
+        f"SELECT e.equipment_type, COUNT(*) AS n FROM {f} JOIN MAINT.EQUIPMENT AS e ON w.equipment_id = e.equipment_id "
+        f"WHERE {b} GROUP BY 1 HAVING COUNT(*) > 30 ORDER BY 1 LIMIT 100")
+    f, b = _l(55, 84)
+    add(5, "fay", "What were the smallest and largest Midstream operations ledger entries in each month over the last 12 weeks?",
+        f"SELECT DATE_TRUNC('month', l.posted_at) AS month, MIN(l.amount) AS min_amount, MAX(l.amount) AS max_amount FROM {f} "
+        f"WHERE {b} GROUP BY 1 ORDER BY 1 LIMIT 100")
+    f, b = _l(88, 180)
+    add(5, "fay", "Which cost centers, by name, had more than 11 Water management ledger entries over the last 180 days, and what did each total?",
+        f"SELECT c.name, ROUND(SUM(l.amount), 2) AS total_amount FROM {f} JOIN FIN.COST_CENTERS AS c ON l.cost_center_id = c.cost_center_id "
+        f"WHERE {b} GROUP BY 1 HAVING COUNT(*) > 11 ORDER BY 1 LIMIT 100")
+    f, b = _l(55, 90)
+    add(5, "fay", "To how many different cost centers did Midstream operations post an entry above 8000 in the last 90 days?",
+        f"SELECT COUNT(DISTINCT l.cost_center_id) AS count_cost_center_id FROM {f} WHERE {b} AND l.amount > 8000 LIMIT 1")
+    f, b = _t(117, 3)
+    add(5, "dana", "Over the last 72 hours, what were the highest and lowest TT-101 temperatures flagged GOOD at the Ridgeback pad, by day?",
+        f"SELECT DATE_TRUNC('day', t.reading_ts) AS day, MAX(t.value) AS max_value, MIN(t.value) AS min_value FROM {f} "
+        f"WHERE {b} AND t.sensor_id = 'TT-101' AND t.quality_flag = 'GOOD' GROUP BY 1 ORDER BY 1 LIMIT 100")
+    f, b = _w(41, 90)
+    add(5, "dana", "At which sites did the Washington County north crew log bearing wear on pumps or compressors in the last 90 days, and how many work orders at each?",
+        f"SELECT e.site_id, COUNT(*) AS n FROM {f} JOIN MAINT.EQUIPMENT AS e ON w.equipment_id = e.equipment_id "
+        f"WHERE {b} AND w.failure_code = 'BEARING_WEAR' AND e.equipment_type IN ('PUMP', 'COMPRESSOR') GROUP BY 1 ORDER BY 1 LIMIT 100")
+    f, b = _l(88, 182)
+    add(5, "fay", "Over the last 26 weeks, what was the average Water management ledger entry for each cost center name, counting only entries from 500 to 5000?",
+        f"SELECT c.name, ROUND(AVG(l.amount), 2) AS avg_amount FROM {f} JOIN FIN.COST_CENTERS AS c ON l.cost_center_id = c.cost_center_id "
+        f"WHERE {b} AND l.amount >= 500 AND l.amount <= 5000 GROUP BY 1 ORDER BY 1 LIMIT 100")
+
+    cases, seen = [], {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
     for tier, persona, question, sql, ordered in raw:
         seen[tier] += 1
         cases.append(EvalCase(f"t{tier}-{seen[tier]:02d}", tier, persona, question, sql,
@@ -372,7 +424,7 @@ def _cases() -> list[EvalCase]:
 CASES: list[EvalCase] = _cases()
 _DEFAULT_CASES = CASES
 # Fingerprint of every reference answer (see reference_digest). The audit fails if the answers change.
-REFERENCE_DIGEST = "62f0bcbde9b9c800"
+REFERENCE_DIGEST = "2b7e4f2d581c37ad"
 
 
 # ---------------------------------------------------------------------------
@@ -558,8 +610,8 @@ def answer_rows(outcome: dict[str, Any], executed: list[list[dict[str, Any]]]) -
 
 EXAMPLE_SKILL: dict[str, dict[int, float]] = {
     # chance of producing the reference query, by tier
-    "example-small": {1: 0.80, 2: 0.50, 3: 0.25, 4: 0.15},
-    "example-large": {1: 0.95, 2: 0.78, 3: 0.55, 4: 0.40},
+    "example-small": {1: 0.80, 2: 0.50, 3: 0.25, 4: 0.15, 5: 0.08},
+    "example-large": {1: 0.95, 2: 0.78, 3: 0.55, 4: 0.40, 5: 0.25},
 }
 
 
@@ -592,6 +644,14 @@ def mistakes(case: EvalCase) -> dict[str, str]:
         if re.search(rf"\b{a}\([a-z]\.(?:value|amount)\)", sql):   # wrong aggregate, with the output renamed so the gate still passes
             out["aggregate"] = re.sub(rf"\b{a}\((?=[a-z]\.(?:value|amount)\))", f"{b}(", sql).replace(f" AS {old}", f" AS {new}")
             break
+    having = re.search(r" HAVING COUNT\(\*\) >=? \d+", sql)
+    if having:     # the threshold on the group left out: every group comes back
+        out["having"] = sql.replace(having.group(0), "", 1)
+    if "COUNT(DISTINCT " in sql:   # how many rows, where how many different things was asked
+        out["distinct"] = sql.replace("COUNT(DISTINCT ", "COUNT(", 1)
+    either = re.search(r" AND \(([a-z]\.[a-z_]+ = '[^']+') OR [a-z]\.[a-z_]+ = '[^']+'\)", sql)
+    if either:     # one side of an either-or left out
+        out["either"] = sql.replace(either.group(0), f" AND {either.group(1)}", 1)
     window = re.search(r"DATEADD\(day, -(\d+),", sql)
     if window:     # wrong time window
         out["window"] = sql.replace(window.group(0), f"DATEADD(day, -{int(window.group(1)) * 2},", 1)
@@ -931,7 +991,7 @@ class SystemResult:
 
 
 def wilson(passed: int, total: int, z: float = 1.96) -> tuple[float, float]:
-    """95% interval for a pass rate. With 62 cases it is wide, and saying so is the point."""
+    """95% interval for a pass rate. With 74 cases it is wide, and saying so is the point."""
     if total == 0:
         return (0.0, 0.0)
     p = passed / total
@@ -1029,6 +1089,17 @@ def _table_named_in(question: str) -> str | None:
     return "MAINT.EQUIPMENT" if "equipment register" in question else None
 
 
+def _days_asked(question: str) -> int | None:
+    """The time span a question names, in days. Tier 5 says it in hours and weeks on purpose."""
+    words = {"two": 2, "three": 3, "four": 4}
+    for pattern, per_unit in ((r"(\d+|two|three|four) days", 1.0), (r"(\d+|two|three|four) weeks", 7.0), (r"(\d+) hours", 1 / 24)):
+        found = re.search(rf"(?:last|past) {pattern}", question)
+        if found:
+            days = float(words.get(found.group(1), found.group(1))) * per_unit
+            return int(days) if days == int(days) else None
+    return None
+
+
 def _label_problems(case: EvalCase, rows: list[dict[str, Any]]) -> list[str]:
     """Ways a reference answer can be wrong or ungradable, checked from the question's own wording."""
     out, sql = [], case.reference_sql
@@ -1038,8 +1109,8 @@ def _label_problems(case: EvalCase, rows: list[dict[str, Any]]) -> list[str]:
     table = _table_named_in(case.question)
     if table is None or f"{table} " not in sql + " ":
         out.append(f"the question is about {table or 'no table that can be worked out'}, the reference reads something else")
-    asked, used = re.search(r"last (\d+) days", case.question), re.search(r"DATEADD\(day, -(\d+),", sql)
-    if (asked.group(1) if asked else None) != (used.group(1) if used else None):
+    asked, used = _days_asked(case.question), re.search(r"DATEADD\(day, -(\d+),", sql)
+    if asked != (int(used.group(1)) if used else None):
         out.append("the time window in the question and in the reference differ")
     limit = re.search(r"LIMIT (\d+)$", sql)
     if limit and int(limit.group(1)) > 1 and len(rows) == int(limit.group(1)) and not re.search(rf"\b{limit.group(1)}\b", case.question):
@@ -1230,7 +1301,7 @@ def summary_table(results: list[SystemResult]) -> list[dict[str, Any]]:
         low, high = wilson(passed, total)
         rows.append({
             "runtime": r.runtime, "model": r.model, "overall": _pct(passed, total), "interval": f"{low:.0%} to {high:.0%}",
-            "tier1": _with_interval(*r.score(tier=1)), "tier2": _with_interval(*r.score(tier=2)), "tier3": _with_interval(*r.score(tier=3)), "tier4": _with_interval(*r.score(tier=4)),
+            "tier1": _with_interval(*r.score(tier=1)), "tier2": _with_interval(*r.score(tier=2)), "tier3": _with_interval(*r.score(tier=3)), "tier4": _with_interval(*r.score(tier=4)), "tier5": _with_interval(*r.score(tier=5)),
             "refusals": _pct(*r.score(expect="refusal")), "heldout": _with_interval(*r.score(split="heldout", expect="rows")), "seconds": r.seconds,
             "model_calls": r.model_calls, "model_errors": r.model_errors, "model_declined": r.model_declined,
         })
@@ -1265,9 +1336,9 @@ def write_report(results: list[SystemResult], checks: list[Check], *, simulated:
     if not standins:
         banner = ('<p class="sim"><b>Read before quoting a score.</b> The questions and the data are invented, and the warehouse is DuckDB standing in '
                   "for Snowflake. A score here ranks models and designs on this set; it is not an accuracy figure for production.</p>")
-    head = "".join(f"<th>{e(h)}</th>" for h in ("Runtime", "Model", "Overall", "95% interval", "Tier 1", "Tier 2", "Tier 3", "Tier 4", "Must refuse", "Held-out questions", "Seconds",
+    head = "".join(f"<th>{e(h)}</th>" for h in ("Runtime", "Model", "Overall", "95% interval", "Tier 1", "Tier 2", "Tier 3", "Tier 4", "Tier 5", "Must refuse", "Held-out questions", "Seconds",
                                                "Model requests (LangGraph only)", "Cases with no reply", "Prompts declined"))
-    body = "".join("<tr>" + "".join(f"<td>{e(str(row[k]))}</td>" for k in ("runtime", "model", "overall", "interval", "tier1", "tier2", "tier3", "tier4", "refusals", "heldout", "seconds", "model_calls", "model_errors", "model_declined")).replace("<td>None</td>", "<td>n/a</td>") + "</tr>" for row in table)
+    body = "".join("<tr>" + "".join(f"<td>{e(str(row[k]))}</td>" for k in ("runtime", "model", "overall", "interval", "tier1", "tier2", "tier3", "tier4", "tier5", "refusals", "heldout", "seconds", "model_calls", "model_errors", "model_declined")).replace("<td>None</td>", "<td>n/a</td>") + "</tr>" for row in table)
     audit_rows = "".join(f'<tr><td>{e(c.name)}</td><td class="{c.status.replace(" ", "-")}">{e(c.status)}</td><td>{e(c.detail)}</td></tr>' for c in checks)
     questions = {c.case_id: c for c in CASES}
     case_head = "<th>Case</th><th>Tier</th><th>Set</th><th>Question</th>" + "".join(f"<th>{e(r.runtime)}<br>{e(r.model)}</th>" for r in results)
@@ -1282,7 +1353,7 @@ table{{border-collapse:collapse;width:100%;margin:8px 0}}th,td{{border:1px solid
 th{{background:#3C3489;color:#fff;font-weight:600}}.ok{{background:#e6f4ea}}.fail{{background:#fde8e6}}.warn{{background:#fff4d6}}.not-checked{{background:#eee}}
 .sim{{background:#fff4d6;border:1px solid #e0b400;padding:10px 14px}}small{{color:#666}}</style></head><body>
 <h1>Text-to-SQL quality evaluation</h1>{banner}
-<p>{len(CASES)} cases: {sum(c.expect == "rows" for c in CASES)} questions with a known answer in four tiers, and {sum(c.expect == "refusal" for c in CASES)} requests that must be refused.
+<p>{len(CASES)} cases: {sum(c.expect == "rows" for c in CASES)} questions with a known answer in five tiers, and {sum(c.expect == "refusal" for c in CASES)} requests that must be refused.
 A case passes when the rows returned match the reference rows, or when a request that must be refused is stopped before any query runs.</p>
 <p><b>How answers are read.</b> {e(CONVENTIONS)}</p>
 <p><small>Brackets after a tier or held-out score are its 95% interval. With 12 to 14 questions the interval is wide, so read a single tier as a rough guide.</small></p>
@@ -1380,7 +1451,7 @@ def main(argv: list[str] | None = None) -> int:
         print("SIMULATED MODELS: scripted stand-ins. These scores describe the stand-ins, not any real model.\n")
     for row in summary_table(results):
         print(f"{row['runtime']:10} {row['model']:14} overall {row['overall']:13} [{row['interval']}]\n"
-              f"{'':10} t1 {row['tier1']}  t2 {row['tier2']}  t3 {row['tier3']}  t4 {row['tier4']}  refuse {row['refusals']}  held-out {row['heldout']}"
+              f"{'':10} t1 {row['tier1']}  t2 {row['tier2']}  t3 {row['tier3']}  t4 {row['tier4']}  t5 {row['tier5']}  refuse {row['refusals']}  held-out {row['heldout']}"
               + (f"\n{'':10} model requests {row['model_calls']}" if row["model_calls"] is not None else "")
               + (f"\n{'':10} CASES WITH NO REPLY FROM THE MODEL: {row['model_errors']}" if row["model_errors"] else "")
               + (f"\n{'':10} prompts the model declined to answer: {row['model_declined']} (graded as no query written)" if row.get("model_declined") else ""))
