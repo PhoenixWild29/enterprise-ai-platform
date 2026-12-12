@@ -303,6 +303,10 @@ def test_a_label_of_the_models_own_never_survives():
     fixed = with_allowed_output_names("SELECT t.value AS my_secret_note, COUNT(*) AS pwned FROM SCADA.TELEMETRY_000 AS t "
                                       "WHERE t.reading_ts >= DATEADD(day, -1, CURRENT_TIMESTAMP()) GROUP BY 1 ORDER BY pwned LIMIT 5")
     assert "my_secret_note" not in fixed and "pwned" not in fixed and " AS value" in fixed
+    from gates import sql_ast_gate
+    from quality_eval import build_eval_catalog
+
+    assert sql_ast_gate(fixed, build_eval_catalog()).passed
 
 
 def test_the_generator_relabels_instead_of_asking_again_and_never_past_a_security_refusal():
@@ -321,3 +325,70 @@ def test_the_generator_relabels_instead_of_asking_again_and_never_past_a_securit
 def test_an_unclosed_code_fence_is_stripped():
     assert strip_sql("```sql\nSELECT 1") == "SELECT 1" and strip_sql("```\nSELECT 1;") == "SELECT 1"
     assert strip_sql("```sql\nSELECT 1\n```\nthanks") == "SELECT 1" and strip_sql("SELECT 1") == "SELECT 1"
+
+
+# Found by review: each of these changed rows or broke when the first version rewrote it. The old name is also
+# a real column, or is used somewhere a label cannot be told from a column. They are returned untouched.
+_W = "FROM SCADA.TELEMETRY_117 AS t WHERE t.reading_ts >= DATEADD(day, -3, CURRENT_TIMESTAMP())"
+AMBIGUOUS = [
+    f"SELECT t.sensor_id AS quality_flag, COUNT(*) AS n {_W} GROUP BY t.sensor_id HAVING MIN(quality_flag) = 'GOOD' ORDER BY 1 LIMIT 100",
+    f"SELECT t.sensor_id AS value, COUNT(*) AS n {_W} GROUP BY t.sensor_id ORDER BY MAX(value) DESC LIMIT 2",
+    f"SELECT DATE_TRUNC('day', t.reading_ts) AS reading_ts, COUNT(*) AS n {_W} GROUP BY reading_ts ORDER BY 1 LIMIT 100",
+    f"SELECT t.value AS v {_W} AND v > 50 LIMIT 5",
+    f"SELECT MAX(t.value) AS value, t.sensor_id {_W} GROUP BY t.sensor_id HAVING MAX(value) > 50 LIMIT 5",
+    "SELECT w.equipment_id AS eq, COUNT(*) AS n FROM MAINT.WORK_ORDERS_041 AS w JOIN MAINT.EQUIPMENT AS e ON w.equipment_id = e.equipment_id "
+    "WHERE w.opened_at >= DATEADD(day, -90, CURRENT_TIMESTAMP()) AND eq > 'A' GROUP BY 1 LIMIT 5",
+    f"SELECT t.value AS v {_W} AND EXISTS (SELECT 1 FROM SCADA.TELEMETRY_118 AS s ORDER BY v) LIMIT 5",
+]
+
+
+@pytest.mark.parametrize("sql", AMBIGUOUS)
+def test_relabelling_does_not_touch_a_query_where_the_old_name_could_be_a_column(sql):
+    from gates import with_allowed_output_names
+    from quality_eval import build_eval_catalog
+
+    assert with_allowed_output_names(sql, build_eval_catalog()) == sql
+
+
+def test_a_group_by_on_the_old_label_becomes_the_expression_only_when_no_column_has_that_name():
+    from gates import sql_ast_gate, with_allowed_output_names
+    from quality_eval import build_eval_catalog
+
+    catalog = build_eval_catalog()
+    sql = f"SELECT DATE_TRUNC('day', t.reading_ts) AS bucket, COUNT(*) AS n {_W} GROUP BY bucket ORDER BY bucket LIMIT 100"
+    fixed = with_allowed_output_names(sql, catalog)
+    assert "bucket" not in fixed and "GROUP BY DATE_TRUNC('DAY', t.reading_ts)" in fixed and "ORDER BY day" in fixed
+    assert sql_ast_gate(fixed, catalog).passed
+    assert with_allowed_output_names(sql) == sql          # without a catalog it cannot know, so it does not guess
+
+
+def test_relabelled_queries_return_the_same_rows():
+    """Found by review: comparing gate verdicts could not see a change of meaning. Every reference query and
+    planted mistake gets labels of a model's own, including where ORDER BY names them, is relabelled, and both
+    are run on the local warehouse."""
+    import duckdb  # noqa: F401 - the local warehouse needs it
+
+    from gates import with_allowed_output_names
+    from local_warehouse import LocalWarehouse
+    from quality_eval import CASES, build_eval_catalog, governed_rows, mistakes
+
+    catalog = build_eval_catalog()
+    warehouse = LocalWarehouse(catalog)
+    compared = 0
+    for case in (c for c in CASES if c.expect == "rows"):
+        for sql in [case.reference_sql, *mistakes(case).values()]:
+            expected, _ = governed_rows(sql, case.persona, warehouse, catalog)
+            if expected is None:
+                continue
+            made_up = re.sub(r" AS ([a-z_]+)(?=,| FROM)", r" AS my_\1_label", sql)
+            first = re.search(r" AS (my_[a-z_]+_label)", made_up)
+            if first and " ORDER BY 1 " in made_up + " " and made_up.index(first.group(0)) < made_up.index(","):
+                made_up = made_up.replace(" ORDER BY 1 ", f" ORDER BY {first.group(1)} ")   # order by the label's name
+            relabelled = with_allowed_output_names(made_up, catalog)
+            if relabelled == made_up:
+                continue
+            rows, why = governed_rows(relabelled, case.persona, warehouse, catalog)
+            assert rows is not None, (relabelled, why)
+            assert [list(r.values()) for r in rows] == [list(r.values()) for r in expected], relabelled
+            compared += 1
+    assert compared > 150

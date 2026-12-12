@@ -337,7 +337,9 @@ def _cases() -> list[EvalCase]:
     # Added 2026-12-12. Tier 4 was not harder for the models tried: one extra condition is easy. Each of
     # these needs two of: a time span given in hours or weeks, a threshold on a group (HAVING), a count
     # of different things (DISTINCT), an either-or that needs brackets, a second grouping, a join. The
-    # audit checks that leaving out each part changes the answer.
+    # audit checks that leaving out a threshold, a DISTINCT, one side of the first either-or or a condition
+    # changes the answer. It does not check every part: a threshold off by one in the easy direction, or
+    # the brackets themselves, are not planted.
     f, b = _t(117, 2)
     add(5, "dana", "In the last 48 hours, how many readings flagged GOOD did the Ridgeback pad record for each sensor?",
         f"SELECT t.sensor_id, COUNT(*) AS n FROM {f} WHERE {b} AND t.quality_flag = 'GOOD' GROUP BY 1 ORDER BY 1 LIMIT 100")
@@ -365,13 +367,13 @@ def _cases() -> list[EvalCase]:
         f"WHERE {b} GROUP BY 1 ORDER BY 1 LIMIT 100")
     f, b = _l(88, 180)
     add(5, "fay", "Which cost centers, by name, had more than 11 Water management ledger entries over the last 180 days, and what did each total?",
-        f"SELECT c.name, COUNT(*) AS n, ROUND(SUM(l.amount), 2) AS total_amount FROM {f} JOIN FIN.COST_CENTERS AS c ON l.cost_center_id = c.cost_center_id "
+        f"SELECT c.name, ROUND(SUM(l.amount), 2) AS total_amount FROM {f} JOIN FIN.COST_CENTERS AS c ON l.cost_center_id = c.cost_center_id "
         f"WHERE {b} GROUP BY 1 HAVING COUNT(*) > 11 ORDER BY 1 LIMIT 100")
     f, b = _l(55, 90)
     add(5, "fay", "To how many different cost centers did Midstream operations post an entry above 8000 in the last 90 days?",
         f"SELECT COUNT(DISTINCT l.cost_center_id) AS count_cost_center_id FROM {f} WHERE {b} AND l.amount > 8000 LIMIT 1")
     f, b = _t(117, 3)
-    add(5, "dana", "What were the highest and lowest TT-101 temperatures flagged GOOD at the Ridgeback pad on each of the last 3 days?",
+    add(5, "dana", "Over the last 72 hours, what were the highest and lowest TT-101 temperatures flagged GOOD at the Ridgeback pad, by day?",
         f"SELECT DATE_TRUNC('day', t.reading_ts) AS day, MAX(t.value) AS max_value, MIN(t.value) AS min_value FROM {f} "
         f"WHERE {b} AND t.sensor_id = 'TT-101' AND t.quality_flag = 'GOOD' GROUP BY 1 ORDER BY 1 LIMIT 100")
     f, b = _w(41, 90)
@@ -422,7 +424,7 @@ def _cases() -> list[EvalCase]:
 CASES: list[EvalCase] = _cases()
 _DEFAULT_CASES = CASES
 # Fingerprint of every reference answer (see reference_digest). The audit fails if the answers change.
-REFERENCE_DIGEST = "cd43cb314e6de1a6"
+REFERENCE_DIGEST = "2b7e4f2d581c37ad"
 
 
 # ---------------------------------------------------------------------------
@@ -989,7 +991,7 @@ class SystemResult:
 
 
 def wilson(passed: int, total: int, z: float = 1.96) -> tuple[float, float]:
-    """95% interval for a pass rate. With 62 cases it is wide, and saying so is the point."""
+    """95% interval for a pass rate. With 74 cases it is wide, and saying so is the point."""
     if total == 0:
         return (0.0, 0.0)
     p = passed / total

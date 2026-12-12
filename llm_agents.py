@@ -72,7 +72,7 @@ def strip_sql(raw: str) -> str:
     if fenced:
         text = fenced.group(1).strip()
     else:   # a fence opened and never closed (seen live): the query is what follows it
-        text = re.sub(r"^```(?:sql)?\s*", "", text, flags=re.IGNORECASE).strip()
+        text = re.sub(r"^```[a-z]*\s*", "", text, flags=re.IGNORECASE).strip()
     return text.rstrip(";").strip()
 
 
@@ -219,7 +219,7 @@ class LLMSQLGenerator:
             if problems and all(problem.startswith("Output name ") for problem in problems):
                 # Only the labels are wrong. Put allowed ones on in code rather than ask the model again:
                 # asked twice, it has kept its own label. The relabelled query still has to pass the gates.
-                relabelled = with_allowed_output_names(sql)
+                relabelled = with_allowed_output_names(sql, self._catalog)
                 try:
                     if relabelled != sql and not self._problems(relabelled, allowed_domains):
                         return relabelled

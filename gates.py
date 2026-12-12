@@ -332,42 +332,66 @@ def _plain_column(node: exp.Expression | None) -> str | None:
     return None
 
 
-def with_allowed_output_names(sql: str) -> str:
+def with_allowed_output_names(sql: str, catalog: Catalog | None = None) -> str:
     """The same query with any output name the policy does not allow replaced by one it does.
 
     The policy fixes what an output column may be called, so a model cannot put words of its own in front of a
     caller. Models keep naming DATE_TRUNC('day', ts) `date_trunc_ts` however often the refusal lists the names
-    they may use (four cases across four live runs in December 2026), and the question went unanswered over a
-    label. Renaming is safe where refusing was: the name the model chose never reaches anyone, and the result
-    still has to pass the gate. Only the SELECT list's aliases and references to them in ORDER BY, GROUP BY and
-    HAVING change. Anything this cannot do cleanly is returned untouched, for the gate to refuse as before."""
+    they may use, and the question went unanswered over a label. Renaming is safe where refusing was: the name
+    the model chose never reaches anyone, and the result still has to pass the gate.
+
+    It must not change what the query means, so it does very little. It renames aliases in the SELECT list. A
+    whole ORDER BY item that is the old name becomes the new name. A whole GROUP BY item that is the old name
+    becomes the expression itself, and only when no table in the FROM has a column of that name, because there
+    the column wins over the alias. If the old name is used anywhere else (inside a function, in WHERE or
+    HAVING, in a join), or there is more than one SELECT, the query is returned untouched for the gate to refuse
+    and the model to be asked again, as before. A review found each of those changing rows when rewritten."""
     try:
         root = sqlglot.parse_one(sql, read="snowflake")
-    except Exception:  # noqa: BLE001 - not parseable: not this function's business
-        return sql
-    if not isinstance(root, exp.Select) or any(isinstance(node, exp.Subquery | exp.CTE | exp.Union) for node in root.walk()):
-        return sql
-    taken = {p.alias.lower() for p in root.expressions if isinstance(p, exp.Alias)}
-    renamed: dict[str, str] = {}
-    for projection in root.expressions:
-        if not isinstance(projection, exp.Alias):
-            continue
-        names = _projection_names(projection.unalias())
-        alias = projection.alias.lower()
-        if not names or alias in names:
-            continue
-        free = sorted((n for n in names if n not in taken and n not in renamed.values()), key=lambda n: (len(n), n))
-        if not free or alias in renamed:
+        if not isinstance(root, exp.Select) or len(list(root.find_all(exp.Select))) != 1:
             return sql
-        renamed[alias] = free[0]
-        projection.set("alias", exp.to_identifier(free[0]))
-    if not renamed:
+        taken = {p.alias.lower() for p in root.expressions if isinstance(p, exp.Alias)}
+        renamed: dict[str, tuple[str, exp.Expression]] = {}
+        for projection in root.expressions:
+            if not isinstance(projection, exp.Alias):
+                continue
+            names = _projection_names(projection.unalias())
+            alias = projection.alias.lower()
+            if not names or alias in names:
+                continue
+            used = {new for new, _ in renamed.values()}
+            free = sorted((n for n in names if n not in taken and n not in used), key=lambda n: (len(n), n))
+            if not free or alias in renamed:
+                return sql
+            renamed[alias] = (free[0], projection.unalias())
+            projection.set("alias", exp.to_identifier(free[0]))
+        if not renamed:
+            return sql
+        columns: set[str] | None = None
+        if catalog is not None:
+            columns = set()
+            for table in root.find_all(exp.Table):
+                spec = resolve_table(table, catalog)
+                if spec is None:
+                    return sql
+                columns.update(c.lower() for c in spec.columns)
+        order, group = root.args.get("order"), root.args.get("group")
+        whole_order = {id(o.this): o for o in (order.expressions if order is not None else [])}
+        whole_group = {id(g) for g in (group.expressions if group is not None else [])}
+        select_list = {id(node) for projection in root.expressions for node in projection.walk()}
+        for column in list(root.find_all(exp.Column)):
+            if column.table or column.name.lower() not in renamed or id(column) in select_list:
+                continue   # qualified, another name, or the expression being labelled itself
+            new, expression = renamed[column.name.lower()]
+            if id(column) in whole_order:
+                column.set("this", exp.to_identifier(new))
+            elif id(column) in whole_group and columns is not None and column.name.lower() not in columns:
+                column.replace(expression.copy())
+            else:
+                return sql
+        return root.sql(dialect="snowflake")
+    except Exception:  # noqa: BLE001 - anything odd: not relabelled, and the gate sees the query as it was written
         return sql
-    for clause in (root.args.get("order"), root.args.get("group"), root.args.get("having")):
-        for column in (clause.find_all(exp.Column) if clause is not None else ()):
-            if not column.table and column.name.lower() in renamed:
-                column.set("this", exp.to_identifier(renamed[column.name.lower()]))
-    return root.sql(dialect="snowflake")
 
 
 def _projection_names(value: exp.Expression) -> frozenset[str] | None:

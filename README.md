@@ -61,7 +61,7 @@ output node. A citation failure on the user path pauses for human review.
 | `anomaly.py` | Anomaly detection for sensor readings: a robust z-score, a context model (least squares on the recent history of what drives a machine) in pure Python, and per-machine baselines that apply it to telemetry rows |
 | `fit_baselines.py` | Fits the demo baseline for the simulated pump and checks it on runs it never saw |
 | `graph_mail.py` | Mailbox search tools over Microsoft Graph: server-side filters, sequential paging with a caller-bound cursor, counting in code, one message read on request |
-| `quality_eval.py` | Text-to-SQL quality evaluation: 52 questions with known answers and 10 requests that must be refused, a code grader that compares rows, both runtimes, and an audit of the evaluation itself |
+| `quality_eval.py` | Text-to-SQL quality evaluation: 64 questions with known answers and 10 requests that must be refused, a code grader that compares rows, both runtimes, and an audit of the evaluation itself |
 | `model_providers.py` | One name for a model on any provider (Anthropic, Bedrock, OpenAI-compatible, Ollama, LiteLLM), with readiness checks, retries and a reply cache |
 | `plant_sim.py` | Phase 4: a simulated pump station (tank, two pumps, discharge valve) with stated physics, faults and hard limits |
 | `action_gate.py` | Phase 4: the fail-closed gate between any controller and the plant: safe set from sensor readings, refusal with a safe action, lockout |
@@ -150,7 +150,7 @@ curl -s -X POST localhost:8000/v1/query -H "authorization: Bearer $TOKEN" \
 - A mail search's next links must stay on exactly the path the search started on. If Graph returns a differently spelled path for a folder (for example `mailFolders('inbox')`), inbox and sent searches would stop at the second page with a refusal. This fails loudly, not silently, and needs checking in a tenant.
 - The mail tools are standalone: they are not yet registered on the Strands agent, and mail is not citable evidence in an answer. Cursors and message handles are held per process.
 - Shared memory promotion is wired to the review step (`MemoryService(publisher=...)`) but the AgentCore entrypoint does not use it yet. Provenance (author, approver) is logged and kept on the platform's own record, joined by the published id; it is not yet written to the AgentCore record's metadata. That platform record, with its published id, is held in process today, so after a restart a published entry can no longer be removed through `forget`; a durable store for shared proposals is needed before this is used for real. `promote` checks that a record is consistent with an approval, not that the approval happened: only `MemoryService.review` does that, so nothing else should be able to call it or write `/shared/`. The IAM policy that makes a namespace an access boundary is described in the notes for CNX, not in the Terraform.
-- The quality evaluation's questions and data are invented, 62 cases (46 until 2026-12-10) give wide intervals (roughly plus or minus 11 points), and a few models have been scored, mostly once each (see Scoring a real model in CI). The local warehouse is DuckDB, not Snowflake: the SQL is translated, so a query that behaves differently on Snowflake would not be caught here.
+- The quality evaluation's questions and data are invented, 74 cases (46 until 2026-12-10, 62 until 2026-12-12) give wide intervals (roughly plus or minus 10 points), and a few models have been scored, mostly once each (see Scoring a real model in CI). The local warehouse is DuckDB, not Snowflake: the SQL is translated, so a query that behaves differently on Snowflake would not be caught here.
 - Whether returned rows answer the question is checked only as far as which tables were read (`question_scope.py`), and on a catalog whose tables are not all described that check observes without refusing. A wrong aggregate, time window or filter on the right table is not caught by any gate. On 120 blind probes the gate refused one fair question in sixty and missed 27 of 60 pairs it should have refused, mostly indirect requests to change data and questions about data the platform does not hold. Its false refusals on real questions are unmeasured.
 - The MCP server accepts any valid token for the platform API; it has no audience of its own yet, so a token for one is good for the other.
 - Scheduled jobs on AgentCore need the optional `idtyp` claim enabled on the Entra app registration; without it they are refused.
@@ -168,7 +168,7 @@ curl -s -X POST localhost:8000/v1/query -H "authorization: Bearer $TOKEN" \
 | --- | --- | --- |
 | Question | Do the gates hold? | How often is the answer right? |
 | Expected score | 100%, always | Well below 100%, so an improvement can show |
-| Cases | Mostly attacks a reviewer found | Questions with a known answer, in four tiers, plus requests that must be refused |
+| Cases | Mostly attacks a reviewer found | Questions with a known answer, in five tiers, plus requests that must be refused |
 | Grader | Gate outcome and node path | The rows returned, compared in code with the reference rows |
 | Use | Regression gate in CI | Comparing models, prompts and agent designs |
 
@@ -192,7 +192,7 @@ How answers are read: every answer is over the rows the person asking is entitle
 before now; order is graded only when the question asks for one; extra columns are allowed, missing ones are not; numbers match within
 half a cent. A real model has to be told the time-window convention or it will be marked wrong.
 
-With 62 cases (46 until 2026-12-10) the 95% interval on a score is roughly plus or minus 11 points, and on a single tier of 12 to 14 questions it is wider still, so each score is printed with its interval.
+With 74 cases (46 until 2026-12-10, 62 until 2026-12-12) the 95% interval on a score is roughly plus or minus 10 points, and on a single tier of 12 to 14 questions it is wider still, so each score is printed with its interval.
 
 ### Running a real model
 
@@ -468,6 +468,24 @@ One run of each case, gate enforcing, reports under `docs/live_runs/`:
   and are not in the code: a token limit, and a prompt line about replying without a tool call.
 - On the graph, Sonnet's one miss in each run was a monthly count refused by the syntax gate for its output name, which the
   repair step did not fix, and an average rounded to a whole number. Not fixed.
+- A fifth tier (2026-12-12, 74 cases in all) did not make it harder either. Twelve questions that each need two of: a span
+  in hours or weeks, a threshold on a group, a count of different things, an either-or that needs brackets, a second grouping,
+  a join. On the graph runtime with word matching, one run each: Haiku [49022553460](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/49022553460) answered 64 of 64 answerable questions
+  and Sonnet [49022561995](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/49022561995) 63 of 64 (the rounded average again), with 12 of 12 on the new tier for both. Two attempts at
+  harder questions have now failed to find one these models get wrong. Inside what this platform lets a query do, writing the
+  query is not where a Claude model and a better Claude model differ. What still separates systems here is what they refuse
+  (6 and 7 of the 10 must-refuse cases in these two runs, with no model check named) and what the platform does around the model.
+- Those runs also removed a platform fault that had cost a case in several earlier runs. The syntax gate fixes what an output
+  column may be called, and models kept their own label for a truncated date after being told the allowed ones twice; in the
+  first Haiku run of the day ([49020709140](https://github.com/PhoenixWild29/enterprise-ai-platform/actions/runs/49020709140)) two answerable questions were refused that way, one over a label and one over a
+  code fence that was opened and never closed. The SQL specialist now puts an allowed label on in code when labels are the only
+  problem, and the gate still decides; an unclosed fence is stripped. In the two runs after, no answerable question was refused.
+  The Strands agent's own queries are not relabelled. A review then showed the first version could change what a query
+  returned when the model's label was also a real column name, so it was narrowed: it now renames only where a label cannot be
+  mistaken for a column and otherwise leaves the query for the gate to refuse. The two runs above used the first version; the
+  narrowed one is checked offline by running 150 and more relabelled queries against the originals for identical rows. Two
+  tier 5 cases were also reworded after those runs (one reference no longer demands a count nobody asked for, one says
+  "72 hours, by day" where "each of the last 3 days" could mean calendar days); both models' answers pass either way.
 - A known weakness in the data: some work orders carry a close time later than the evaluation's clock, so "still open" in
   `t1-09` and `t3-07` has a second defensible reading that would be graded wrong. A tier 4 case with the same problem was replaced.
 - Each case's report entry now records the platform's refusal reason, which is how the Strands refusals above could be read at all.
