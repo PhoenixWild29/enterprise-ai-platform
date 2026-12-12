@@ -304,12 +304,29 @@ class AgentDeps:
     question_scope: str = field(default_factory=scope_mode)        # observe | enforce | off, or auto: the catalog decides
     scope_verifier: ModelScopeCheck | None = field(default_factory=scope_verifier_from_env)   # the checker QUESTION_SCOPE_MODEL names; runtime.build_agent_deps supplies the agents' own model
 
+    # True when the mode came from `auto`. Then `question_scope` holds what auto makes of the whole catalog, for
+    # the start-up line and /v1/config, and each request is decided again from the tables its caller may read
+    # (`scope_mode_for`). Leave it alone: it is worked out below.
+    scope_auto: bool | None = None
+
     def __post_init__(self) -> None:
-        # Resolved once, here, against this catalog. A copy made with dataclasses.replace keeps the resolved
-        # mode: pass question_scope="auto" with a new catalog to have it decided again.
+        whole = resolve_scope_mode("auto", self.catalog)
+        if self.question_scope == "auto":
+            auto = True
+        elif self.scope_auto and self.question_scope == whole:
+            auto = True      # a copy made with dataclasses.replace of a service whose mode came from auto
+        else:
+            auto = False     # a mode given by name, here or in a copy, is that mode for every caller
+        object.__setattr__(self, "scope_auto", auto)
         object.__setattr__(self, "question_scope", resolve_scope_mode(self.question_scope, self.catalog))
         if self.question_scope not in SCOPE_MODES:   # "Enforce" or "on" must not be read as off
             raise ValueError(f"question_scope must be one of auto, {', '.join(SCOPE_MODES)} (got {self.question_scope!r}).")
+
+    def scope_mode_for(self, visible: Catalog) -> str:
+        """The question-scope mode for one caller. `auto` is decided from the tables that caller may read.
+        Decided once from the whole catalog, whether one caller's queries were refused depended on whether
+        tables outside their role had descriptions (found by review, 2026-12-12)."""
+        return resolve_scope_mode("auto", visible) if self.scope_auto else self.question_scope
 
 
 # ---------------------------------------------------------------------------
@@ -472,10 +489,11 @@ def make_scope_gate(deps: AgentDeps) -> Callable[[AgentState], dict[str, Any]]:
     that answers something other than what was asked is still not an answer."""
     def scope_gate(state: AgentState) -> dict[str, Any]:
         check = lambda: check_scope(state["query"], state.get("generated_sql"), _ctx(state), deps.catalog, deps.scope_verifier)  # noqa: E731
-        if deps.question_scope == "enforce":
+        mode = deps.scope_mode_for(_visible_catalog(state, deps))
+        if mode == "enforce":
             return _run_gate(state, GATE_QUESTION_SCOPE, check)
         # Observing: note what the gate would have refused and let the query through. Off: do nothing.
-        return {"audit_telemetry": observe_scope(check)} if deps.question_scope == "observe" else {}
+        return {"audit_telemetry": observe_scope(check)} if mode == "observe" else {}
 
     return scope_gate
 

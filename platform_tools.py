@@ -234,12 +234,13 @@ class PlatformTools:
                 return f"{REFUSED} [authorization]: " + " ".join(authz.reasons)
             # The agent writes its own queries, but the question is the caller's and does not change.
             check = lambda: check_scope(ledger.query, sql, ledger.ctx, catalog, self._deps.scope_verifier)  # noqa: E731
-            if self._deps.question_scope == "enforce":
+            mode = self._deps.scope_mode_for(visible)
+            if mode == "enforce":
                 scope = check()
                 ledger.record_gate(scope)
                 if not scope.passed:
                     return f"{REFUSED} [{GATE_QUESTION_SCOPE}]: " + " ".join(scope.reasons)
-            elif self._deps.question_scope == "observe":
+            elif mode == "observe":
                 ledger.audit.extend(observe_scope(check))
             secured = apply_row_level_security(sql, ledger.ctx, catalog)
         except SQLSecurityError as err:
