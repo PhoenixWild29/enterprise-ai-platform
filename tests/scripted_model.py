@@ -19,7 +19,8 @@ class ScriptedModel(Model):
         yield {}
 
     async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
-        self.calls.append({"system": system_prompt, "messages": messages, "tools": [t["name"] for t in (tool_specs or [])]})
+        self.calls.append({"system": system_prompt, "messages": messages, "tools": [t["name"] for t in (tool_specs or [])],
+                           "tool_specs": tool_specs or []})   # the specs in full: their descriptions are shown to the model too
         if not self.turns:
             raise RuntimeError("script exhausted")
         turn = self.turns.pop(0)
