@@ -56,6 +56,13 @@ question proves little; the claim that matters is what the system refuses, and t
   every planted mistake is graded wrong.
 - Never put a question or a reference query from the evaluation into a prompt.
 
+## What is simulated
+
+Nothing here has run against real Snowflake, Entra, Bedrock or AgentCore, and the owner has no access to them
+for now. Tests use a local warehouse, a development identity provider and scripted models. Say "scripted model"
+or "local warehouse" wherever a result rests on one. A scripted model shows that the platform acts correctly on
+a given reply; it never shows that a real model gives that reply.
+
 ## Mechanics that have bitten
 
 - Capture the exit code of a test run (`rc=$?`) before piping its output; a pipe to `tail` hides a failure.

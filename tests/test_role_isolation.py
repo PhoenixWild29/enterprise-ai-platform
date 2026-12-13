@@ -7,8 +7,13 @@ checks the class instead of the instances: it rewrites everything outside a call
 added to) and asserts that every surface the caller can reach returns exactly what it returned before.
 
 A new surface that shows a caller something belongs in `_everything_the_caller_sees`.
+
+Memory is separated by person and role, not by data domain, so it has its own property at the end of the file.
+The mail tool reads the caller's own mailbox with the caller's own token and has no shared data to hide.
 """
 
+import json
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -19,6 +24,8 @@ from llm_agents import LLMSQLGenerator, select_schema_context
 from local_warehouse import LocalWarehouse
 from platform_tools import PlatformTools, RunLedger
 from question_scope import question_scope_gate
+from scripted_model import ScriptedModel
+from strands_agent import run_strands_query
 from retrieval import BM25Index, HashingEmbedder, HybridRetriever, VectorIndex, VectorRetriever
 from auth import SNOWFLAKE_ROLE_DOMAINS as ROLE_DOMAINS
 from schemas import Catalog, DataDomain, Passage, Route, TableSpec
@@ -93,6 +100,22 @@ def _passages(allowed: frozenset[DataDomain], how: str) -> list[Passage]:
     return theirs[::2] + mine + theirs[1::2]
 
 
+class _QuotingModel(ScriptedModel):
+    """A scripted model whose last step cites the first row it was shown, as a real one would."""
+
+    async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+        if self.turns and callable(self.turns[0]):
+            self.turns[0] = self.turns[0](json.dumps(messages, default=str))
+        async for event in super().stream(messages, tool_specs, system_prompt, **kwargs):
+            yield event
+
+
+def _cite_first_row(shown: str) -> dict[str, Any]:
+    row = __import__("re").search(r'<passage id=\\"row-1\\">(.{12,40}?)[,}<]', shown)
+    quote = json.loads(f'"{row.group(1)}"') if row else "nothing was returned"
+    return {"tool": ("EvidenceAnswer", {"evidence": [{"passage_id": "row-1", "quote": quote}]})}
+
+
 def _audit(outcome: dict[str, Any]) -> list[tuple[str, str, str]]:
     return [(e.node, str(getattr(e.status, "value", e.status)), e.message) for e in outcome.get("audit_telemetry") or []]
 
@@ -102,8 +125,10 @@ def _everything_the_caller_sees(persona: str, catalog: Catalog, corpus: list[Pas
     allowed = ctx.allowed_domains
     seen: dict[str, Any] = {}
     readable = {fqn for fqn, spec in REAL.tables.items() if spec.domain in allowed}
-    own = [c.reference_sql for c in qe.CASES if c.expect == "rows"
-           and {t.upper() for t in __import__("re").findall(r"(?:FROM|JOIN) ([A-Z_.0-9]+)", c.reference_sql)} <= readable][:6]
+    mine = [c for c in qe.CASES if c.expect == "rows"
+            and {t.upper() for t in __import__("re").findall(r"(?:FROM|JOIN) ([A-Z_.0-9]+)", c.reference_sql)} <= readable][:6]
+    own = [c.reference_sql for c in mine]
+    asked = {c.reference_sql: c.question for c in mine}
     assert len(own) >= 3
     hidden_table = next(fqn for fqn, spec in REAL.tables.items() if spec.domain not in allowed)
     probes = own + [f"SELECT COUNT(*) AS n FROM {hidden_table} AS x LIMIT 1", "SELECT COUNT(*) AS n FROM NO.SUCH_TABLE AS x LIMIT 1"]
@@ -140,6 +165,45 @@ def _everything_the_caller_sees(persona: str, catalog: Catalog, corpus: list[Pas
             ledger = RunLedger(query=question, ctx=ctx, trace_id="t")
             seen["run_sql", question, sql] = PlatformTools(deps, ledger).run_sql(sql)
             seen["run_sql audit", question, sql] = [(e.node, str(getattr(e.status, "value", e.status)), e.message) for e in ledger.audit]
+
+    # The tools as the MCP server calls them: the search text is the whole request, and a query arrives with
+    # no question to compare it with, so the question-scope gate is off.
+    for sql in probes:
+        deps = AgentDeps(catalog=catalog, executor=warehouse, retriever=retrievers["hybrid"])
+        ledger = RunLedger(query=sql, ctx=ctx, trace_id="t")
+        seen["mcp run_sql", sql] = PlatformTools(replace(deps, question_scope="off"), ledger).run_sql(sql)
+    for question in QUESTIONS:
+        tools = PlatformTools(AgentDeps(catalog=catalog, executor=warehouse), RunLedger(query=question, ctx=ctx, trace_id="t"))
+        seen["mcp find_tables", question] = tools.find_tables(question)
+
+    # The anomaly scan reads only what the caller's own queries fetched. A reading-level query, then the scan.
+    readings = next((fqn for fqn, spec in REAL.tables.items() if spec.domain in allowed and "VALUE" in spec.columns), None)
+    if readings:
+        fetch = (f"SELECT t.equipment_id, t.sensor_id, t.reading_ts, t.value, t.quality_flag FROM {readings} AS t "
+                 "WHERE t.reading_ts >= DATEADD(day, -3, CURRENT_TIMESTAMP()) ORDER BY t.reading_ts DESC LIMIT 200")
+        tools = PlatformTools(AgentDeps(catalog=catalog, executor=warehouse, question_scope="off"), RunLedger(query="scan", ctx=ctx, trace_id="t"))
+        seen["anomaly fetch"] = tools.run_sql(fetch)[:4000]
+        seen["anomaly scan"] = tools.flag_anomalies()
+
+    # A whole agent run on the Strands runtime with a scripted model: every tool result the model is shown
+    # (which is all it can pass on) and everything released at the end.
+    for sql in probes[:3] + probes[-2:]:
+        script = [
+            {"tool": ("find_tables", {"question": "readings spend work orders by site"})},
+            {"tool": ("run_sql", {"sql": sql})},
+            {"tool": ("search_manuals", {"query": DOCUMENT_QUESTION})},
+            {"tool": ("flag_anomalies", {})},
+            _cite_first_row,
+            {"text": "done"},
+        ]
+        model = _QuotingModel(script)
+        deps = AgentDeps(catalog=catalog, executor=warehouse, retriever=retrievers["hybrid"], question_scope="auto")
+        outcome = run_strands_query(asked.get(sql, QUESTIONS[0]), ctx, deps, model)   # its own question, so the query is in scope
+        shown = json.dumps([m for call in model.calls[-1:] for m in call["messages"]], default=str, sort_keys=True)
+        shown = __import__("re").sub(r"tu-\d+-\d+", "tu", shown)
+        seen["strands shown", sql] = shown
+        seen["strands", sql] = (str(outcome.get("gate_status")), outcome.get("refusal_reason"), outcome.get("final_response"),
+                                 repr(outcome.get("citations")), outcome.get("generated_sql"), _audit(outcome))
 
     # A request answered from documents, through the graph, with each retriever and with the default one.
     for name, retriever in {**retrievers, "keyword": None}.items():
@@ -181,4 +245,38 @@ def test_the_observations_are_not_all_refusals():
     released = [key for key, value in seen.items() if key[0] == "search_manuals" and not str(value).startswith("REFUSED")]
     answered = [key for key, value in seen.items() if key[0] in ("graph", "documents") and "PASSED" in str(value[0])]
     enforced = [key for key, value in seen.items() if key[0] == "graph" and "question_scope" in str(value[1])]
-    assert released and answered and enforced, (len(released), len(answered), len(enforced))
+    agent = [key for key, value in seen.items() if key[0] == "strands" and "PASSED" in value[0] and value[3] != "[]"]
+    scanned = "passage" in str(seen.get("anomaly scan"))
+    assert released and answered and enforced and agent and scanned, (len(released), len(answered), len(enforced), len(agent), scanned)
+
+
+def test_what_a_caller_recalls_does_not_depend_on_anyone_elses_memory():
+    """The same property for memory, where the boundary is the person and the role: what one caller recalls is
+    unchanged by anything other people, other roles or other sessions wrote. Organisation-wide entries are
+    shared on purpose and are left out of "anyone else"."""
+    from memory import MemoryScope, MemoryService
+
+    dana, fay = qe.context_for("dana"), qe.context_for("fay")
+    assert dana.principal != fay.principal and dana.snowflake_role != fay.snowflake_role
+
+    def recalled(others: int) -> list[tuple[str, str, str]]:
+        service = MemoryService()
+        service.remember(dana, "I prefer answers by site.", MemoryScope.USER)
+        service.remember(dana, "Working on the Ridgeback outage.", MemoryScope.SESSION, session_id="s1")
+        for i in range(others):
+            service.remember(fay, f"Fay private note {i} about ledger 0{i}.", MemoryScope.USER) if i < 15 else None
+            service.remember(fay, f"Fay session note {i}.", MemoryScope.SESSION, session_id="s1") if i < 15 else None
+            service.remember(dana, f"Another session of mine {i}.", MemoryScope.SESSION, session_id="other") if i < 5 else None
+        try:
+            service.remember(fay, "Finance analysts close the month on day 3.", MemoryScope.PERSONA) if others else None
+        except Exception:  # noqa: BLE001 - a proposal the policy turns away changes nothing either
+            pass
+        return [(r.scope.value, r.owner, r.text) for r in service.recall(dana, session_id="s1", limit=50)]
+
+    alone = recalled(0)
+    assert len(alone) == 2
+    assert recalled(3) == alone and recalled(15) == alone
+    # And it can fail: an entry of the caller's own is noticed.
+    service = MemoryService()
+    service.remember(dana, "I prefer answers by site.", MemoryScope.USER)
+    assert [(r.scope.value, r.owner, r.text) for r in service.recall(dana, session_id="s1")] != alone
