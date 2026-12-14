@@ -63,6 +63,11 @@ for now. Tests use a local warehouse, a development identity provider and script
 or "local warehouse" wherever a result rests on one. A scripted model shows that the platform acts correctly on
 a given reply; it never shows that a real model gives that reply.
 
+`tests/test_adapter_contracts.py` holds the Entra and Snowflake adapters to the author's reading of what those services document, using
+the real client libraries where one exists (PyJWT's key-set client, MSAL) over a strict stand-in. Bedrock has the
+same in `tests/test_bedrock_models.py` through botocore's `Stubber`. When you change what an adapter sends, change
+the stand-in only if the service's documentation says so, and cite it. These tests are still simulated.
+
 ## Mechanics that have bitten
 
 - Capture the exit code of a test run (`rc=$?`) before piping its output; a pipe to `tail` hides a failure.

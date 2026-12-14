@@ -176,13 +176,20 @@ class EmptyReply(RuntimeError):
     """The provider answered with no text."""
 
 
+class Truncated(RuntimeError):
+    """The reply stopped at the output limit. Half a reply is not a reply: a query cut off after its time bound
+    is still a valid query with its last conditions missing, and it would pass every gate. So a cut-off reply
+    is raised, the agents treat it like any model failure, and the request is refused."""
+
+
 class Declined(RuntimeError):
     """The model answered, and its answer was a refusal to reply. This is the model's decision, not an
     outage: it is counted apart from errors and never retried.
 
-    Only the Anthropic completion route raises it, from the reply's stop reason. The Bedrock and
-    OpenAI-compatible routes and the Strands runtime have no equivalent yet: there, a reply with no
-    text is still an error whatever the reason."""
+    The Anthropic route raises it on stop_reason=refusal, the Bedrock route when a guardrail or content filter
+    replaced the reply, the OpenAI-compatible route on finish_reason=content_filter. On Bedrock that is the
+    platform's filter and not the model, but it is handled the same way: asking again changes nothing. The
+    Strands runtime has no equivalent."""
 
 
 def _retryable(err: Exception) -> bool:
@@ -227,6 +234,7 @@ class MeteredCompletion:
     errors: int = 0
     empty_replies: int = 0
     declined: int = 0
+    truncated: int = 0
     cache_write_failed: bool = False
 
     def _path(self, prompt: str) -> Path | None:
@@ -262,6 +270,11 @@ class MeteredCompletion:
                 break
             except Declined:
                 self.declined += 1
+                raise
+            except Truncated:
+                # Not retried: the same prompt stops at the same limit, at the same price. Not counted as a
+                # provider error either: the model answered and its answer is unusable, which is its failure.
+                self.truncated += 1
                 raise
             except Exception as err:  # noqa: BLE001 - any provider error is counted, retried if that could help, then surfaced
                 last = err
@@ -306,6 +319,8 @@ def _anthropic_completion(spec: ModelSpec) -> Completion:
     def complete(prompt: str) -> str:
         message = client.messages.create(model=spec.model_id, max_tokens=MAX_OUTPUT_TOKENS, messages=[{"role": "user", "content": prompt}])
         text = "".join(block.text for block in message.content if block.type == "text")
+        if str(getattr(message, "stop_reason", None)) == "max_tokens":
+            raise Truncated(f"{spec.model_id} stopped at the output limit of {MAX_OUTPUT_TOKENS} tokens")
         if not text.strip():
             reason = str(getattr(message, "stop_reason", None))
             if reason == "refusal":
@@ -369,6 +384,11 @@ def openai_compatible_completion(model_id: str, base_url: str, api_key: str | No
         choices = response.json().get("choices") or []
         if not choices:
             raise RuntimeError("The model returned no choices.")
+        finished = str(choices[0].get("finish_reason") or "")
+        if finished == "length":
+            raise Truncated(f"{model_id} stopped at the output limit (finish_reason=length)")
+        if finished == "content_filter":
+            raise Declined(f"{model_id} did not answer (finish_reason=content_filter)")
         return choices[0].get("message", {}).get("content") or ""
 
     return complete

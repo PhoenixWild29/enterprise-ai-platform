@@ -219,9 +219,25 @@ def bedrock_completion(
             inferenceConfig={"maxTokens": max_output_tokens, "temperature": 0},
         )
         usage = response.get("usage", {})
-        meter.record(role, model_id, int(usage.get("inputTokens", 0)), int(usage.get("outputTokens", 0)))
+        meter.record(role, model_id, int(usage.get("inputTokens", 0)), int(usage.get("outputTokens", 0)))   # spent, whatever came back
         blocks = response.get("output", {}).get("message", {}).get("content", [])
-        return "".join(block.get("text", "") for block in blocks)
+        text = "".join(block.get("text", "") for block in blocks)
+        # Converse reports why the model stopped. Two of the reasons mean the text is not the model's answer
+        # (a guardrail or a content filter replaced or blocked it) and one means it is only part of one.
+        from model_providers import Declined, EmptyReply, Truncated
+
+        stopped = str(response.get("stopReason", ""))
+        if stopped in ("guardrail_intervened", "content_filtered"):
+            raise Declined(f"{model_id} did not answer (stopReason={stopped})")
+        if stopped in ("max_tokens", "model_context_window_exceeded"):
+            raise Truncated(f"{model_id} stopped early (stopReason={stopped}, output limit {max_output_tokens} tokens)")
+        if stopped not in ("end_turn", "stop_sequence"):
+            # Anything else Converse can report (a malformed reply, a tool call nobody offered, a reason added
+            # later) is not a finished answer. Only the two ordinary endings are let through.
+            raise EmptyReply(f"{model_id} did not finish an answer (stopReason={stopped or 'none'})")
+        if not text.strip():
+            raise EmptyReply(f"{model_id} returned no text (stopReason={stopped or 'none'})")
+        return text
 
     return complete
 
