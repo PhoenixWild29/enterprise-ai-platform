@@ -112,6 +112,11 @@ def _stopped(reason, text="partial or replaced text"):
     ("guardrail_intervened", Declined),     # the text is the guardrail's message, not the model's answer
     ("content_filtered", Declined),
     ("max_tokens", Truncated),              # half a query can be a valid query with conditions missing
+    ("model_context_window_exceeded", Truncated),
+    ("malformed_model_output", EmptyReply),
+    ("malformed_tool_use", EmptyReply),
+    ("tool_use", EmptyReply),               # no tools are offered, so this is not an answer either
+    ("a_reason_added_next_year", EmptyReply),
 ])
 def test_a_reply_that_is_not_the_models_whole_answer_is_never_returned_as_one(reason, raised):
     client, meter = _client(), UsageMeter({})
@@ -150,10 +155,12 @@ def test_text_is_taken_from_text_blocks_only_and_ordinary_stops_pass():
 @pytest.mark.parametrize("code, status", [
     ("ThrottlingException", 429), ("AccessDeniedException", 403), ("ValidationException", 400),
     ("ModelNotReadyException", 429), ("ModelTimeoutException", 408), ("ServiceUnavailableException", 503),
-    ("ResourceNotFoundException", 404),
+    ("ResourceNotFoundException", 404), ("ModelErrorException", 424), ("InternalServerException", 500),
 ])
 def test_a_service_error_becomes_a_refusal_that_tells_the_caller_nothing_about_aws(code, status):
-    """Each error Converse documents, through the whole graph: the caller is refused and sees no AWS detail."""
+    """Each error Converse documents, through the whole graph: the caller is refused and sees no AWS detail.
+    Run twice: once with every agent on Bedrock (the router fails first), once with a scripted router so the
+    failure lands in the SQL writer."""
     from graph import build_graph, run_query
     from llm_agents import build_llm_deps
     from quality_eval import context_for
@@ -167,19 +174,23 @@ def test_a_service_error_becomes_a_refusal_that_tells_the_caller_nothing_about_a
         complete = bedrock_completion(MODEL, client=client, meter=UsageMeter({}))
         with pytest.raises(ClientError):
             complete("q")                                   # the adapter itself does not swallow it
-        outcome = run_query("Show the 10 most recent readings from well pad 001 in the last 7 days.", context_for("dana"),
-                            build_graph(build_llm_deps(complete)))
-    released = " ".join(str(outcome.get(key)) for key in ("final_response", "refusal_reason", "citations"))
-    assert outcome["gate_status"].value == "REFUSED"
-    assert "123456789012" not in released and "arn:aws" not in released and code not in released
+        question = "Show the 10 most recent readings from well pad 001 in the last 7 days."
+        outcomes = [run_query(question, context_for("dana"), build_graph(build_llm_deps(complete))),
+                    run_query(question, context_for("dana"), build_graph(build_llm_deps(complete, router_complete=lambda _: 'sql')))]
+    for outcome in outcomes:
+        released = " ".join(str(outcome.get(key)) for key in ("final_response", "refusal_reason", "citations"))
+        assert outcome["gate_status"].value == "REFUSED"
+        assert "123456789012" not in released and "arn:aws" not in released and code not in released
+    assert outcomes[0]["route"] is Route.REFUSE and outcomes[1]["route"] is Route.TEXT_TO_SQL   # the second fails in the SQL writer
 
 
-def test_the_request_is_exactly_what_the_service_model_allows():
-    """Stubber rejects a parameter the Converse model does not define, so a typo here fails in CI and not in AWS."""
+def test_the_adapters_own_request_is_validated_against_the_service_model():
+    """botocore validates every request against the Converse model before sending, so a misspelt field in the
+    adapter fails here and not in AWS. Shown by letting the adapter send a value of the wrong type."""
     from botocore.exceptions import ParamValidationError
 
     client = _client()
     with Stubber(client) as stub:
         stub.add_response("converse", _reply("unused"))        # queued, never reached: validation fails first
         with pytest.raises(ParamValidationError):
-            client.converse(modelId=MODEL, messages=[{"role": "user", "content": [{"text": "q"}]}], inferenceConfig={"max_tokens": 5})
+            bedrock_completion(MODEL, client=client, meter=UsageMeter({}), max_output_tokens="many")("q")

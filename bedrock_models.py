@@ -229,8 +229,12 @@ def bedrock_completion(
         stopped = str(response.get("stopReason", ""))
         if stopped in ("guardrail_intervened", "content_filtered"):
             raise Declined(f"{model_id} did not answer (stopReason={stopped})")
-        if stopped == "max_tokens":
-            raise Truncated(f"{model_id} stopped at the output limit of {max_output_tokens} tokens")
+        if stopped in ("max_tokens", "model_context_window_exceeded"):
+            raise Truncated(f"{model_id} stopped early (stopReason={stopped}, output limit {max_output_tokens} tokens)")
+        if stopped not in ("end_turn", "stop_sequence"):
+            # Anything else Converse can report (a malformed reply, a tool call nobody offered, a reason added
+            # later) is not a finished answer. Only the two ordinary endings are let through.
+            raise EmptyReply(f"{model_id} did not finish an answer (stopReason={stopped or 'none'})")
         if not text.strip():
             raise EmptyReply(f"{model_id} returned no text (stopReason={stopped or 'none'})")
         return text

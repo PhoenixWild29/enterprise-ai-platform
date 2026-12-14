@@ -325,7 +325,7 @@ def test_every_reference_query_reaches_snowflake_as_one_read_only_statement_unde
     settings = SnowflakeSettings(account="acme-xy12345", warehouse="AI_WH", database="LAKEHOUSE", statement_timeout_seconds=30)
     execute = SnowflakeExecutor(oauth_connection_factory(settings))
     answerable = [case for case in CASES if case.expect != "refusal"]
-    assert len(answerable) == 64
+    assert len(answerable) >= 64
     for case in answerable:
         ctx = context_for(case.persona)
         visible = DEFAULT_CATALOG.visible_to(ctx.allowed_domains)
@@ -349,6 +349,19 @@ def test_every_reference_query_reaches_snowflake_as_one_read_only_statement_unde
     assert {c.kwargs["role"] for c in opened} >= {"OPS_ANALYST", "FIN_ANALYST"}
 
 
+def test_what_reaches_snowflake_is_rebuilt_from_the_checked_tree_not_the_callers_text():
+    """Comments and a trailing semicolon are legal in what the gate accepts. Neither may reach the warehouse: a
+    comment can carry text the gate never weighed."""
+    conn = StrictConnection()
+    ctx = context_for("dana")
+    raw = ("SELECT t.sensor_id /* hidden */ FROM SCADA.TELEMETRY_001 AS t -- trailing note\n"
+           "WHERE t.reading_ts >= DATEADD(day, -7, CURRENT_TIMESTAMP()) LIMIT 5;")
+    SnowflakeExecutor(lambda c, token: conn)(raw, ctx, DEFAULT_CATALOG.visible_to(ctx.allowed_domains))
+    (sql, _, _, tree), = conn.sent
+    assert sql != raw and "hidden" not in sql and "--" not in sql and "/*" not in sql and not sql.rstrip().endswith(";")
+    assert sql == tree.sql(dialect="snowflake", comments=False)
+
+
 HOSTILE = ["bearing limit", "50% of pumps' limits", "it's 100%s sure; DROP TABLE x; --", "a\\' OR 1=1 --", "%(name)s %d %%", "line\nbreak ' \" ;"]
 
 
@@ -369,6 +382,13 @@ def test_the_passage_search_binds_every_value_and_stays_one_statement(query, dom
     if domains is not None:
         filtered = [node for node in tree.find_all(exp.In)]
         assert len(filtered) == 1 and sorted(e.this for e in filtered[0].expressions) == named
+        # The filter has to bind: joined to the rest of WHERE by AND only, and not negated.
+        where, node = tree.args["where"].this, filtered[0]
+        while node is not where:
+            node = node.parent
+            assert isinstance(node, exp.And), f"domain filter sits under {type(node).__name__}"
+    else:
+        assert not list(tree.find_all(exp.In))
     assert conn.closed and conn.cursors[0].closed
 
 

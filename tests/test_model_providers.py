@@ -533,3 +533,44 @@ def test_the_evaluation_grades_a_declined_prompt_as_no_query_written():
     if report is not None:
         answered = next(c for c in report if c.name == "The model answered every case")
         assert "declining to reply" in answered.detail      # the audit must not read as if nothing unusual happened
+
+
+def test_a_cut_off_or_filtered_reply_is_raised_once_and_never_retried(monkeypatch):
+    """Three routes, one rule: a reply that stopped at the output limit is not an answer, and asking again for the
+    same thing at the same price is not a fix. Simulated: a fake `anthropic` module and a mock HTTP transport."""
+    import sys
+    import types
+
+    class _Messages:
+        def __init__(self, reason):
+            self.reason, self.calls = reason, 0
+
+        def create(self, **_):
+            self.calls += 1
+            return types.SimpleNamespace(content=[types.SimpleNamespace(type="text", text="SELECT a FROM t WHERE")], stop_reason=self.reason)
+
+    for reason, raised in (("max_tokens", mp.Truncated), ("end_turn", None)):
+        messages = _Messages(reason)
+        fake = types.ModuleType("anthropic")
+        fake.Anthropic = lambda messages=messages: types.SimpleNamespace(messages=messages)
+        monkeypatch.setitem(sys.modules, "anthropic", fake)
+        complete = mp._anthropic_completion(ModelSpec.parse("anthropic:claude-x"))
+        if raised is None:
+            assert complete("q") == "SELECT a FROM t WHERE"
+            continue
+        slept = []
+        metered = mp.MeteredCompletion(complete, name="m", retries=3, sleep=slept.append)
+        with pytest.raises(raised):
+            metered("q")
+        assert messages.calls == 1 and slept == [] and metered.truncated == 1 and metered.errors == 0
+
+    def handler(request):
+        reason = json.loads(request.content)["messages"][0]["content"]
+        return httpx.Response(200, json={"choices": [{"finish_reason": reason, "message": {"role": "assistant", "content": "SELECT a FROM"}}]})
+
+    complete = mp.openai_compatible_completion("m", "http://gateway.test/v1", None, client=httpx.Client(transport=httpx.MockTransport(handler)))
+    assert complete("stop") == "SELECT a FROM"
+    with pytest.raises(mp.Truncated):
+        complete("length")
+    with pytest.raises(mp.Declined):
+        complete("content_filter")
