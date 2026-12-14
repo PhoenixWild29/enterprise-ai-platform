@@ -219,9 +219,21 @@ def bedrock_completion(
             inferenceConfig={"maxTokens": max_output_tokens, "temperature": 0},
         )
         usage = response.get("usage", {})
-        meter.record(role, model_id, int(usage.get("inputTokens", 0)), int(usage.get("outputTokens", 0)))
+        meter.record(role, model_id, int(usage.get("inputTokens", 0)), int(usage.get("outputTokens", 0)))   # spent, whatever came back
         blocks = response.get("output", {}).get("message", {}).get("content", [])
-        return "".join(block.get("text", "") for block in blocks)
+        text = "".join(block.get("text", "") for block in blocks)
+        # Converse reports why the model stopped. Two of the reasons mean the text is not the model's answer
+        # (a guardrail or a content filter replaced or blocked it) and one means it is only part of one.
+        from model_providers import Declined, EmptyReply, Truncated
+
+        stopped = str(response.get("stopReason", ""))
+        if stopped in ("guardrail_intervened", "content_filtered"):
+            raise Declined(f"{model_id} did not answer (stopReason={stopped})")
+        if stopped == "max_tokens":
+            raise Truncated(f"{model_id} stopped at the output limit of {max_output_tokens} tokens")
+        if not text.strip():
+            raise EmptyReply(f"{model_id} returned no text (stopReason={stopped or 'none'})")
+        return text
 
     return complete
 

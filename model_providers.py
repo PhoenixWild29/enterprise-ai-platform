@@ -176,6 +176,12 @@ class EmptyReply(RuntimeError):
     """The provider answered with no text."""
 
 
+class Truncated(RuntimeError):
+    """The reply stopped at the output limit. Half a reply is not a reply: a query cut off after its time bound
+    is still a valid query with its last conditions missing, and it would pass every gate. So a cut-off reply
+    is raised, the agents treat it like any model failure, and the request is refused."""
+
+
 class Declined(RuntimeError):
     """The model answered, and its answer was a refusal to reply. This is the model's decision, not an
     outage: it is counted apart from errors and never retried.
@@ -306,6 +312,8 @@ def _anthropic_completion(spec: ModelSpec) -> Completion:
     def complete(prompt: str) -> str:
         message = client.messages.create(model=spec.model_id, max_tokens=MAX_OUTPUT_TOKENS, messages=[{"role": "user", "content": prompt}])
         text = "".join(block.text for block in message.content if block.type == "text")
+        if str(getattr(message, "stop_reason", None)) == "max_tokens":
+            raise Truncated(f"{spec.model_id} stopped at the output limit of {MAX_OUTPUT_TOKENS} tokens")
         if not text.strip():
             reason = str(getattr(message, "stop_reason", None))
             if reason == "refusal":
