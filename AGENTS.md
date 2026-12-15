@@ -69,6 +69,10 @@ same domain read the same rows. `auth.authenticate_user` refuses a partner ident
 entry point must not set it without applying a partner's grant and allowances itself. A change to a tool's name, parameters or description
 fails its contract test on purpose; move `TOOL_CONTRACT_VERSION` with the fingerprint.
 
+`clients/assistant-ts` pins the MCP tools' definitions in `tool-baseline.json`. If you change a tool's name, description or
+parameters, its tests fail until the baseline is re-pinned (`npm run pin`) and `TOOL_CONTRACT_VERSION` moves. Re-pinning is the
+statement that a person read the new descriptions.
+
 A tool goes on Lambda (`lambda_tools.py`) only if its whole input is its arguments: the gateway does not pass the caller's
 token to a Lambda target. Anything that reads governed data belongs on the MCP server. The Terraform is validated in CI and
 has never been applied; do not describe it as deployed.
