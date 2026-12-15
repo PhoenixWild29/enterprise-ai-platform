@@ -47,10 +47,11 @@ resource "aws_cloudwatch_log_group" "tools" {
   count             = var.enable_gateway_tools ? 1 : 0
   name              = "/aws/lambda/${local.tools_name}"
   retention_in_days = 30
-  kms_key_id        = var.kms_key_arn
+  kms_key_id        = var.logs_kms_key_arn
 }
 
-# The function may write its own logs and nothing else: no network, no data, no model.
+# The function's role may write its own logs and nothing else: no AWS data or model API. (A function outside a
+# VPC can still open outbound connections; the code opens none, and tests/test_lambda_tools.py holds that.)
 data "aws_iam_policy_document" "tools_execution" {
   count = var.enable_gateway_tools ? 1 : 0
 
@@ -110,6 +111,12 @@ data "aws_iam_policy_document" "gateway_assume" {
       variable = "aws:SourceAccount"
       values   = [local.account_id]
     }
+
+    condition {
+      test     = "ArnLike"
+      variable = "aws:SourceArn"
+      values   = ["arn:aws:bedrock-agentcore:${var.region}:${local.account_id}:*"]
+    }
   }
 }
 
@@ -135,7 +142,9 @@ resource "aws_iam_role_policy" "gateway" {
   policy = data.aws_iam_policy_document.gateway[0].json
 }
 
-# Callers reach the gateway with the same Entra tokens as the rest of the platform.
+# The gateway accepts Entra tokens for the API's audience. Unlike the API it does not check the client allow-list
+# or the scope: allowed_clients is left out for the reason given in main.tf. That is acceptable only because the
+# tools behind it read nothing; do not put a tool that reads governed data behind this gateway.
 resource "aws_bedrockagentcore_gateway" "tools" {
   count           = var.enable_gateway_tools ? 1 : 0
   name            = local.tools_name

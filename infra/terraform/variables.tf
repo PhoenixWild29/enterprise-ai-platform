@@ -223,3 +223,15 @@ variable "tools_reserved_concurrency" {
   default     = 10
   description = "Most copies of the tools function that may run at once. A ceiling on what a flood of calls can cost."
 }
+
+variable "service_secret_arns" {
+  type        = map(string)
+  default     = {}
+  description = "Secrets Manager ARNs given to both services as environment variables, by variable name. ENTRA_CLIENT_SECRET is required for the services to start; CHECKPOINT_DSN when the API uses postgres."
+}
+
+variable "logs_kms_key_arn" {
+  type        = string
+  default     = null
+  description = "KMS key for the CloudWatch log groups. Its key policy must allow the CloudWatch Logs service; the image repository's key usually does not."
+}

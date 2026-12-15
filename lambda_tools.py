@@ -1,8 +1,10 @@
 """lambda_tools.py - Tools that need no caller identity, as an AWS Lambda function behind AgentCore Gateway.
 
 A gateway calls a Lambda target with its own IAM role. The tool's arguments arrive as the event, and the tool's
-name arrives in the client context as `<target name>___<tool name>`. The caller's token does not arrive. A tool
-here therefore cannot run as the caller, and so cannot be trusted with anything the caller's role decides.
+name arrives in the client context as `<target name>___<tool name>`. The caller's token is not part of that.
+(The gateway API has settings for passing chosen request headers to a target; none is configured in
+infra/terraform/lambda.tf, and whether they apply to Lambda targets has not been checked.) A tool here therefore
+does not run as the caller, and so must not be trusted with anything the caller's role decides.
 
 That is the rule for what goes where:
   * governed data (find_tables, search_manuals, run_sql) stays on the MCP server (mcp_server.py), which checks
@@ -17,6 +19,7 @@ NOT RUN ON AWS. The event and context shapes follow the AgentCore Gateway develo
 targets"), read 2026-12-15. tests/test_lambda_tools.py calls the handler the way that page describes.
 """
 
+import json
 import math
 from typing import Any
 
@@ -25,6 +28,7 @@ from anomaly import MIN_READINGS, ROBUST_Z_THRESHOLD, robust_z_anomalies
 CONTRACT_VERSION = "2026-12-15"
 MAX_READINGS = 5000
 MAX_TEXT = 128
+MAX_MAGNITUDE = 1e15        # far beyond any sensor, and small enough that the arithmetic cannot overflow
 
 # What the gateway is told these tools are (infra/terraform/lambda.tf repeats it; a test holds the two together).
 TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -63,6 +67,17 @@ def _text(value: Any, name: str) -> str:
     return value
 
 
+def _number(value: Any, name: str, low: float, high: float) -> float:
+    """A real number in [low, high]. Not a bool, not NaN or infinity, not an integer too large to be a float."""
+    try:
+        ok = not isinstance(value, bool) and isinstance(value, int | float) and math.isfinite(value) and low <= value <= high
+    except OverflowError:
+        ok = False
+    if not ok:
+        raise BadRequest(f"'{name}' must be a number between {low:g} and {high:g}.")
+    return float(value)
+
+
 def score_readings(arguments: dict[str, Any]) -> dict[str, Any]:
     if set(arguments) - {"readings", "threshold"}:
         raise BadRequest("Only 'readings' and 'threshold' are accepted.")
@@ -71,21 +86,17 @@ def score_readings(arguments: dict[str, Any]) -> dict[str, Any]:
         raise BadRequest("'readings' must be a non-empty list.")
     if len(readings) > MAX_READINGS:
         raise BadRequest(f"At most {MAX_READINGS} readings per call.")
-    threshold = arguments.get("threshold", ROBUST_Z_THRESHOLD)
-    if isinstance(threshold, bool) or not isinstance(threshold, int | float) or not math.isfinite(threshold) or not 0 < threshold <= 100:
-        raise BadRequest("'threshold' must be a number above 0 and at most 100.")
+    threshold = _number(arguments.get("threshold", ROBUST_Z_THRESHOLD), "threshold", 0.1, 100)
     rows = []
     for reading in readings:
         if not isinstance(reading, dict) or set(reading) - {"sensor_id", "value", "reading_ts"}:
             raise BadRequest("Each reading is an object with 'sensor_id', 'value' and optionally 'reading_ts'.")
-        value = reading.get("value")
-        if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
-            raise BadRequest("'value' must be a finite number.")
-        row = {"SENSOR_ID": _text(reading.get("sensor_id"), "sensor_id"), "VALUE": float(value)}
+        row = {"SENSOR_ID": _text(reading.get("sensor_id"), "sensor_id"),
+               "VALUE": _number(reading.get("value"), "value", -MAX_MAGNITUDE, MAX_MAGNITUDE)}
         if reading.get("reading_ts") is not None:
             row["READING_TS"] = _text(reading["reading_ts"], "reading_ts")
         rows.append(row)
-    return robust_z_anomalies(rows, threshold=float(threshold))
+    return robust_z_anomalies(rows, threshold=threshold)
 
 
 def tool_contract(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -119,7 +130,9 @@ def handler(event: Any, context: Any) -> dict[str, Any]:
     if not isinstance(event, dict):
         return {"error": "The arguments must be an object."}
     try:
-        return TOOLS[name](event)
+        reply = TOOLS[name](event)
+        json.dumps(reply, allow_nan=False)      # a reply Lambda cannot turn into valid JSON is a failure, found here
+        return reply
     except BadRequest as err:
         return {"error": str(err)}
     except Exception:  # noqa: BLE001

@@ -200,6 +200,8 @@ resource "aws_bedrockagentcore_agent_runtime" "agent" {
       SERVICE_PRINCIPALS_JSON = var.service_principals_json
       AGENTCORE_MEMORY_ID     = aws_bedrockagentcore_memory.agent.id
     },
+    # Every entry point has to know who the partners are, or a partner's token gets the whole role here.
+    var.mcp_tenancy == "partners" ? { MCP_PARTNERS_FILE = var.mcp_partners_file } : {},
   )
 
   depends_on = [aws_iam_role_policy.agent]

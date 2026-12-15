@@ -9,13 +9,17 @@
 # Both services use the image built from the repository's Dockerfile, with a different command.
 #
 # One task each, enforced in variables.tf: the state above is in process memory. Scaling out needs that state
-# in a shared store first, which is why there is no autoscaling here.
+# in a shared store first, which is why there is no autoscaling here. For the same reason a deployment stops the
+# old task before starting the new one: every deployment is a short outage and empties that state.
 
 locals {
   services_name = replace(var.name, "_", "-")
   image         = "${aws_ecr_repository.agent.repository_url}:${var.image_tag}"
 
-  # Settings both services share. No secrets: task definitions are stored in plain text.
+  # Settings both services share. No secrets here: task definitions are stored in plain text. Secrets come from
+  # Secrets Manager through var.service_secret_arns and are injected by ECS when the task starts.
+  service_secrets = [for name, arn in var.service_secret_arns : { name = name, valueFrom = arn }]
+
   service_environment = merge(
     var.environment,
     {
@@ -43,6 +47,18 @@ resource "aws_ecs_cluster" "services" {
   count = var.enable_services ? 1 : 0
   name  = local.services_name
 
+  lifecycle {
+    precondition {
+      condition     = var.vpc_id != null && var.certificate_arn != null && var.mcp_public_url != null
+      error_message = "enable_services needs vpc_id, certificate_arn and mcp_public_url."
+    }
+
+    precondition {
+      condition     = contains(keys(var.service_secret_arns), "ENTRA_CLIENT_SECRET")
+      error_message = "service_secret_arns must include ENTRA_CLIENT_SECRET: neither service starts without it."
+    }
+  }
+
   setting {
     name  = "containerInsights"
     value = "enabled"
@@ -53,7 +69,7 @@ resource "aws_cloudwatch_log_group" "service" {
   for_each          = var.enable_services ? toset(["api", "mcp"]) : toset([])
   name              = "/ecs/${local.services_name}/${each.key}"
   retention_in_days = 30
-  kms_key_id        = var.kms_key_arn
+  kms_key_id        = var.logs_kms_key_arn
 }
 
 data "aws_iam_policy_document" "ecs_assume" {
@@ -98,12 +114,13 @@ data "aws_iam_policy_document" "ecs_execution" {
     resources = [for group in aws_cloudwatch_log_group.service : "${group.arn}:*"]
   }
 
+  # Only the secrets named for these services, nothing else in Secrets Manager.
   dynamic "statement" {
-    for_each = var.kms_key_arn == null ? [] : [var.kms_key_arn]
+    for_each = length(var.service_secret_arns) == 0 ? [] : [1]
     content {
-      sid       = "DecryptImage"
-      actions   = ["kms:Decrypt"]
-      resources = [statement.value]
+      sid       = "ServiceSecrets"
+      actions   = ["secretsmanager:GetSecretValue"]
+      resources = values(var.service_secret_arns)
     }
   }
 }
@@ -194,8 +211,10 @@ resource "aws_vpc_security_group_ingress_rule" "tasks_from_alb" {
   ip_protocol                  = "tcp"
 }
 
-# Outbound HTTPS only: Bedrock, Snowflake, ECR, CloudWatch and Entra. Narrow this to VPC endpoints and
-# Snowflake's addresses where the network allows it.
+# Outbound HTTPS only: Bedrock, Snowflake, ECR, CloudWatch, Secrets Manager and Entra. The subnets need a NAT
+# gateway or VPC endpoints for those AWS services, or the tasks cannot even pull their image; that is not created
+# here. Narrow this rule to the endpoints and Snowflake's addresses where the network allows it. An OTLP collector
+# on 4317 or 4318 is not reachable through this rule: use an HTTPS collector endpoint or add a rule for it.
 resource "aws_vpc_security_group_egress_rule" "tasks_https" {
   count             = var.enable_services ? 1 : 0
   security_group_id = aws_security_group.tasks[0].id
@@ -238,8 +257,8 @@ resource "aws_lb_target_group" "mcp" {
   target_type = "ip"
   vpc_id      = var.vpc_id
 
-  # The MCP endpoint has no unauthenticated page. A 401 to a request with no token shows the server is up
-  # and its token check is working.
+  # The MCP endpoint has no unauthenticated page. A 401 to a request with no token shows the server is up and
+  # refusing unauthenticated calls. It does not exercise token validation.
   health_check {
     path    = "/mcp"
     matcher = "401"
@@ -308,8 +327,10 @@ resource "aws_ecs_task_definition" "api" {
     readonlyRootFilesystem = true
     portMappings           = [{ containerPort = 8080, protocol = "tcp" }]
     mountPoints            = [{ sourceVolume = "state", containerPath = "/app/state" }]
+    secrets                = local.service_secrets
     environment = [for key, value in merge(local.service_environment, {
-      IDENTITY_PROVIDER       = "entra"
+      AGENT_BACKEND           = "llm"
+      MODEL_PROVIDER          = "bedrock"
       CHECKPOINT_BACKEND      = "sqlite"
       CHECKPOINT_SQLITE_PATH  = "/app/state/checkpoints.sqlite"
       TEAM_TOKEN_BUDGETS_JSON = var.team_token_budgets_json
@@ -348,6 +369,7 @@ resource "aws_ecs_task_definition" "mcp" {
     user                   = "10001"
     readonlyRootFilesystem = true
     portMappings           = [{ containerPort = 8000, protocol = "tcp" }]
+    secrets                = local.service_secrets
     environment = [for key, value in merge(local.service_environment, {
       MCP_HOST         = "0.0.0.0"
       MCP_PORT         = "8000"
@@ -374,7 +396,8 @@ resource "aws_ecs_service" "api" {
   desired_count   = var.api_desired_count
   launch_type     = "FARGATE"
 
-  # One task, and never two at once: a second task would start with empty holds and budgets of its own.
+  # One task, and never two at once: a second task would start with empty holds and budgets of its own. The
+  # price is an outage on every deployment, and the loss of whatever was in memory.
   deployment_minimum_healthy_percent = 0
   deployment_maximum_percent         = 100
 
