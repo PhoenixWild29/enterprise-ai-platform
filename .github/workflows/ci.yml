@@ -29,6 +29,19 @@ jobs:
       - run: python eval_harness.py --json eval_report.json
       - run: python control_eval.py
 
+  # Checks the Terraform against the providers' schemas. Needs no AWS account and no credentials: `validate`
+  # downloads the providers and checks every resource, argument and reference. It does not plan or apply, so it
+  # says nothing about IAM action names, quotas or whether an account would accept the configuration.
+  terraform:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+      - run: terraform -chdir=infra/terraform init -backend=false -input=false
+      - run: terraform -chdir=infra/terraform validate -no-color
+
   # Runs only when the repository has an ANTHROPIC_API_KEY secret and the
   # JUDGE_MODEL / AGENT_MODEL variables. Informational until its scores are baselined.
   llm-eval:

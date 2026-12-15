@@ -69,6 +69,10 @@ same domain read the same rows. `auth.authenticate_user` refuses a partner ident
 entry point must not set it without applying a partner's grant and allowances itself. A change to a tool's name, parameters or description
 fails its contract test on purpose; move `TOOL_CONTRACT_VERSION` with the fingerprint.
 
+A tool goes on Lambda (`lambda_tools.py`) only if its whole input is its arguments: the gateway does not pass the caller's
+token to a Lambda target. Anything that reads governed data belongs on the MCP server. The Terraform is validated in CI and
+has never been applied; do not describe it as deployed.
+
 `tests/test_adapter_contracts.py` holds the Entra and Snowflake adapters to the author's reading of what those services document, using
 the real client libraries where one exists (PyJWT's key-set client, MSAL) over a strict stand-in. Bedrock has the
 same in `tests/test_bedrock_models.py` through botocore's `Stubber`. When you change what an adapter sends, change
