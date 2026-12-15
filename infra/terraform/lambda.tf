@@ -183,15 +183,27 @@ resource "aws_bedrockagentcore_gateway_target" "tools" {
                 type        = "array"
                 description = "Up to 5000 readings, each with sensor_id, value and optionally reading_ts."
                 required    = true
-                items_json = jsonencode({
+
+                items {
                   type = "object"
-                  properties = {
-                    sensor_id  = { type = "string" }
-                    value      = { type = "number" }
-                    reading_ts = { type = "string" }
+
+                  property {
+                    name     = "sensor_id"
+                    type     = "string"
+                    required = true
                   }
-                  required = ["sensor_id", "value"]
-                })
+
+                  property {
+                    name     = "value"
+                    type     = "number"
+                    required = true
+                  }
+
+                  property {
+                    name = "reading_ts"
+                    type = "string"
+                  }
+                }
               }
 
               property {
