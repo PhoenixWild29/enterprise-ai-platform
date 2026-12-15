@@ -29,6 +29,26 @@ jobs:
       - run: python eval_harness.py --json eval_report.json
       - run: python control_eval.py
 
+  # The TypeScript client (Vercel AI SDK) against this repository's real MCP server, started by its tests on the
+  # local warehouse. The model is the SDK's scripted mock: no key, no network beyond localhost.
+  ts-client:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: clients/assistant-ts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r ../../requirements.txt "duckdb>=1.1"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
   # Checks the Terraform against the providers' schemas. Needs no AWS account and no credentials: `validate`
   # downloads the providers and checks every resource, argument and reference. It does not plan or apply, so it
   # says nothing about IAM action names, quotas or whether an account would accept the configuration.
