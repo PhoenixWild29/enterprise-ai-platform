@@ -63,6 +63,12 @@ for now. Tests use a local warehouse, a development identity provider and script
 or "local warehouse" wherever a result rests on one. A scripted model shows that the platform acts correctly on
 a given reply; it never shows that a real model gives that reply.
 
+`tests/test_tenancy.py` compares what one partner is sent with and without another partner's traffic. It covers tools,
+data domains and allowances on the MCP server, which is far narrower than the role-isolation test: partners granted the
+same domain read the same rows. `auth.authenticate_user` refuses a partner identity unless `partner_surface` is set; a new
+entry point must not set it without applying a partner's grant and allowances itself. A change to a tool's name, parameters or description
+fails its contract test on purpose; move `TOOL_CONTRACT_VERSION` with the fingerprint.
+
 `tests/test_adapter_contracts.py` holds the Entra and Snowflake adapters to the author's reading of what those services document, using
 the real client libraries where one exists (PyJWT's key-set client, MSAL) over a strict stand-in. Bedrock has the
 same in `tests/test_bedrock_models.py` through botocore's `Stubber`. When you change what an adapter sends, change

@@ -451,9 +451,13 @@ def get_identity_provider() -> IdentityProvider:
 ACTIVE_IDP: IdentityProvider = get_identity_provider()
 
 
-def authenticate_user(user_jwt: str, idp: IdentityProvider | None = None) -> AuthContext:
+def authenticate_user(user_jwt: str, idp: IdentityProvider | None = None, *, partner_surface: bool = False) -> AuthContext:
     """User path: validate the human's JWT, run the OBO exchange, and build a
-    Snowflake session identity that carries the human's claims."""
+    Snowflake session identity that carries the human's claims.
+
+    An identity registered to a partner (tenancy.py) is accepted only where `partner_surface` is set, which is
+    the MCP server with tenancy on. Everywhere else it is refused: the other entry points know nothing of a
+    partner's grant or allowances, so letting it in there would hand it the whole role."""
     idp = idp or ACTIVE_IDP
     try:
         claims = idp.validate_user_token(user_jwt)
@@ -482,6 +486,12 @@ def authenticate_user(user_jwt: str, idp: IdentityProvider | None = None) -> Aut
         expires_at=min(token.expires_at, user_expiry),
         token_fingerprint=TOKEN_VAULT.put(token, upn),
     )
+    if not partner_surface:
+        from tenancy import configured_registry       # imported here: tenancy imports this module
+
+        if configured_registry().partner_for(ctx) is not None:
+            logger.warning("auth.user_obo.denied provider=%s reason=partner identity on a surface without tenancy", idp.name)
+            raise AuthError("This identity may only use the partner server.")
     logger.info(
         "auth.user_obo.ok provider=%s principal=%s role=%s", idp.name, loggable(ctx.principal), ctx.snowflake_role
     )
