@@ -23,6 +23,7 @@ Run:  uvicorn main:app --reload
 import logging
 import os
 import threading
+import time
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, status
@@ -44,6 +45,7 @@ from auth import (
 from gates import MCP_TOOL_REGISTRY
 from graph import build_graph
 from bedrock_models import METER, request_budget
+from cost_controls import FALLBACKS, TEAM_BUDGETS, TeamBudgetExceeded
 from telemetry import default_provider, export_run
 from persistence import forget_thread, make_checkpointer
 from runtime import RuntimeConfig, build_agent_deps, catalog_problems
@@ -261,17 +263,26 @@ def _run(query: str, ctx: AuthContext, include_audit: bool) -> QueryResponse:
     state["auth_context"] = ctx.model_dump(mode="json")
     thread_id = state["trace_id"]
     paused = False
+    team = ctx.snowflake_role
+    try:
+        TEAM_BUDGETS.check(team)          # before any model is called
+    except TeamBudgetExceeded as err:
+        logger.warning("query.team_budget_refused team=%s", team)
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, str(err)) from None
+    started = time.perf_counter()
     with request_budget() as budget:  # token ceiling for every model call this request makes
         try:
             out = GRAPH.invoke(state, config=_config(thread_id))
             paused = bool(out.get("__interrupt__"))
         finally:
+            TEAM_BUDGETS.spend(team, budget.summary())   # also when the run crashed: the tokens were spent
             if not paused:  # keep state on disk only while a reviewer is pending, also when the run crashed
                 forget_thread(CHECKPOINTER, thread_id)
+    elapsed_ms = (time.perf_counter() - started) * 1000
     if paused and not _hold(thread_id, ctx.principal):
         forget_thread(CHECKPOINTER, thread_id)
         logger.warning("query.hold_refused thread_id=%s principal=%s", thread_id, loggable(ctx.principal))
-        export_run(out, default_provider(), usage=budget.summary())   # the run happened: it still leaves its trace
+        export_run(out, default_provider(), usage=budget.summary(), team=team, duration_ms=elapsed_ms)   # the run happened: it still leaves its trace
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS,
             "This answer needs human review and too many answers are already waiting for it. Nothing was kept.",
@@ -280,7 +291,7 @@ def _run(query: str, ctx: AuthContext, include_audit: bool) -> QueryResponse:
         "query.done thread_id=%s principal=%s status=%s route=%s",
         thread_id, ctx.principal, out.get("gate_status"), out.get("route"),
     )
-    export_run(out, default_provider(), usage=budget.summary())
+    export_run(out, default_provider(), usage=budget.summary(), team=team, duration_ms=elapsed_ms)
     return _to_response(thread_id, out, include_audit, budget.summary())
 
 
@@ -314,7 +325,9 @@ def usage_report(caller: AuthContext = Depends(current_user)) -> dict[str, Any]:
     """Token and cost totals by role and model since this process started (admins only)."""
     if caller.snowflake_role != APP_ROLE_TO_SNOWFLAKE_ROLE[REVIEWER_ROLE]:
         raise HTTPException(status.HTTP_403_FORBIDDEN, f"Usage reporting requires the {REVIEWER_ROLE} role.")
-    return {"usage": METER.report()}
+    return {"usage": METER.report(), "teams": TEAM_BUDGETS.report(),
+            "fallbacks": {"primary_ok": FALLBACKS.primary_ok, "fell_back": FALLBACKS.fell_back, "both_failed": FALLBACKS.both_failed,
+                          "reasons": dict(FALLBACKS.reasons)}}
 
 
 @app.get("/v1/tools")
@@ -410,6 +423,7 @@ def review(
                 )
                 paused = bool(out.get("__interrupt__"))
             finally:
+                TEAM_BUDGETS.spend(reviewer.snowflake_role, budget.summary())   # a resumed run is charged to the reviewer's team
                 if not paused:
                     _release(thread_id)
                     forget_thread(CHECKPOINTER, thread_id)

@@ -6,6 +6,8 @@
   QUESTION_SCOPE_MODEL  provider:model_id of a model that also reads the request | off
                       (default: with AGENT_BACKEND=llm the agents' own router model, otherwise none and word matching only)
   AGENT_BACKEND       simulated (default) | llm            needs AGENT_MODEL
+  FALLBACK_MODEL      provider:model_id            a second model for when a role's own cannot answer (cost_controls.py)
+  TEAM_TOKEN_BUDGETS_JSON  {"ROLE": tokens, "*": tokens}  daily token allowance per team (cost_controls.py)
   MODEL_PROVIDER      bedrock (default) | any provider in model_providers.py
                       bedrock uses bedrock_models.py for per-role models and budgets, and AGENT_MODEL must be a
                       Bedrock model id; the others use one model for every role, with no budget
@@ -80,7 +82,36 @@ def _single_model_completion(provider: str):
 
 
 def model_completions(config: "RuntimeConfig") -> dict[str, object]:
-    """Completion functions by role for the configured model provider."""
+    """Completion functions by role for the configured model provider. With FALLBACK_MODEL set
+    (`provider:model_id`, any provider), each role falls back to that model when its own cannot answer; see
+    cost_controls.with_fallback for exactly when. Every call is traced when tracing is configured."""
+    from cost_controls import FALLBACKS, with_fallback
+    from model_providers import ModelSpec, lazy_completion
+    from telemetry import record_fallback, traced_completion
+
+    by_role = _primary_completions(config)
+    setting = os.environ.get("FALLBACK_MODEL", "").strip()
+    if setting:
+        spec = ModelSpec.parse(setting)                   # a malformed name stops start-up, not the first outage
+        second = traced_completion(lazy_completion(spec), str(spec), "fallback")
+        return {role: with_fallback(traced_completion(first, _model_label(config, role), role), second, FALLBACKS, record_fallback)
+                for role, first in by_role.items()}
+    return {role: traced_completion(first, _model_label(config, role), role) for role, first in by_role.items()}
+
+
+def _model_label(config: "RuntimeConfig", role: str) -> str:
+    """The model's name for a trace. Never a secret: it is the id from configuration."""
+    if config.model_provider == "bedrock":
+        from bedrock_models import ModelPortfolio
+
+        try:
+            return f"bedrock:{ModelPortfolio.from_env().model_for(role)}"
+        except Exception:  # noqa: BLE001 - a label must not stop start-up
+            return "bedrock"
+    return f"{config.model_provider}:{os.environ.get('AGENT_MODEL', '')}"
+
+
+def _primary_completions(config: "RuntimeConfig") -> dict[str, object]:
     from model_providers import providers
 
     if config.model_provider == "bedrock":

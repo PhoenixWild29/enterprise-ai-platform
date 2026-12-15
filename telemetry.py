@@ -77,7 +77,8 @@ def default_provider() -> TracerProvider | None:
     return _DEFAULT_PROVIDER
 
 
-def export_run(outcome: dict[str, Any], provider: TracerProvider | None, usage: dict[str, Any] | None = None) -> str | None:
+def export_run(outcome: dict[str, Any], provider: TracerProvider | None, usage: dict[str, Any] | None = None,
+               team: str | None = None, duration_ms: float | None = None) -> str | None:
     """Emit one trace for a finished run. Returns the trace id, or None when
     export is not configured. Never raises: telemetry cannot fail a request."""
     if provider is None:
@@ -91,6 +92,11 @@ def export_run(outcome: dict[str, Any], provider: TracerProvider | None, usage: 
             root.set_attribute("platform.gate_status", status_value)
             root.set_attribute("platform.route", getattr(route, "value", str(route)))
             root.set_attribute("platform.trace_ref", str(outcome.get("trace_id", "")))
+            if team:
+                root.set_attribute("platform.team", team)             # a warehouse role, never a person
+            if duration_ms is not None:
+                # These spans are written after the run, so their own timing means nothing: the measured time is here.
+                root.set_attribute("platform.duration_ms", round(float(duration_ms), 1))
             for key, value in (usage or outcome.get("usage") or {}).items():
                 if isinstance(value, (int, float)):
                     root.set_attribute(f"gen_ai.usage.{key}", value)
@@ -104,3 +110,91 @@ def export_run(outcome: dict[str, Any], provider: TracerProvider | None, usage: 
             return format(root.get_span_context().trace_id, "032x")
     except Exception:  # noqa: BLE001
         return None
+
+
+# -- Live spans: these wrap the work as it happens, so their duration is the real latency --------------------------
+
+def traced_completion(complete, model: str, role: str, provider_fn=default_provider):
+    """`complete`, with one span per model call: which model, for which agent role, how long, how many tokens
+    (where the request is metered) and how it ended. The prompt and the reply are never attached."""
+    def traced(prompt: str) -> str:
+        provider = provider_fn()
+        if provider is None:
+            return complete(prompt)
+        from bedrock_models import current_budget
+
+        budget = current_budget()
+        before = (budget.input_tokens, budget.output_tokens) if budget else None
+        # OpenTelemetry would attach the exception's message and stack to the span by default. A provider's
+        # error can quote the prompt, so that is switched off and only the kind of error is recorded below.
+        with provider.get_tracer("enterprise_ai_platform").start_as_current_span(
+                "gen_ai.chat", record_exception=False, set_status_on_exception=False) as span:
+            span.set_attribute("gen_ai.operation.name", "chat")
+            span.set_attribute("gen_ai.request.model", model)
+            span.set_attribute("platform.agent_role", role)
+            try:
+                reply = complete(prompt)
+            except Exception as err:
+                span.set_attribute("error.type", type(err).__name__)      # the kind only: a message can quote the prompt
+                span.set_status(Status(StatusCode.ERROR, type(err).__name__))
+                raise
+            finally:
+                if budget and before is not None:
+                    span.set_attribute("gen_ai.usage.input_tokens", budget.input_tokens - before[0])
+                    span.set_attribute("gen_ai.usage.output_tokens", budget.output_tokens - before[1])
+            return reply
+    return traced
+
+
+def record_fallback(kind: str) -> None:
+    """Mark the current span: the primary model failed with `kind` and the fallback is being tried."""
+    try:
+        trace.get_current_span().add_event("platform.model_fallback", {"error.type": kind})
+    except Exception:  # noqa: BLE001 - telemetry cannot fail a request
+        pass
+
+
+class tool_span:
+    """One live span around an MCP tool call. Attributes: the tool, the partner (an organisation, not a person),
+    how it ended and how many rows it returned. Never the request text or the caller's identity."""
+
+    def __init__(self, tool: str, partner: str | None, provider: TracerProvider | None) -> None:
+        self._tool, self._partner, self._provider, self._cm, self.span = tool, partner, provider, None, None
+
+    def __enter__(self) -> "tool_span":
+        if self._provider is not None:
+            try:
+                self._cm = self._provider.get_tracer("enterprise_ai_platform").start_as_current_span("mcp.tool")
+                self.span = self._cm.__enter__()
+                self.span.set_attribute("platform.tool", self._tool)
+                self.span.set_attribute("platform.partner", self._partner or "internal")
+            except Exception:  # noqa: BLE001
+                self._cm = self.span = None
+        return self
+
+    def finish(self, outcome: str, rows: int, audit: list[AuditEvent]) -> None:
+        if self.span is None:
+            return
+        try:
+            self.span.set_attribute("platform.outcome", outcome)
+            self.span.set_attribute("platform.rows", rows)
+            if outcome != "ok":
+                self.span.set_status(Status(StatusCode.ERROR, outcome))
+            tracer = self._provider.get_tracer("enterprise_ai_platform")
+            for event in audit:
+                with tracer.start_as_current_span(f"{event.event_type}.{event.node}") as child:
+                    child.set_attributes(_attributes(event))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if self._cm is not None:
+            try:
+                if exc_type is not None and self.span is not None:
+                    self.span.set_attribute("platform.outcome", "error")
+                    self.span.set_attribute("error.type", exc_type.__name__)
+                    self.span.set_status(Status(StatusCode.ERROR, exc_type.__name__))
+                self._cm.__exit__(None, None, None)       # the exception is recorded by kind above, not by message
+            except Exception:  # noqa: BLE001
+                pass
+        return False
