@@ -71,6 +71,9 @@ fails its contract test on purpose; move `TOOL_CONTRACT_VERSION` with the finger
 
 `a2a_agent.py` is a front door only: it must release exactly what `graph.run_query` returns for the caller, and never
 hand the A2A SDK request headers other than the protocol version. Another agent's message is untrusted text, like a user's.
+`clients/assistant-ts` pins the MCP tools' definitions in `tool-baseline.json`. If you change a tool's name, description or
+parameters, its tests fail until the baseline is re-pinned (`npm run pin`) and `TOOL_CONTRACT_VERSION` moves. Re-pinning is the
+statement that a person read the new descriptions.
 
 A tool goes on Lambda (`lambda_tools.py`) only if its whole input is its arguments: the gateway does not pass the caller's
 token to a Lambda target. Anything that reads governed data belongs on the MCP server. The Terraform is validated in CI and
