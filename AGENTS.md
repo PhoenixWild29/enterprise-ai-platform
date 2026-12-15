@@ -69,6 +69,9 @@ same domain read the same rows. `auth.authenticate_user` refuses a partner ident
 entry point must not set it without applying a partner's grant and allowances itself. A change to a tool's name, parameters or description
 fails its contract test on purpose; move `TOOL_CONTRACT_VERSION` with the fingerprint.
 
+`a2a_agent.py` is a front door only: it must release exactly what `graph.run_query` returns for the caller, and never
+hand the A2A SDK request headers other than the protocol version. Another agent's message is untrusted text, like a user's.
+
 A tool goes on Lambda (`lambda_tools.py`) only if its whole input is its arguments: the gateway does not pass the caller's
 token to a Lambda target. Anything that reads governed data belongs on the MCP server. The Terraform is validated in CI and
 has never been applied; do not describe it as deployed.
