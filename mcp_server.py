@@ -33,12 +33,17 @@ from mcp.server.mcpserver import MCPServer
 from auth import ACTIVE_IDP, AuthContext, AuthError, IdentityProvider, authenticate_user
 from graph import AgentDeps
 from platform_tools import PlatformTools, RunLedger
+from telemetry import default_provider, tool_span
 from tenancy import Tenancy
 
 CONTEXT_CACHE_SIZE = 512
 # The tools' names, parameters and descriptions are the interface a partner's agent reads. Changing any of them
 # is a change to that interface: tests/test_tenancy.py pins a fingerprint of them, and this version moves with it.
 TOOL_CONTRACT_VERSION = "2026-12-15"
+
+
+def _outcome(reply: str) -> str:
+    return "refused" if reply.lstrip().startswith(("REFUSED", "SECURITY")) else "ok"
 
 
 class PlatformTokenVerifier:
@@ -113,17 +118,27 @@ def build_server(deps: AgentDeps | None = None, verifier: PlatformTokenVerifier 
         if ctx is None:
             raise PermissionError("Not authenticated.")
         trace_id = secrets.token_hex(16)
+        provider = default_provider()
         if tenancy is None:
-            return run(RunLedger(query=text, ctx=ctx, trace_id=trace_id))
+            ledger = RunLedger(query=text, ctx=ctx, trace_id=trace_id)
+            with tool_span(tool, None, provider) as span:
+                reply = run(ledger)
+                span.finish(_outcome(reply), len(ledger.rows), ledger.audit)
+                return reply
         admitted = tenancy.admit(ctx, tool, trace_id)
+        partner = admitted.partner.partner_id if admitted.partner else "unregistered"
         if admitted.refusal:
+            with tool_span(tool, partner, provider) as span:
+                span.finish("not_admitted", 0, [])
             return admitted.refusal
         ledger, reply = RunLedger(query=text, ctx=admitted.ctx, trace_id=trace_id), None
-        try:
-            reply = tenancy.worded_for_a_partner(run(ledger), admitted.ctx)
-            return reply
-        finally:        # also when the tool raised: the allowance is settled and the call is on record
-            tenancy.finish(admitted, tool, trace_id, reply, len(ledger.rows))
+        with tool_span(tool, partner, provider) as span:
+            try:
+                reply = tenancy.worded_for_a_partner(run(ledger), admitted.ctx)
+                span.finish(_outcome(reply), len(ledger.rows), ledger.audit)
+                return reply
+            finally:        # also when the tool raised: the allowance is settled and the call is on record
+                tenancy.finish(admitted, tool, trace_id, reply, len(ledger.rows))
 
     @server.tool()
     def find_tables(question: str) -> str:

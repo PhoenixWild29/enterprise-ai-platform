@@ -6,6 +6,8 @@
   QUESTION_SCOPE_MODEL  provider:model_id of a model that also reads the request | off
                       (default: with AGENT_BACKEND=llm the agents' own router model, otherwise none and word matching only)
   AGENT_BACKEND       simulated (default) | llm            needs AGENT_MODEL
+  FALLBACK_MODEL      a model id of MODEL_PROVIDER   a second model for the roles that write, when theirs is throttled or unreachable
+  TEAM_TOKEN_BUDGETS_JSON  {"ROLE": tokens, "*": tokens}  daily token allowance per team (cost_controls.py)
   MODEL_PROVIDER      bedrock (default) | any provider in model_providers.py
                       bedrock uses bedrock_models.py for per-role models and budgets, and AGENT_MODEL must be a
                       Bedrock model id; the others use one model for every role, with no budget
@@ -79,8 +81,75 @@ def _single_model_completion(provider: str):
     return lazy_completion(spec_from_setting(model, provider))
 
 
+FALLBACK_ROLES = ("router", "sql", "synth")     # the roles that write. The roles that judge never fall back.
+
+
 def model_completions(config: "RuntimeConfig") -> dict[str, object]:
-    """Completion functions by role for the configured model provider."""
+    """Completion functions by role for the configured model provider, each traced when tracing is configured.
+
+    With FALLBACK_MODEL set, the roles that write (router, sql, synth) fall back to that model when their own
+    is throttled or unreachable; see cost_controls.transient_kind for exactly when. The roles that judge do not:
+    `verifier`, `judge`, and `scope_check`, which is the router's own model without the fallback and is what the
+    question-scope check uses. A check that refuses when its model is down must not be answered instead by a
+    model nobody scored for that job.
+
+    FALLBACK_MODEL is a model id for the same provider as MODEL_PROVIDER, built by the same route, so on Bedrock
+    it is metered and held to the request budget like the primary. Naming another provider is refused: prompts
+    carry schema, rows and passages, and a second provider is a second place for them to go."""
+    from cost_controls import FALLBACKS, with_fallback
+    from telemetry import record_fallback, traced_completion
+
+    by_role = dict(_primary_completions(config))
+    by_role["scope_check"] = by_role["router"]
+    seconds = _fallback_completions(config)
+    out: dict[str, object] = {}
+    for role, first in by_role.items():
+        label = _model_label(config, "router" if role == "scope_check" else role)
+        if role in FALLBACK_ROLES and seconds is not None:
+            first = with_fallback(first, seconds[role], FALLBACKS, record_fallback)
+        out[role] = traced_completion(first, label, role)       # one span around the pair, so a fallback is marked on it
+    return out
+
+
+def _fallback_completions(config: "RuntimeConfig") -> dict[str, object] | None:
+    setting = os.environ.get("FALLBACK_MODEL", "").strip()
+    if not setting:
+        return None
+    from model_providers import ModelSpec, lazy_completion, providers, readiness
+
+    prefix, colon, rest = setting.partition(":")
+    if colon and prefix.strip().lower() in providers():
+        if prefix.strip().lower() != config.model_provider:
+            raise RuntimeError(f"FALLBACK_MODEL names the '{prefix.strip()}' provider but MODEL_PROVIDER is {config.model_provider}. "
+                               "The fallback must be a model of the same provider.")
+        setting = rest.strip()
+    if not setting or any(ch.isspace() for ch in setting):
+        raise RuntimeError("FALLBACK_MODEL must be a model id.")
+    if config.model_provider == "bedrock":
+        from bedrock_models import bedrock_completion
+
+        return {role: bedrock_completion(setting, role=role) for role in FALLBACK_ROLES}     # metered and budgeted, as the primary is
+    spec = ModelSpec(config.model_provider, setting)
+    missing = readiness(spec, strands=False)
+    if missing:                                           # found at start-up, not at the first outage
+        raise RuntimeError(f"FALLBACK_MODEL {spec} cannot be used: {'; '.join(missing)}")
+    single = lazy_completion(spec)
+    return {role: single for role in FALLBACK_ROLES}
+
+
+def _model_label(config: "RuntimeConfig", role: str) -> str:
+    """The model's name for a trace. Never a secret: it is the id from configuration."""
+    if config.model_provider == "bedrock":
+        from bedrock_models import ModelPortfolio
+
+        try:
+            return f"bedrock:{ModelPortfolio.from_env().model_for(role)}"
+        except Exception:  # noqa: BLE001 - a label must not stop start-up
+            return "bedrock"
+    return f"{config.model_provider}:{os.environ.get('AGENT_MODEL', '')}"
+
+
+def _primary_completions(config: "RuntimeConfig") -> dict[str, object]:
     from model_providers import providers
 
     if config.model_provider == "bedrock":
@@ -151,7 +220,7 @@ def build_agent_deps(config: RuntimeConfig | None = None) -> AgentDeps:
                 # must-refuse case was refused in three repeats on two models and no answerable question was.
                 from question_scope import ModelScopeCheck
 
-                deps = replace(deps, scope_verifier=ModelScopeCheck(models["router"], name=AGENTS_OWN_MODEL))
+                deps = replace(deps, scope_verifier=ModelScopeCheck(models.get("scope_check", models["router"]), name=AGENTS_OWN_MODEL))
         case other:
             raise RuntimeError(f"Unknown AGENT_BACKEND '{other}' (use simulated or llm).")
 

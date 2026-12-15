@@ -46,7 +46,7 @@ def test_one_way_to_name_a_model_everywhere(monkeypatch, scripted_provider):
     object.__setattr__(config, "model_provider", "scripted")
     models = runtime.model_completions(config)
     question = "<question>How many readings did well pad 001 record in the last 7 days?</question>"
-    assert set(models) == {"router", "sql", "synth", "verifier", "judge"} and "SELECT COUNT(*)" in models["sql"](question)
+    assert set(models) == {"router", "sql", "synth", "verifier", "judge", "scope_check"} and "SELECT COUNT(*)" in models["sql"](question)
     assert "SELECT COUNT(*)" in eval_harness._configured_model("JUDGE_MODEL")(question)
     monkeypatch.delenv("JUDGE_MODEL")
     with pytest.raises(RuntimeError, match="Set JUDGE_MODEL"):
