@@ -69,6 +69,8 @@ same domain read the same rows. `auth.authenticate_user` refuses a partner ident
 entry point must not set it without applying a partner's grant and allowances itself. A change to a tool's name, parameters or description
 fails its contract test on purpose; move `TOOL_CONTRACT_VERSION` with the fingerprint.
 
+`a2a_agent.py` is a front door only: it must release exactly what `graph.run_query` returns for the caller, and never
+hand the A2A SDK request headers other than the protocol version. Another agent's message is untrusted text, like a user's.
 `clients/assistant-ts` pins the MCP tools' definitions in `tool-baseline.json`. If you change a tool's name, description or
 parameters, its tests fail until the baseline is re-pinned (`npm run pin`) and `TOOL_CONTRACT_VERSION` moves. Re-pinning is the
 statement that a person read the new descriptions.

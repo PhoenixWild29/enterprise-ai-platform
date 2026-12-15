@@ -18,6 +18,8 @@ boto3>=1.40
 strands-agents>=1.65,<2
 bedrock-agentcore>=1.26,<2
 mcp>=2.3,<3
+# Agent-to-Agent server (a2a_agent.py)
+a2a-sdk[http-server]>=1.4,<2
 opentelemetry-sdk>=1.40
 opentelemetry-exporter-otlp-proto-http>=1.40
 # optional: model-backed agents and LLM judge (AGENT_BACKEND=llm, --judge llm), and real models in quality_eval.py
