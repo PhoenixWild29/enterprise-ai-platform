@@ -180,8 +180,8 @@ def test_the_size_limit_does_not_rest_on_what_the_headers_say(app, monkeypatch):
     # A body longer than it declared: reading stops at the limit, so no message is parsed and no workflow runs.
     ran = []
     monkeypatch.setattr(a2a_agent, "run_query", lambda *a, **k: ran.append(1) or {"gate_status": GateStatus.REFUSED, "refusal_reason": "x"})
-    padded = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": {"message": {"role": "ROLE_USER", "messageId": "m", "parts": [{"text": "q"}]}},
-                         "pad": "x" * a2a_agent.MAX_BODY_BYTES}).encode()
+    padded = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": {"message": {"role": "ROLE_USER", "messageId": "m", "parts": [{"text": "q"}]},
+                                    "metadata": {"pad": "x" * a2a_agent.MAX_BODY_BYTES}}}).encode()
     overrun = asyncio.run(call([(b"content-length", b"10")], [padded[:40000], padded[40000:]]))
     assert not ran and (overrun == "request body too large" or '"result"' not in overrun)
 
