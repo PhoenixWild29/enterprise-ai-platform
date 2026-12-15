@@ -86,11 +86,12 @@ def robust_z_anomalies(
             continue
         median = statistics.median(values)
         mad = statistics.median(abs(v - median) for v in values)
-        if mad == 0:
+        scores = [(timestamp, value, _MAD_SCALE * (value - median) / mad) for timestamp, value in readings] if mad else []
+        if mad == 0 or not all(abs(z) < float("inf") for _, _, z in scores):
+            # No spread, or numbers so large or so small that the arithmetic overflowed: not assessed, never "normal".
             not_assessed.append(sensor)
             continue
-        for timestamp, value in readings:
-            z = _MAD_SCALE * (value - median) / mad
+        for timestamp, value, z in scores:
             if abs(z) > threshold:
                 anomalies.append({"sensor": sensor, "time": timestamp, "value": value, "median": median, "robust_z": round(z, 2)})
     return {

@@ -16,8 +16,10 @@ COPY *.py ./
 # Snowflake (python snowflake_backend.py export-catalog --overlay governance.json --out deploy/catalog.json)
 # and, for RETRIEVER_BACKEND=vector or hybrid, the document corpus.
 COPY deploy/ ./deploy/
-RUN useradd --system --uid 10001 agent && chown -R agent /app
+# /app/state is where the API keeps answers waiting for review when the root filesystem is read-only (ECS).
+RUN useradd --system --uid 10001 agent && mkdir /app/state && chown -R agent /app
 USER agent
+VOLUME /app/state
 
 EXPOSE 8080
 CMD ["python", "agentcore_app.py"]

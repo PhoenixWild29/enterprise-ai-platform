@@ -122,3 +122,116 @@ variable "kms_key_arn" {
   default     = null
   description = "Customer-managed KMS key for the image repository. AWS-managed encryption when null."
 }
+
+# ---------------------------------------------------------------------------------------------------------------
+# ECS services (ecs.tf): the API and the MCP server
+# ---------------------------------------------------------------------------------------------------------------
+
+variable "enable_services" {
+  type        = bool
+  default     = false
+  description = "Create the ECS cluster, the API service and the MCP server behind an internal load balancer."
+}
+
+variable "vpc_id" {
+  type        = string
+  default     = null
+  description = "VPC for the load balancer and the services. Required when enable_services is true."
+}
+
+variable "certificate_arn" {
+  type        = string
+  default     = null
+  description = "ACM certificate for the load balancer's HTTPS listener. Required when enable_services is true."
+}
+
+variable "client_cidr_blocks" {
+  type        = list(string)
+  default     = []
+  description = "Networks allowed to reach the internal load balancer on 443. Empty means nobody can."
+}
+
+variable "api_desired_count" {
+  type        = number
+  default     = 1
+  description = "Tasks of the API service."
+
+  validation {
+    condition     = var.api_desired_count == 1
+    error_message = "The API keeps human-review holds and team budgets in one process's memory. Run one task until those are in a shared store."
+  }
+}
+
+variable "mcp_desired_count" {
+  type        = number
+  default     = 1
+  description = "Tasks of the MCP server."
+
+  validation {
+    condition     = var.mcp_desired_count == 1
+    error_message = "The MCP server keeps partner allowances in one process's memory. Run one task until those are in a shared store."
+  }
+}
+
+variable "mcp_tenancy" {
+  type        = string
+  default     = "off"
+  description = "MCP_TENANCY for the MCP server: partners (other organisations, needs mcp_partners_file) or off (this organisation only)."
+
+  validation {
+    condition     = contains(["partners", "off"], var.mcp_tenancy)
+    error_message = "mcp_tenancy must be partners or off."
+  }
+}
+
+variable "mcp_partners_file" {
+  type        = string
+  default     = "/app/deploy/partners.json"
+  description = "Path in the image of the partner list (tenancy.py). Given to both services, so the API refuses partner identities."
+}
+
+variable "mcp_public_url" {
+  type        = string
+  default     = null
+  description = "URL clients use for the MCP server, for example https://ai.internal.example.com/mcp. Required when enable_services is true."
+}
+
+variable "team_token_budgets_json" {
+  type        = string
+  default     = ""
+  description = "TEAM_TOKEN_BUDGETS_JSON for the API: daily token allowance per team, with a '*' entry. Empty means no team limits."
+}
+
+variable "otlp_endpoint" {
+  type        = string
+  default     = ""
+  description = "OTLP collector endpoint for traces. Empty means traces are not exported."
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Gateway tools (lambda.tf): identity-free tools as a Lambda function behind AgentCore Gateway
+# ---------------------------------------------------------------------------------------------------------------
+
+variable "enable_gateway_tools" {
+  type        = bool
+  default     = false
+  description = "Create the tools Lambda function, an AgentCore Gateway and the Lambda target."
+}
+
+variable "tools_reserved_concurrency" {
+  type        = number
+  default     = 10
+  description = "Most copies of the tools function that may run at once. A ceiling on what a flood of calls can cost."
+}
+
+variable "service_secret_arns" {
+  type        = map(string)
+  default     = {}
+  description = "Secrets Manager ARNs given to both services as environment variables, by variable name. ENTRA_CLIENT_SECRET is required for the services to start; CHECKPOINT_DSN when the API uses postgres."
+}
+
+variable "logs_kms_key_arn" {
+  type        = string
+  default     = null
+  description = "KMS key for the CloudWatch log groups. Its key policy must allow the CloudWatch Logs service; the image repository's key usually does not."
+}
