@@ -1,10 +1,8 @@
 # Amazon Bedrock AgentCore deployment of the platform.
 #
-# NOT YET APPLIED OR VALIDATED. Written against the AWS provider documentation
-# for aws_bedrockagentcore_agent_runtime and aws_bedrockagentcore_memory.
-# Run `terraform validate` and `terraform plan` before relying on it, and check
-# the IAM action names in the execution policy against the current service
-# authorization reference.
+# NOT YET APPLIED OR PLANNED. `terraform validate` passes and runs in CI on every change, which checks every
+# resource and argument name against the AWS provider. It does not check the IAM action names in the execution
+# policy, quotas, or whether an account accepts the configuration: run `terraform plan` before relying on it.
 
 data "aws_caller_identity" "current" {}
 
