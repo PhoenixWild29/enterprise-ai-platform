@@ -13,6 +13,8 @@ These tools return evidence, not answers. A client that writes prose from
 the evidence is responsible for its own grounding; the Strands agent and
 the LangGraph workflow in this repository add the citation gate for that.
 
+With MCP_PARTNERS_FILE set, the server is for other organisations' agents: see tenancy.py.
+
 Run:  python mcp_server.py      (streamable HTTP; set MCP_RESOURCE_URL and MCP_ISSUER_URL)
 """
 
@@ -31,8 +33,12 @@ from mcp.server.mcpserver import MCPServer
 from auth import ACTIVE_IDP, AuthContext, AuthError, IdentityProvider, authenticate_user
 from graph import AgentDeps
 from platform_tools import PlatformTools, RunLedger
+from tenancy import Tenancy
 
 CONTEXT_CACHE_SIZE = 512
+# The tools' names, parameters and descriptions are the interface a partner's agent reads. Changing any of them
+# is a change to that interface: tests/test_tenancy.py pins a fingerprint of them, and this version moves with it.
+TOOL_CONTRACT_VERSION = "2026-12-15"
 
 
 class PlatformTokenVerifier:
@@ -81,13 +87,14 @@ class PlatformTokenVerifier:
         return ctx
 
 
-def build_server(deps: AgentDeps | None = None, verifier: PlatformTokenVerifier | None = None) -> MCPServer:
+def build_server(deps: AgentDeps | None = None, verifier: PlatformTokenVerifier | None = None, tenancy: Tenancy | None = None) -> MCPServer:
     deps = deps or AgentDeps()
     resource_url = os.environ.get("MCP_RESOURCE_URL", "http://127.0.0.1:8000/mcp")
     verifier = verifier or PlatformTokenVerifier(resource_url=resource_url)
     server = MCPServer(
         name="enterprise-ai-platform",
-        instructions="Governed, read-only access to the lakehouse and to operating procedures. Every call runs as the signed-in user.",
+        instructions=("Governed, read-only access to the lakehouse and to operating procedures. Every call runs as the signed-in user. "
+                      f"Tool contract {TOOL_CONTRACT_VERSION}."),
         token_verifier=verifier,
         auth=AuthSettings(
             issuer_url=os.environ.get("MCP_ISSUER_URL", "http://127.0.0.1:8000"),
@@ -97,30 +104,38 @@ def build_server(deps: AgentDeps | None = None, verifier: PlatformTokenVerifier 
         ),
     )
 
-    def tools_for_caller(question: str) -> PlatformTools:
-        """Fail closed: no verified identity, no tool."""
+    def call(tool: str, text: str, run) -> str:
+        """Fail closed: no verified identity, no tool. With tenancy on, no registered partner, no tool either."""
         access = get_access_token()
         ctx = verifier.context_for(access.token) if access else None
         if ctx is None:
             raise PermissionError("Not authenticated.")
-        return PlatformTools(deps, RunLedger(query=question, ctx=ctx, trace_id=secrets.token_hex(16)))
+        trace_id, partner = secrets.token_hex(16), None
+        if tenancy is not None:
+            partner, ctx, refusal = tenancy.admit(ctx, tool, trace_id)
+            if refusal:
+                return refusal
+        ledger = RunLedger(query=text, ctx=ctx, trace_id=trace_id)
+        reply = run(ledger)
+        if tenancy is not None and partner is not None:
+            tenancy.finish(partner, ctx, tool, trace_id, reply, len(ledger.rows))
+        return reply
 
     @server.tool()
     def find_tables(question: str) -> str:
         """List the governed tables relevant to a question that the caller may query, with keys and time columns."""
-        return tools_for_caller(question).find_tables(question)
+        return call("find_tables", question, lambda ledger: PlatformTools(deps, ledger).find_tables(question))
 
     @server.tool()
     def search_manuals(query: str) -> str:
         """Search manuals, procedures and policies. Returns passages with ids, or REFUSED when evidence is too thin."""
-        return tools_for_caller(query).search_manuals(query)
+        return call("search_manuals", query, lambda ledger: PlatformTools(deps, ledger).search_manuals(query))
 
     @server.tool()
     def run_sql(sql: str) -> str:
         """Run one read-only Snowflake SELECT as the caller. Returns rows as passages, or REFUSED with the reason."""
         # An MCP client sends a query, not a question, so there is nothing to compare the query with.
-        tools = tools_for_caller(sql)
-        return PlatformTools(replace(deps, question_scope="off"), tools._ledger).run_sql(sql)
+        return call("run_sql", sql, lambda ledger: PlatformTools(replace(deps, question_scope="off"), ledger).run_sql(sql))
 
     return server
 
@@ -139,4 +154,12 @@ if __name__ == "__main__":
             problems.append("IDENTITY_PROVIDER=agentcore or entra (the simulated provider signs its own tokens)")
         if problems:
             raise SystemExit("The MCP server will not start in production without: " + "; ".join(problems))
-    build_server(deps).run(transport="streamable-http")
+    # MCP_PARTNERS_FILE turns this into a server for other organisations: only registered partners are admitted,
+    # each inside its own grant and allowances. Unset, every authenticated caller of this organisation is served.
+    partners_file = os.environ.get("MCP_PARTNERS_FILE", "").strip()
+    tenancy = None
+    if partners_file:
+        from tenancy import load_partners
+
+        tenancy = Tenancy(load_partners(partners_file))
+    build_server(deps, tenancy=tenancy).run(transport="streamable-http")
