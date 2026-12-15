@@ -6,8 +6,10 @@ Two things were missing for a platform several teams share:
   * a daily token allowance per team, so one team's traffic cannot spend everyone's budget
   * a fallback model, so a throttled or unavailable model is an answered request and not a refusal
 
-A team here is the caller's warehouse role. Allowances are counted in this process's memory: correct for one
-replica only, like the partner allowances in tenancy.py. Simulated: no real spend has been measured with this.
+A team here is the caller's warehouse role, so a scheduled job shares the allowance of the people with its role.
+Allowances are counted in this process's memory: correct for one replica only, like the partner allowances in
+tenancy.py. They cover the API (main.py). The AgentCore entry point and the MCP server are not checked or charged.
+Simulated: no real spend has been measured with this.
 """
 
 import json
@@ -55,6 +57,9 @@ class TeamBudgets:
         limits = json.loads(raw)
         if not isinstance(limits, dict):
             raise ValueError("TEAM_TOKEN_BUDGETS_JSON must be an object.")
+        if "*" not in limits:
+            # Without it, a team whose name is misspelt here would be quietly unlimited.
+            raise ValueError("TEAM_TOKEN_BUDGETS_JSON must give a '*' allowance for teams it does not name.")
         return cls(limits)
 
     def limit_for(self, team: str) -> int | None:
@@ -68,8 +73,9 @@ class TeamBudgets:
         return spend
 
     def check(self, team: str) -> None:
-        """Before a request. A request already running is never cut off by this: the per-request ceiling in
-        bedrock_models.RequestBudget bounds how far one request can take a team past its allowance."""
+        """Before a request. A request already running is never cut off by this, and requests that start together
+        all see the same count, so a team can pass its allowance by the per-request ceiling
+        (bedrock_models.RequestBudget) times the number of requests in flight."""
         limit = self.limit_for(team)
         with self._lock:
             used = self._for(team).tokens
@@ -100,47 +106,89 @@ class FallbackStats:
     fell_back: int = 0
     both_failed: int = 0
     reasons: dict[str, int] = field(default_factory=dict)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def note(self, counter: str, reason: str | None = None) -> None:
+        with self._lock:
+            setattr(self, counter, getattr(self, counter) + 1)
+            if reason:
+                self.reasons[reason] = self.reasons.get(reason, 0) + 1
+
+    def report(self) -> dict[str, Any]:
+        with self._lock:
+            return {"primary_ok": self.primary_ok, "fell_back": self.fell_back, "both_failed": self.both_failed, "reasons": dict(self.reasons)}
+
+
+TRANSIENT_STATUS = frozenset({408, 429})
+TRANSIENT_KINDS = frozenset({     # by class name, so no provider package has to be importable here
+    "TimeoutError", "ConnectionError", "ConnectionResetError", "ConnectTimeout", "ReadTimeout", "ConnectError", "ReadError",
+    "RemoteProtocolError", "PoolTimeout", "EndpointConnectionError", "ConnectTimeoutError", "ReadTimeoutError",
+    "APIConnectionError", "APITimeoutError", "EmptyReply",
+})
+
+
+def transient_kind(err: BaseException) -> str | None:
+    """The name of the failure when it is one another model would not share, otherwise None.
+
+    This is a list of what is known to be passing: throttling and timeouts (HTTP 408, 429), server errors (5xx),
+    lost or refused connections, and a reply with no text. Everything else is not on it: a bug, a missing key, a
+    rejected request, a spent budget. Falling back on those would hide a broken primary behind a working second
+    model for as long as nobody looked. A retry wrapper's "failed after N attempts" is read through to its cause."""
+    seen = 0
+    while err is not None and seen < 4:
+        response = getattr(err, "response", None)
+        status = getattr(response, "status_code", None) or getattr(err, "status_code", None)
+        if isinstance(response, dict):                      # botocore keeps the HTTP status inside a dict
+            status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+        if isinstance(status, int):
+            return type(err).__name__ if (status in TRANSIENT_STATUS or status >= 500) else None
+        if any(cls.__name__ in TRANSIENT_KINDS for cls in type(err).__mro__):
+            return type(err).__name__
+        err, seen = err.__cause__, seen + 1
+    return None
 
 
 def with_fallback(primary: Completion, fallback: Completion, stats: FallbackStats | None = None,
                   on_fallback: Callable[[str], None] | None = None) -> Completion:
-    """`primary`, and `fallback` when the primary could not answer for a reason that another model does not share.
+    """`primary`, and `fallback` when the primary failed in a way `transient_kind` recognises.
 
-    Falls back on: throttling, timeouts, server errors, connection failures, a model that is not ready, an empty
-    reply. Does not fall back on:
+    Never falls back on:
       * a refusal to answer (Declined). A request one model declined is not shopped to another.
-      * a reply cut off at the output limit (Truncated), a spent request budget, or a request the provider
-        rejected as malformed or unauthorised. Those fail the same way again, or should.
-    The fallback's own failure is raised as it is. Only the kind of the first failure is recorded, never its text."""
-    from model_providers import Declined, Truncated, _retryable
+      * a reply cut off at the output limit (Truncated), a spent request budget, a request the provider rejected,
+        or any error that is not on the transient list.
+    The fallback's own failure is raised as it is. Only the kind of the first failure is recorded, never its text.
+
+    Where this may be used is decided in runtime.model_completions: for the roles that write (router, sql, synth)
+    and never for the roles that judge (the question-scope check, the claim verifier, the evaluation judge). A
+    check that refuses when its model is down must not instead be answered by a model nobody scored for it."""
+    from bedrock_models import BudgetExceeded
+    from model_providers import Declined, Truncated
 
     stats = stats if stats is not None else FallbackStats()
 
     def complete(prompt: str) -> str:
         try:
             reply = primary(prompt)
-            stats.primary_ok += 1
+            stats.note("primary_ok")
             return reply
-        except (Declined, Truncated):
+        except (Declined, Truncated, BudgetExceeded):
             raise
         except Exception as err:  # noqa: BLE001 - decided just below
-            if not _retryable(err):
+            kind = transient_kind(err)
+            if kind is None:
                 raise
-            kind = type(err).__name__
-        stats.reasons[kind] = stats.reasons.get(kind, 0) + 1
         if on_fallback is not None:
             on_fallback(kind)
         try:
             reply = fallback(prompt)
         except Exception:
-            stats.both_failed += 1
+            stats.note("both_failed", kind)
             raise
-        stats.fell_back += 1
+        stats.note("fell_back", kind)
         return reply
 
     complete.stats = stats  # type: ignore[attr-defined]
     return complete
 
 
-TEAM_BUDGETS = TeamBudgets.from_env()
 FALLBACKS = FallbackStats()

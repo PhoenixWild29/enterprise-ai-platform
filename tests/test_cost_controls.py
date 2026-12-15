@@ -9,14 +9,13 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-import cost_controls
 import mcp_server
 import telemetry
 from auth import IDP
 from bedrock_models import BudgetExceeded, request_budget
 from cost_controls import FallbackStats, TeamBudgetExceeded, TeamBudgets, with_fallback
 from graph import AgentDeps
-from model_providers import Declined, EmptyReply, Truncated
+from model_providers import Declined, EmptyReply, ModelNotReady, Truncated
 
 
 class Clock:
@@ -63,7 +62,7 @@ def test_a_team_is_refused_once_its_allowance_is_spent_and_other_teams_are_untou
     assert unlimited.report()[0]["token_allowance"] is None
 
 
-@pytest.mark.parametrize("raw", ['{"OPS": -1}', '{"OPS": 1.5}', '{"OPS": true}', '{"": 5}', '[1]', '{"OPS": "many"}', "{not json"])
+@pytest.mark.parametrize("raw", ['{"OPS": 5}', '{"*": 5, "OPS": -1}', '{"OPS": 1.5}', '{"OPS": true}', '{"": 5}', '[1]', '{"OPS": "many"}', "{not json"])
 def test_malformed_team_budgets_stop_the_service_from_starting(raw, monkeypatch):
     monkeypatch.setenv("TEAM_TOKEN_BUDGETS_JSON", raw)
     with pytest.raises(ValueError):
@@ -73,7 +72,7 @@ def test_malformed_team_budgets_stop_the_service_from_starting(raw, monkeypatch)
 def test_the_api_refuses_a_team_over_its_allowance_before_any_model_is_called_and_charges_every_run(monkeypatch):
     import main
 
-    budgets = TeamBudgets({"OPS_ANALYST": 50})
+    budgets = TeamBudgets({"OPS_ANALYST": 50, "*": 10**9})
     monkeypatch.setattr(main, "TEAM_BUDGETS", budgets)
     client = TestClient(main.app)
     dana = IDP.issue_user_token("dana.ops@contoso.com", "oid-budget-dana", ["Lakehouse.Operator"])
@@ -117,6 +116,9 @@ def _boto_error(code, status):
     (BudgetExceeded("spent"), False),
     (_status_error(400), False), (_status_error(401), False), (_status_error(403), False),
     (_boto_error("ValidationException", 400), False), (_boto_error("AccessDeniedException", 403), False),
+    # Not on the list of passing failures: a bug or a misconfigured primary must not hide behind the second model.
+    (TypeError("bug"), False), (KeyError("bug"), False), (AssertionError("bug"), False), (ValueError("bug"), False),
+    (ModelNotReady("no key"), False), (RuntimeError("anything else"), False), (type("SubBudget", (BudgetExceeded,), {})("spent"), False),
 ])
 def test_the_second_model_is_used_only_for_failures_another_model_does_not_share(error, falls_back):
     calls, noted, stats = [], [], FallbackStats()
@@ -133,7 +135,7 @@ def test_the_second_model_is_used_only_for_failures_another_model_does_not_share
     if falls_back:
         assert complete("q") == "from the fallback" and calls == ["primary", "second"]
         assert (stats.primary_ok, stats.fell_back, stats.both_failed) == (0, 1, 0)
-        assert noted == [type(error).__name__] and stats.reasons == {type(error).__name__: 1}
+        assert noted == [type(error).__name__] and stats.report()["reasons"] == {type(error).__name__: 1}
         assert "123456789012" not in str(stats.reasons) + str(noted)          # the kind of failure, never its text
     else:
         with pytest.raises(type(error)):
@@ -156,29 +158,119 @@ def test_a_working_primary_never_touches_the_fallback_and_a_double_failure_is_th
         with_fallback(down, refuses, stats)("q")
     assert stats.both_failed == 1 and stats.fell_back == 0
 
+    # A retry wrapper reports "failed after N attempts": the real cause decides, and is what gets recorded.
+    def wrapped(prompt):
+        try:
+            raise _status_error(503)
+        except httpx.HTTPStatusError as cause:
+            raise RuntimeError("m failed after 2 attempts: HTTPStatusError") from cause
 
-def test_the_service_builds_every_role_with_the_fallback_and_refuses_a_malformed_name(monkeypatch):
+    def wrapped_bug(prompt):
+        try:
+            raise TypeError("bug")
+        except TypeError as cause:
+            raise RuntimeError("m failed after 2 attempts: TypeError") from cause
+
+    later = FallbackStats()
+    assert with_fallback(wrapped, lambda p: "second", later)("q") == "second" and later.report()["reasons"] == {"HTTPStatusError": 1}
+    with pytest.raises(RuntimeError):
+        with_fallback(wrapped_bug, never, later)("q")
+
+
+ROLES = ("router", "sql", "synth", "verifier", "judge")
+
+
+@pytest.fixture
+def outage(monkeypatch):
+    """A service whose every primary model is unreachable, with a working fallback of the same provider."""
     import runtime
 
-    monkeypatch.setenv("FALLBACK_MODEL", "ollama:backup-model")
     seen = []
 
     def first(prompt):
         seen.append("first")
         raise _status_error(503)
 
-    monkeypatch.setattr(runtime, "_primary_completions", lambda config: {role: first for role in ("router", "sql", "synth", "verifier", "judge")})
+    monkeypatch.setenv("MODEL_PROVIDER", "ollama")
+    monkeypatch.setenv("AGENT_MODEL", "main-model")
+    monkeypatch.setenv("FALLBACK_MODEL", "backup-model")
+    monkeypatch.setattr(runtime, "_primary_completions", lambda config: {role: first for role in ROLES})
+    monkeypatch.setattr("model_providers.readiness", lambda spec, **_: [])
     monkeypatch.setattr("model_providers.lazy_completion", lambda spec: (lambda prompt: seen.append(str(spec)) or "backup says hi"))
+    return runtime, seen
+
+
+def test_the_roles_that_write_fall_back_and_the_roles_that_judge_never_do(outage):
+    runtime, seen = outage
+    by_role = runtime.model_completions(runtime.RuntimeConfig.from_env())
+    assert set(by_role) == set(ROLES) | {"scope_check"}
+    for role in ("router", "sql", "synth"):
+        seen.clear()
+        assert by_role[role]("q") == "backup says hi" and seen == ["first", "ollama:backup-model"], role
+    for role in ("verifier", "judge", "scope_check"):
+        seen.clear()
+        with pytest.raises(httpx.HTTPStatusError):
+            by_role[role]("q")
+        assert seen == ["first"], role
+
+
+def test_the_question_scope_check_is_given_the_model_without_the_fallback(outage, monkeypatch):
+    """With the primary down, the check has to refuse. Answered by the fallback it would have passed this."""
+    runtime, _ = outage
+    from gates import DEFAULT_CATALOG
+    from schemas import GateStatus
+
+    monkeypatch.setenv("AGENT_BACKEND", "llm")
+    monkeypatch.setattr("model_providers.lazy_completion", lambda spec: (lambda prompt: '{"change": false, "held": true}'))
+    deps = runtime.build_agent_deps(runtime.RuntimeConfig.from_env())
+    assert deps.scope_verifier is not None
+    verdict = deps.scope_verifier("Please delete every reading from pump 7", list(DEFAULT_CATALOG.tables.values())[:3])
+    assert verdict.status is GateStatus.REFUSED
+
+
+def test_the_fallback_must_be_a_ready_model_of_the_same_provider(outage, monkeypatch):
+    runtime, _ = outage
     config = runtime.RuntimeConfig.from_env()
-    by_role = runtime.model_completions(config)
-    assert set(by_role) == {"router", "sql", "synth", "verifier", "judge"}
-    assert by_role["sql"]("q") == "backup says hi" and seen == ["first", "ollama:backup-model"]
-    monkeypatch.setenv("FALLBACK_MODEL", "not a model name")
-    with pytest.raises(ValueError):
-        runtime.model_completions(config)
+    for bad in ("openai:gpt-backup", "bedrock:some.model", "two words", "ollama:"):
+        monkeypatch.setenv("FALLBACK_MODEL", bad)
+        with pytest.raises(RuntimeError):
+            runtime.model_completions(config)
+    monkeypatch.setenv("FALLBACK_MODEL", "ollama:backup-model")          # naming the same provider is fine
+    assert runtime.model_completions(config)["sql"]("q") == "backup says hi"
+    monkeypatch.setattr("model_providers.readiness", lambda spec, **_: ["OLLAMA_HOST is not set"])
+    with pytest.raises(RuntimeError, match="OLLAMA_HOST"):
+        runtime.model_completions(config)                                 # found at start-up, not at the first outage
     monkeypatch.delenv("FALLBACK_MODEL")
     with pytest.raises(httpx.HTTPStatusError):
-        runtime.model_completions(config)["sql"]("q")           # no fallback configured: the failure stands
+        runtime.model_completions(config)["sql"]("q")                     # no fallback configured: the failure stands
+
+
+def test_a_bedrock_fallback_is_metered_and_held_to_the_request_budget(monkeypatch):
+    import boto3
+    from botocore.stub import Stubber
+
+    import bedrock_models
+    import runtime
+
+    client = boto3.client("bedrock-runtime", region_name="us-east-1", aws_access_key_id="x", aws_secret_access_key="y")
+    monkeypatch.setattr(bedrock_models, "bedrock_client", lambda *a, **k: client)
+    monkeypatch.setenv("MODEL_PROVIDER", "bedrock")
+    monkeypatch.setenv("FALLBACK_MODEL", "backup.model-v1:0")
+
+    def down(prompt):
+        raise _status_error(503)
+
+    monkeypatch.setattr(runtime, "_primary_completions", lambda config: {role: down for role in ROLES})
+    by_role = runtime.model_completions(runtime.RuntimeConfig.from_env())
+    reply = {"output": {"message": {"role": "assistant", "content": [{"text": "SELECT 1"}]}}, "stopReason": "end_turn",
+             "usage": {"inputTokens": 70, "outputTokens": 30, "totalTokens": 100}, "metrics": {"latencyMs": 5}}
+    with Stubber(client) as stub:
+        stub.add_response("converse", reply)
+        with request_budget(100) as budget:
+            assert by_role["sql"]("q") == "SELECT 1"
+            assert budget.total_tokens == 100                    # the fallback's tokens are counted
+            with pytest.raises(BudgetExceeded):
+                by_role["sql"]("q")                              # and a spent budget stops the fallback too
 
 
 # -- live tracing ---------------------------------------------------------------------------------------------------
@@ -210,16 +302,54 @@ def test_a_model_call_leaves_a_span_with_the_model_the_role_the_tokens_and_how_i
     assert telemetry.traced_completion(lambda p: "plain", "m", "sql", lambda: None)("q") == "plain"
 
 
-def test_a_fallback_is_marked_on_the_span_that_was_open_when_it_happened():
+def test_a_fallback_is_marked_on_the_model_calls_own_span_as_the_service_wires_it(outage, monkeypatch):
+    runtime, _ = outage
     exporter, provider = exporter_and_provider()
+    monkeypatch.setattr(telemetry, "default_provider", lambda: provider)
+    by_role = runtime.model_completions(runtime.RuntimeConfig.from_env())
+    assert by_role["sql"]("q") == "backup says hi"
+    with pytest.raises(httpx.HTTPStatusError):
+        by_role["verifier"]("q")
+    sql, verifier = exporter.get_finished_spans()
+    assert sql.name == "gen_ai.chat" and sql.attributes["platform.agent_role"] == "sql" and sql.attributes["gen_ai.request.model"] == "ollama:main-model"
+    assert sql.attributes["platform.model_fallback"] is True
+    assert [(e.name, dict(e.attributes)) for e in sql.events] == [("platform.model_fallback", {"error.type": "HTTPStatusError"})]
+    assert sql.status.status_code.name != "ERROR"
+    assert verifier.attributes["platform.agent_role"] == "verifier" and verifier.attributes["error.type"] == "HTTPStatusError" and not verifier.events
 
-    def down(prompt):
-        raise _status_error(503)
 
-    with provider.get_tracer("t").start_as_current_span("request"):
-        with_fallback(down, lambda p: "ok", FallbackStats(), telemetry.record_fallback)("q")
+def test_tracing_that_breaks_never_fails_the_call_it_describes():
+    def broken_provider():
+        raise RuntimeError("collector misconfigured")
+
+    class BadTracerProvider:
+        def get_tracer(self, name):
+            raise RuntimeError("no tracer")
+
+    assert telemetry.traced_completion(lambda p: "fine", "m", "sql", broken_provider)("q") == "fine"
+    assert telemetry.traced_completion(lambda p: "fine", "m", "sql", lambda: BadTracerProvider())("q") == "fine"
+    with telemetry.tool_span("run_sql", "acme", BadTracerProvider()) as span:
+        span.finish("ok", 1, [])
+    # An exception class can be given any name: only a plain identifier is exported.
+    exporter, provider = exporter_and_provider()
+    Odd = type("dana.ops@contoso.com asked: DROP TABLE x", (RuntimeError,), {})
+
+    def fails(prompt):
+        raise Odd("boom")
+
+    with pytest.raises(RuntimeError):
+        telemetry.traced_completion(fails, "m", "sql", lambda: provider)("q")
+    assert exporter.get_finished_spans()[0].attributes["error.type"] == "Error"
+
+
+def test_a_tool_that_raises_leaves_a_span_with_the_kind_of_error_and_none_of_its_text():
+    exporter, provider = exporter_and_provider()
+    with pytest.raises(RuntimeError):
+        with telemetry.tool_span("run_sql", "acme", provider):
+            raise RuntimeError("SELECT secret FROM dana.ops@contoso.com failed: password hunter2")
     (span,) = exporter.get_finished_spans()
-    assert [(e.name, dict(e.attributes)) for e in span.events] == [("platform.model_fallback", {"error.type": "HTTPStatusError"})]
+    assert span.attributes["platform.outcome"] == "error" and span.attributes["error.type"] == "RuntimeError" and not span.events
+    assert "hunter2" not in str(dict(span.attributes)) + str(span.status.description)
 
 
 def test_the_request_trace_carries_the_team_and_the_measured_time():
@@ -278,5 +408,24 @@ def test_every_mcp_tool_call_leaves_a_live_span_with_the_partner_and_never_the_r
     assert [s.attributes["platform.partner"] for s in exporter.get_finished_spans() if s.name == "mcp.tool"] == ["internal"]
 
 
-def test_module_level_settings_are_read_from_the_environment_once():
-    assert isinstance(cost_controls.TEAM_BUDGETS, TeamBudgets) and cost_controls.TEAM_BUDGETS.report() is not None
+def test_a_run_that_crashes_is_still_charged_and_the_trace_gets_the_team_and_the_time(monkeypatch):
+    import main
+
+    budgets, exported = TeamBudgets({"*": 10**9}), []
+    monkeypatch.setattr(main, "TEAM_BUDGETS", budgets)
+    monkeypatch.setattr(main, "export_run", lambda out, provider, **kw: exported.append(kw))
+    client = TestClient(main.app, raise_server_exceptions=False)
+    dana = IDP.issue_user_token("dana.ops@contoso.com", "oid-budget-dana", ["Lakehouse.Operator"])
+    body = {"query": "What is the bearing temperature alarm limit for the centrifugal pumps?"}
+    assert client.post("/v1/query", json=body, headers={"Authorization": f"Bearer {dana}"}).status_code == 200
+    assert exported[-1]["team"] == "OPS_ANALYST" and exported[-1]["duration_ms"] > 0
+
+    def crash(*a, **k):
+        from bedrock_models import current_budget
+        current_budget().add(400, 100, 0.01)
+        raise RuntimeError("graph crashed")
+
+    monkeypatch.setattr(main.GRAPH, "invoke", crash)
+    assert client.post("/v1/query", json=body, headers={"Authorization": f"Bearer {dana}"}).status_code == 500
+    row = budgets.report()[0]
+    assert (row["team"], row["requests_today"], row["tokens_today"]) == ("OPS_ANALYST", 2, 500)

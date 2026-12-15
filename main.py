@@ -45,7 +45,7 @@ from auth import (
 from gates import MCP_TOOL_REGISTRY
 from graph import build_graph
 from bedrock_models import METER, request_budget
-from cost_controls import FALLBACKS, TEAM_BUDGETS, TeamBudgetExceeded
+from cost_controls import FALLBACKS, TeamBudgetExceeded, TeamBudgets
 from telemetry import default_provider, export_run
 from persistence import forget_thread, make_checkpointer
 from runtime import RuntimeConfig, build_agent_deps, catalog_problems
@@ -258,6 +258,9 @@ def _release(thread_id: str) -> None:
 _load_holds()
 
 
+TEAM_BUDGETS = TeamBudgets.from_env()      # malformed limits stop this service from starting; nothing else reads them
+
+
 def _run(query: str, ctx: AuthContext, include_audit: bool) -> QueryResponse:
     state = new_state(query)
     state["auth_context"] = ctx.model_dump(mode="json")
@@ -326,8 +329,7 @@ def usage_report(caller: AuthContext = Depends(current_user)) -> dict[str, Any]:
     if caller.snowflake_role != APP_ROLE_TO_SNOWFLAKE_ROLE[REVIEWER_ROLE]:
         raise HTTPException(status.HTTP_403_FORBIDDEN, f"Usage reporting requires the {REVIEWER_ROLE} role.")
     return {"usage": METER.report(), "teams": TEAM_BUDGETS.report(),
-            "fallbacks": {"primary_ok": FALLBACKS.primary_ok, "fell_back": FALLBACKS.fell_back, "both_failed": FALLBACKS.both_failed,
-                          "reasons": dict(FALLBACKS.reasons)}}
+            "fallbacks": FALLBACKS.report()}
 
 
 @app.get("/v1/tools")
@@ -415,6 +417,12 @@ def review(
         if snapshot.values.get("principal") == reviewer.principal:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "Reviewers cannot approve their own requests.")
         paused = False
+        # A resumed run is checked against, and charged to, the reviewer's team: the stored run keeps the
+        # requester's name but not their role.
+        try:
+            TEAM_BUDGETS.check(reviewer.snowflake_role)
+        except TeamBudgetExceeded as err:
+            raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, str(err)) from None
         with request_budget() as budget:  # a resumed run can call models too
             try:
                 out = GRAPH.invoke(
@@ -431,7 +439,7 @@ def review(
         "review.done thread_id=%s reviewer=%s approved=%s status=%s",
         thread_id, reviewer.principal, body.approved, out.get("gate_status"),
     )
-    export_run(out, default_provider(), usage=budget.summary())
+    export_run(out, default_provider(), usage=budget.summary(), team=reviewer.snowflake_role)
     return _to_response(thread_id, out, include_audit, budget.summary())
 
 
