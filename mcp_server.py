@@ -13,7 +13,7 @@ These tools return evidence, not answers. A client that writes prose from
 the evidence is responsible for its own grounding; the Strands agent and
 the LangGraph workflow in this repository add the citation gate for that.
 
-With MCP_PARTNERS_FILE set, the server is for other organisations' agents: see tenancy.py.
+With MCP_TENANCY=partners and MCP_PARTNERS_FILE, the server is for other organisations' agents: see tenancy.py.
 
 Run:  python mcp_server.py      (streamable HTTP; set MCP_RESOURCE_URL and MCP_ISSUER_URL)
 """
@@ -46,6 +46,7 @@ class PlatformTokenVerifier:
     token. The resulting identity is kept only until the token expires."""
 
     def __init__(self, idp: IdentityProvider | None = None, resource_url: str | None = None) -> None:
+        self.partner_surface = False      # set by build_server when tenancy is on: only then are partner identities accepted
         self._idp = idp or ACTIVE_IDP
         self._resource_url = resource_url
         self._contexts: dict[str, AuthContext] = {}
@@ -73,7 +74,7 @@ class PlatformTokenVerifier:
                 ctx = None
         if ctx is None:
             try:
-                ctx = authenticate_user(token, idp=self._idp)
+                ctx = authenticate_user(token, idp=self._idp, partner_surface=self.partner_surface)
             except AuthError:
                 return None
             with self._lock:
@@ -91,6 +92,7 @@ def build_server(deps: AgentDeps | None = None, verifier: PlatformTokenVerifier 
     deps = deps or AgentDeps()
     resource_url = os.environ.get("MCP_RESOURCE_URL", "http://127.0.0.1:8000/mcp")
     verifier = verifier or PlatformTokenVerifier(resource_url=resource_url)
+    verifier.partner_surface = tenancy is not None
     server = MCPServer(
         name="enterprise-ai-platform",
         instructions=("Governed, read-only access to the lakehouse and to operating procedures. Every call runs as the signed-in user. "
@@ -110,16 +112,18 @@ def build_server(deps: AgentDeps | None = None, verifier: PlatformTokenVerifier 
         ctx = verifier.context_for(access.token) if access else None
         if ctx is None:
             raise PermissionError("Not authenticated.")
-        trace_id, partner = secrets.token_hex(16), None
-        if tenancy is not None:
-            partner, ctx, refusal = tenancy.admit(ctx, tool, trace_id)
-            if refusal:
-                return refusal
-        ledger = RunLedger(query=text, ctx=ctx, trace_id=trace_id)
-        reply = run(ledger)
-        if tenancy is not None and partner is not None:
-            tenancy.finish(partner, ctx, tool, trace_id, reply, len(ledger.rows))
-        return reply
+        trace_id = secrets.token_hex(16)
+        if tenancy is None:
+            return run(RunLedger(query=text, ctx=ctx, trace_id=trace_id))
+        admitted = tenancy.admit(ctx, tool, trace_id)
+        if admitted.refusal:
+            return admitted.refusal
+        ledger, reply = RunLedger(query=text, ctx=admitted.ctx, trace_id=trace_id), None
+        try:
+            reply = tenancy.worded_for_a_partner(run(ledger), admitted.ctx)
+            return reply
+        finally:        # also when the tool raised: the allowance is settled and the call is on record
+            tenancy.finish(admitted, tool, trace_id, reply, len(ledger.rows))
 
     @server.tool()
     def find_tables(question: str) -> str:
@@ -146,7 +150,8 @@ if __name__ == "__main__":
 
     config = RuntimeConfig.from_env()
     deps = build_agent_deps(config)
-    if (os.environ.get("APP_ENV", "").strip().lower() or "production") not in {"dev", "development", "local", "test"}:  # unset means production
+    production = (os.environ.get("APP_ENV", "").strip().lower() or "production") not in {"dev", "development", "local", "test"}  # unset means production
+    if production:
         # Fail closed: this server reads the same data as the API, so it refuses the same stand-ins.
         skip = ("AGENT_BACKEND", "MODEL_PROVIDER", "SYNTHESIS_MODE", "CHECKPOINT_BACKEND")
         problems = [p for p in config.production_problems() if not p.startswith(skip)] + catalog_problems(config, deps.catalog)
@@ -154,12 +159,12 @@ if __name__ == "__main__":
             problems.append("IDENTITY_PROVIDER=agentcore or entra (the simulated provider signs its own tokens)")
         if problems:
             raise SystemExit("The MCP server will not start in production without: " + "; ".join(problems))
-    # MCP_PARTNERS_FILE turns this into a server for other organisations: only registered partners are admitted,
-    # each inside its own grant and allowances. Unset, every authenticated caller of this organisation is served.
-    partners_file = os.environ.get("MCP_PARTNERS_FILE", "").strip()
-    tenancy = None
-    if partners_file:
-        from tenancy import load_partners
+    # MCP_TENANCY=partners with MCP_PARTNERS_FILE makes this a server for other organisations: only registered
+    # partners are admitted, each inside its own grant and allowances. In production it must be said either way.
+    from tenancy import tenancy_from_env
 
-        tenancy = Tenancy(load_partners(partners_file))
+    try:
+        tenancy = tenancy_from_env(production)
+    except (ValueError, KeyError, TypeError, OSError) as err:
+        raise SystemExit(f"The MCP server will not start: {err}") from None
     build_server(deps, tenancy=tenancy).run(transport="streamable-http")
