@@ -28,3 +28,5 @@ opentelemetry-exporter-otlp-proto-http>=1.40
 # litellm        litellm:<model>
 # optional: Snowflake warehouse and retriever (WAREHOUSE_BACKEND=snowflake, RETRIEVER_BACKEND=snowflake)
 # snowflake-connector-python
+# shared_state.py: only imported when STATE_STORE is a redis:// address
+redis>=5,<9

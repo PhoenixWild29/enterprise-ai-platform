@@ -1,6 +1,8 @@
 -r requirements.txt
 # tests
 pytest>=8
+# an in-process Redis emulator for tests/test_shared_state.py (no server is contacted)
+fakeredis>=2.26,<3
 # local SQL engine for the quality evaluation (quality_eval.py)
 duckdb>=1.1
 # phase 4: only for the network in the detector comparison (telemetry_model.py); the detector itself, anomaly.ContextModel,

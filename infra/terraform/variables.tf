@@ -158,7 +158,7 @@ variable "api_desired_count" {
 
   validation {
     condition     = var.api_desired_count == 1
-    error_message = "The API keeps human-review holds and team budgets in one process's memory. Run one task until those are in a shared store."
+    error_message = "Team budgets can be shared (state_store), but human-review holds are serialised and the token vault is kept inside one API process. Run one task until those are shared too."
   }
 }
 
@@ -169,7 +169,7 @@ variable "mcp_desired_count" {
 
   validation {
     condition     = var.mcp_desired_count == 1
-    error_message = "The MCP server keeps partner allowances in one process's memory. Run one task until those are in a shared store."
+    error_message = "Partner allowances can be shared (state_store), but MCP sessions live in one process and the load balancer has no session affinity. Run one task until that is solved."
   }
 }
 
@@ -234,4 +234,20 @@ variable "logs_kms_key_arn" {
   type        = string
   default     = null
   description = "KMS key for the CloudWatch log groups. Its key policy must allow the CloudWatch Logs service; the image repository's key usually does not."
+}
+
+variable "state_store" {
+  type        = string
+  default     = "memory"
+  description = "Where partner allowances, team budgets and the A2A per-caller limit are counted (STATE_STORE): memory, or a redis:// or rediss:// address that both services can reach. No Redis is created here and none has been tested against; a URL that carries a password belongs in service_secret_arns as STATE_STORE instead."
+
+  validation {
+    condition     = var.state_store == "memory" || (can(regex("^rediss?://[^@?#[:space:]]+$", var.state_store)))
+    error_message = "state_store is memory, or a redis:// or rediss:// address with no credentials and no query string in it."
+  }
+
+  validation {
+    condition     = length(var.state_store) > 0 && !contains(keys(var.environment), "STATE_STORE")
+    error_message = "Set the store with state_store (or as a secret in service_secret_arns), not in environment: an entry there would be overridden."
+  }
 }

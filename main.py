@@ -45,7 +45,7 @@ from auth import (
 from gates import MCP_TOOL_REGISTRY
 from graph import build_graph
 from bedrock_models import METER, request_budget
-from cost_controls import FALLBACKS, TeamBudgetExceeded, TeamBudgets
+from cost_controls import FALLBACKS, TeamBudgetExceeded, TeamBudgets, TeamBudgetUnavailable
 from telemetry import default_provider, export_run
 from persistence import forget_thread, make_checkpointer
 from runtime import RuntimeConfig, build_agent_deps, catalog_problems
@@ -272,6 +272,9 @@ def _run(query: str, ctx: AuthContext, include_audit: bool) -> QueryResponse:
     except TeamBudgetExceeded as err:
         logger.warning("query.team_budget_refused team=%s", team)
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, str(err)) from None
+    except TeamBudgetUnavailable as err:      # the shared store is down: refuse, do not run unmetered
+        logger.error("query.team_budget_unavailable team=%s", team)
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(err)) from None
     started = time.perf_counter()
     with request_budget() as budget:  # token ceiling for every model call this request makes
         try:
@@ -328,8 +331,11 @@ def usage_report(caller: AuthContext = Depends(current_user)) -> dict[str, Any]:
     """Token and cost totals by role and model since this process started (admins only)."""
     if caller.snowflake_role != APP_ROLE_TO_SNOWFLAKE_ROLE[REVIEWER_ROLE]:
         raise HTTPException(status.HTTP_403_FORBIDDEN, f"Usage reporting requires the {REVIEWER_ROLE} role.")
-    return {"usage": METER.report(), "teams": TEAM_BUDGETS.report(),
-            "fallbacks": FALLBACKS.report()}
+    try:
+        teams: list[dict[str, Any]] | None = TEAM_BUDGETS.report()
+    except Exception:  # noqa: BLE001
+        teams = None                          # the shared store is down or damaged: say so, do not report zeros
+    return {"usage": METER.report(), "teams": teams, "fallbacks": FALLBACKS.report()}
 
 
 @app.get("/v1/tools")
@@ -423,6 +429,8 @@ def review(
             TEAM_BUDGETS.check(reviewer.snowflake_role)
         except TeamBudgetExceeded as err:
             raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, str(err)) from None
+        except TeamBudgetUnavailable as err:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(err)) from None
         with request_budget() as budget:  # a resumed run can call models too
             try:
                 out = GRAPH.invoke(
