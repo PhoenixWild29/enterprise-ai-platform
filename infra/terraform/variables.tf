@@ -242,7 +242,12 @@ variable "state_store" {
   description = "Where partner allowances, team budgets and the A2A per-caller limit are counted (STATE_STORE): memory, or a redis:// or rediss:// address that both services can reach. No Redis is created here and none has been tested against; a URL that carries a password belongs in service_secret_arns as STATE_STORE instead."
 
   validation {
-    condition     = var.state_store == "memory" || (can(regex("^rediss?://[^@[:space:]]+$", var.state_store)))
-    error_message = "state_store is memory, or a redis:// or rediss:// address with no credentials in it."
+    condition     = var.state_store == "memory" || (can(regex("^rediss?://[^@?#[:space:]]+$", var.state_store)))
+    error_message = "state_store is memory, or a redis:// or rediss:// address with no credentials and no query string in it."
+  }
+
+  validation {
+    condition     = !contains(keys(var.environment), "STATE_STORE")
+    error_message = "Set the store with state_store (or as a secret in service_secret_arns), not in environment: an entry there would be overridden."
   }
 }

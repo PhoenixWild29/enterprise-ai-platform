@@ -45,7 +45,6 @@ from auth import (
 from gates import MCP_TOOL_REGISTRY
 from graph import build_graph
 from bedrock_models import METER, request_budget
-from shared_state import StateUnavailable
 from cost_controls import FALLBACKS, TeamBudgetExceeded, TeamBudgets, TeamBudgetUnavailable
 from telemetry import default_provider, export_run
 from persistence import forget_thread, make_checkpointer
@@ -334,8 +333,8 @@ def usage_report(caller: AuthContext = Depends(current_user)) -> dict[str, Any]:
         raise HTTPException(status.HTTP_403_FORBIDDEN, f"Usage reporting requires the {REVIEWER_ROLE} role.")
     try:
         teams: list[dict[str, Any]] | None = TEAM_BUDGETS.report()
-    except StateUnavailable:
-        teams = None                          # the shared store is down: say so, do not report zeros
+    except Exception:  # noqa: BLE001
+        teams = None                          # the shared store is down or damaged: say so, do not report zeros
     return {"usage": METER.report(), "teams": teams, "fallbacks": FALLBACKS.report()}
 
 

@@ -13,6 +13,7 @@ Simulated: no real spend has been measured with this.
 """
 
 import json
+import math
 import os
 import threading
 import time
@@ -20,7 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from shared_state import MemoryStore, StateStore, StateUnavailable, configured_store
+from shared_state import MemoryStore, StateStore, configured_store
 
 DAY = 86400.0
 Completion = Callable[[str], str]
@@ -85,8 +86,8 @@ class TeamBudgets:
         if limit is None:
             return                                        # no allowance to check: nothing to read
         try:
-            used = _spend(self._store.read(f"team:{team}"), self._day())["tokens"]
-        except StateUnavailable:
+            used = int(_spend(self._store.read(f"team:{team}"), self._day())["tokens"])
+        except Exception:  # noqa: BLE001 - unreachable, or a stored value of the wrong shape: refuse either way
             raise TeamBudgetUnavailable("Model allowances cannot be checked right now. Try again shortly.") from None
         if used >= limit:
             raise TeamBudgetExceeded("Your team's daily model allowance is used up. It resets at 00:00 UTC.")
@@ -101,19 +102,21 @@ class TeamBudgets:
             spend["requests"] += 1
             spend["tokens"] += int(usage.get("total_tokens") or 0)
             cost = usage.get("estimated_cost_usd")
-            if cost is None and usage.get("model_calls"):
-                spend["unpriced_requests"] += 1
-            spend["cost_usd"] += float(cost or 0.0)
+            priced = isinstance(cost, (int, float)) and math.isfinite(cost)
+            if not priced and (cost is not None or usage.get("model_calls")):
+                spend["unpriced_requests"] += 1          # no price, or a price that is not a number: reported as unknown
+            spend["cost_usd"] += float(cost) if priced else 0.0
             return spend, None
 
         try:
             self._store.update(f"team:{team}", add)
-        except StateUnavailable:
+        except Exception as err:  # noqa: BLE001 - must not raise: this runs in a finally, after the answer exists
             import logging
 
-            logging.getLogger(__name__).error("cost.spend_lost team=%s tokens=%s", team, usage.get("total_tokens"))
+            logging.getLogger(__name__).error("cost.spend_lost team=%s tokens=%s error=%s", team, usage.get("total_tokens"), type(err).__name__)
 
     def report(self) -> list[dict[str, Any]]:
+        """Teams that have been charged today or earlier. Raises StateUnavailable if the store cannot be read."""
         day, rows = self._day(), []
         for key in self._store.keys("team:"):
             team, s = key[len("team:"):], _spend(self._store.read(key), day)

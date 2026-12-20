@@ -7,7 +7,7 @@ This module is the store those counters now live in, behind one operation:
     store.update(key, fn)      read the value at key, apply fn, write the result: all or nothing, one at a time
 
 `fn` takes the current value (a JSON-compatible dict, or None) and returns (new value, result). It must be
-quick and must do nothing else: a backend may run it more than once before one attempt is kept. Keeping the
+quick and must do nothing else: a backend may run it more than once, and keeps exactly one attempt. Keeping the
 rules in `fn`, in Python, means the allowance logic is written once and every backend only has to get the
 read-modify-write right. tests/test_shared_state.py holds each backend to the same contract.
 
@@ -18,8 +18,14 @@ Backends, chosen by STATE_STORE:
   redis://<host>...      optimistic transactions (WATCH / MULTI / EXEC). For replicas across hosts. Tested against an
                          emulator (fakeredis), NOT against a Redis server.
 
-If the store cannot be reached, `update` raises StateUnavailable. Every caller treats that as a refusal: a
-limit that cannot be checked is not a limit that was passed.
+If the store cannot be reached, or holds something that is not a value it wrote, `update` raises
+StateUnavailable. Every caller treats that as a refusal: a limit that cannot be checked is not a limit that was
+passed. A value that is simply gone is different: it reads as "nothing used yet". Whoever can delete from the
+store can restore an allowance, and so can a Redis that evicts or loses keys.
+
+Each replica uses its own clock for day rollover, the one-minute window and lease expiry. Clocks that disagree by
+seconds shorten those by seconds; a clock that is wrong by more than a lease's length frees other replicas' leases.
+STATE_STORE unset means `memory`, in production too: nothing here knows how many replicas are running.
 
 What this does not make shared: human-review holds (persistence.py has its own Postgres option), the per-process
 token vault, A2A tasks, and MCP sessions. A service is not safe to scale out on this alone.
@@ -59,6 +65,20 @@ def _checked(value: Value) -> str | None:
     return json.dumps(value, allow_nan=False, separators=(",", ":"))
 
 
+def _decoded(text: str | bytes | None) -> Value:
+    """A stored value back as a dict. Anything else in the store is damage, and damage is not "no usage yet":
+    reading it as empty would hand back a full allowance."""
+    if text is None:
+        return None
+    try:
+        value = json.loads(text)
+    except (ValueError, UnicodeDecodeError):
+        raise StateUnavailable("a stored value could not be read") from None
+    if not isinstance(value, dict):
+        raise StateUnavailable("a stored value has the wrong shape")
+    return value
+
+
 class MemoryStore:
     """This process only. One lock for all keys: the updates are a few dictionary operations."""
 
@@ -69,7 +89,7 @@ class MemoryStore:
     def update(self, key: str, fn: "Update[T]") -> T:
         with self._lock:
             current = self._values.get(key)
-            new, result = fn(json.loads(current) if current is not None else None)
+            new, result = fn(_decoded(current))
             text = _checked(new)                 # checked before anything is written: a bad value changes nothing
             if text is None:
                 self._values.pop(key, None)
@@ -80,7 +100,7 @@ class MemoryStore:
     def read(self, key: str) -> Value:
         with self._lock:
             current = self._values.get(key)
-        return json.loads(current) if current is not None else None
+        return _decoded(current)
 
     def keys(self, prefix: str) -> list[str]:
         with self._lock:
@@ -116,7 +136,7 @@ class SqliteStore:
             raise StateUnavailable(f"state store is busy or unreadable ({type(err).__name__})") from None
         try:
             row = conn.execute("SELECT value FROM state WHERE key = ?", (key,)).fetchone()
-            new, result = fn(json.loads(row[0]) if row else None)
+            new, result = fn(_decoded(row[0] if row else None))
             text = _checked(new)
             if text is None:
                 conn.execute("DELETE FROM state WHERE key = ?", (key,))
@@ -144,7 +164,7 @@ class SqliteStore:
             row = self._connection().execute("SELECT value FROM state WHERE key = ?", (key,)).fetchone()
         except sqlite3.Error as err:
             raise StateUnavailable(f"state store read failed ({type(err).__name__})") from None
-        return json.loads(row[0]) if row else None
+        return _decoded(row[0] if row else None)
 
     def keys(self, prefix: str) -> list[str]:
         try:
@@ -165,8 +185,21 @@ class RedisStore:
     """Replicas across hosts. Each update watches the key, computes the new value, and writes it only if nobody
     else wrote in between; otherwise it starts again. `fn` can therefore run several times for one update.
 
-    Tested against fakeredis only. Not tested: a real server, a cluster, failover, or what a network partition
-    does to a transaction that was sent but not acknowledged."""
+    A reply can be lost after the server has already applied the write, and the client reports that the same way
+    as "someone else wrote first". So every write carries a mark that is unique to the update, and a retry that
+    finds its own mark in the store knows the write landed and stops there instead of applying `fn` on top of
+    itself. For the same reason a value is never deleted outright: an emptied key holds the mark and no value,
+    and expires shortly after.
+
+    One update gives up after UPDATE_SECONDS in all, whatever the cause.
+
+    Tested against fakeredis, plus a scripted lost reply. Not tested: a real server, a cluster, failover. Counters
+    here are only as durable as the server: with eviction allowed, no persistence, or a failover to a replica
+    that is behind, a key can vanish, and a vanished counter reads as an unused allowance. Run it with
+    `maxmemory-policy noeviction` and persistence."""
+
+    UPDATE_SECONDS = 5.0
+    EMPTIED_TTL_SECONDS = 120
 
     def __init__(self, client: Any, prefix: str = "eap:", ttl_seconds: int = KEY_TTL_SECONDS) -> None:
         self._client, self._prefix, self._ttl = client, prefix, ttl_seconds
@@ -175,56 +208,84 @@ class RedisStore:
     def from_url(cls, url: str) -> "RedisStore":
         import redis                                   # only when this backend is chosen
 
-        return cls(redis.Redis.from_url(url, socket_timeout=2.0, socket_connect_timeout=2.0, decode_responses=True))
+        try:
+            client = redis.Redis.from_url(url, socket_timeout=2.0, socket_connect_timeout=2.0, decode_responses=True)
+        except Exception:  # noqa: BLE001 - the library's message can quote part of the address, password included
+            raise ValueError("STATE_STORE is not a usable redis:// address.") from None
+        return cls(client)
+
+    @staticmethod
+    def _opened(text: str | bytes | None) -> tuple[str | None, Value]:
+        """(mark of the update that wrote it, value)."""
+        envelope = _decoded(text)
+        if envelope is None:
+            return None, None
+        value = envelope.get("v")
+        if not isinstance(envelope.get("m"), str) or not (value is None or isinstance(value, dict)):
+            raise StateUnavailable("a stored value has the wrong shape")
+        return envelope["m"], value
 
     def update(self, key: str, fn: "Update[T]") -> T:
+        import secrets
+
         import redis
 
-        name = self._prefix + key
-        try:
-            with self._client.pipeline() as pipe:
-                for _ in range(MAX_ATTEMPTS):
-                    try:
-                        pipe.watch(name)
-                        current = pipe.get(name)
-                        if isinstance(current, bytes):
-                            current = current.decode()
-                        new, result = fn(json.loads(current) if current is not None else None)
-                        text = _checked(new)
-                        pipe.multi()
-                        if text is None:
-                            pipe.delete(name)
-                        else:
-                            pipe.set(name, text, ex=self._ttl)
-                        pipe.execute()
-                        return result
-                    except redis.WatchError:
-                        continue                         # someone else wrote first: read again and redo
-        except redis.RedisError as err:
-            raise StateUnavailable(f"state store is unreachable ({type(err).__name__})") from None
-        raise StateUnavailable("state store was too contended to update")
+        name, mark, deadline = self._prefix + key, secrets.token_hex(8), time.monotonic() + self.UPDATE_SECONDS
+        sent, result = False, None
+        for _ in range(MAX_ATTEMPTS):
+            if time.monotonic() >= deadline:
+                break
+            try:
+                pipe = self._client.pipeline()
+            except Exception as err:  # noqa: BLE001
+                raise StateUnavailable(f"state store is unreachable ({type(err).__name__})") from None
+            try:
+                try:
+                    pipe.watch(name)
+                    written_by, current = self._opened(pipe.get(name))
+                except redis.WatchError:
+                    continue                                 # the connection dropped while watching: look again
+                except StateUnavailable:
+                    raise
+                except Exception as err:  # noqa: BLE001 - not only RedisError: the client raises others on a bad handshake
+                    raise StateUnavailable(f"state store is unreachable ({type(err).__name__})") from None
+                if sent and written_by == mark:
+                    return result                            # an earlier attempt landed; only its reply was lost
+                new, result = fn(current)                    # the rule's own exceptions pass straight through
+                text = _checked(new)
+                envelope = json.dumps({"m": mark, "v": new}, allow_nan=False, separators=(",", ":"))
+                try:
+                    pipe.multi()
+                    pipe.set(name, envelope, ex=self._ttl if text is not None else self.EMPTIED_TTL_SECONDS)
+                    sent = True
+                    pipe.execute()
+                    return result
+                except redis.WatchError:
+                    continue                                 # someone else wrote first, or the reply was lost: read again
+                except Exception as err:  # noqa: BLE001
+                    raise StateUnavailable(f"state store is unreachable ({type(err).__name__})") from None
+            finally:
+                try:
+                    pipe.reset()
+                except Exception:  # noqa: BLE001
+                    pass
+        raise StateUnavailable("state store was too slow or too contended to update")
 
     def read(self, key: str) -> Value:
-        import redis
-
         try:
             current = self._client.get(self._prefix + key)
-        except redis.RedisError as err:
+        except Exception as err:  # noqa: BLE001
             raise StateUnavailable(f"state store is unreachable ({type(err).__name__})") from None
-        if isinstance(current, bytes):
-            current = current.decode()
-        return json.loads(current) if current is not None else None
+        return self._opened(current)[1]
 
     def keys(self, prefix: str) -> list[str]:
-        import redis
-
         try:
             literal = "".join("\\" + c if c in "*?[]\\" else c for c in self._prefix + prefix)      # glob characters matched as themselves
-            found = self._client.scan_iter(match=literal + "*", count=500)
-            names = [n.decode() if isinstance(n, bytes) else n for n in found]
-        except redis.RedisError as err:
+            names = [n.decode() if isinstance(n, bytes) else n for n in self._client.scan_iter(match=literal + "*", count=500)]
+            values = self._client.mget(names) if names else []
+        except Exception as err:  # noqa: BLE001
             raise StateUnavailable(f"state store is unreachable ({type(err).__name__})") from None
-        return sorted(n[len(self._prefix):] for n in names)
+        return sorted(n[len(self._prefix):] for n, text in zip(names, values, strict=True) if text is not None and self._opened(text)[1] is not None)
 
 
 LEASE_SECONDS = 900.0
@@ -275,8 +336,8 @@ class Leases:
 def store_from_url(setting: str) -> StateStore:
     """`memory`, `sqlite:///<path>` or `redis://...` (also `rediss://`). Anything else is refused: a misspelt
     setting that fell back to memory would quietly give every replica its own counters."""
-    setting = setting.strip()
-    if setting in ("", "memory"):
+    setting = setting.strip() or "memory"
+    if setting == "memory":
         return MemoryStore()
     if setting.startswith("sqlite:///"):
         path = setting[len("sqlite:///"):]
@@ -295,7 +356,7 @@ _configured_lock = threading.Lock()
 def configured_store() -> StateStore:
     """The store named by STATE_STORE, built once per setting."""
     global _configured
-    setting = os.environ.get("STATE_STORE", "").strip()
+    setting = os.environ.get("STATE_STORE", "").strip() or "memory"
     with _configured_lock:
         if _configured is None or _configured[0] != setting:
             _configured = (setting, store_from_url(setting))

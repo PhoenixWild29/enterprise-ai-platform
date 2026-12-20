@@ -72,6 +72,7 @@ MAX_QUESTION = 4000                 # the API's own limit (main.QueryRequest)
 MAX_BODY_BYTES = 64 * 1024
 MAX_WORKFLOWS = 8                   # questions running at once, in their own threads, apart from sign-in checks
 MAX_IN_FLIGHT_PER_CALLER = 2
+MAX_STORE_CALLS = 8
 MAX_TASKS = 2000
 TASK_TTL_SECONDS = 3600.0
 NOT_AUTHENTICATED = "Not authenticated."
@@ -203,6 +204,7 @@ class PlatformExecutor(AgentExecutor):
         # Per caller, across every replica that shares the store. A lease outlives a crashed process by at most
         # LEASE_SECONDS; a question still running after that long is no longer counted.
         self._running = Leases(store if store is not None else configured_store(), MAX_IN_FLIGHT_PER_CALLER)
+        self._store_calls = anyio.CapacityLimiter(MAX_STORE_CALLS)  # their own threads too: a slow store must not hold up sign-in
 
     def _governed_run(self, question: str, caller: AuthContext) -> dict[str, Any]:
         """The workflow as the API runs it (main._run): team allowance, per-request token ceiling, trace."""
@@ -241,7 +243,7 @@ class PlatformExecutor(AgentExecutor):
                 await updater.reject(say(f"Send one question of up to {MAX_QUESTION} characters as plain text."))
                 return
             try:
-                lease = await anyio.to_thread.run_sync(self._running.acquire, owner)     # the store may be on the network
+                lease = await anyio.to_thread.run_sync(self._running.acquire, owner, limiter=self._store_calls)   # the store may be on the network
             except StateUnavailable:
                 logger.error("a2a.limits_unavailable caller=%s", caller.token_fingerprint)
                 await updater.reject(say("Limits cannot be checked right now. Try again shortly."))
@@ -254,9 +256,9 @@ class PlatformExecutor(AgentExecutor):
             finally:
                 with anyio.CancelScope(shield=True):                 # a cancelled request still gives its place back
                     try:
-                        await anyio.to_thread.run_sync(self._running.release, owner, lease)
-                    except StateUnavailable:
-                        logger.error("a2a.release_lost caller=%s", caller.token_fingerprint)   # the lease expires on its own
+                        await anyio.to_thread.run_sync(self._running.release, owner, lease, limiter=self._store_calls)
+                    except Exception as err:  # noqa: BLE001 - the lease expires on its own; the answer is not lost over it
+                        logger.error("a2a.release_lost caller=%s error=%s", caller.token_fingerprint, type(err).__name__)
             status = GateStatus(outcome.get("gate_status", GateStatus.REFUSED))
             if outcome.get("__interrupt__") or status is GateStatus.HITL_REVIEW:
                 await updater.reject(say("This answer needs human review and was withheld. Ask through the platform's own interface to have it reviewed."))

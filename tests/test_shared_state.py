@@ -99,44 +99,48 @@ def test_no_update_is_lost_between_threads(store):
 
 # -- SQLite: real processes ------------------------------------------------------------------------------------------
 
-def _hammer(path, times):
-    s = SqliteStore(path)
+def _hammer(path, times, together):
+    s = SqliteStore(path, busy_seconds=30)
+    together.wait(60)                                  # all processes start writing at the same moment
     for _ in range(times):
         s.update("hits", add(1))
 
 
-def _admit_from_another_process(path, results):
-    limits = PartnerLimits(store=SqliteStore(path))
-    acme = partner(calls_per_minute=1000, calls_per_day=30)
-    results.put(sum(1 for _ in range(20) if limits.admit(acme, "search_manuals")[0] is None))
+def _admit_from_another_process(path, results, together):
+    limits = PartnerLimits(store=SqliteStore(path, busy_seconds=30))
+    acme = partner(calls_per_minute=10**6, calls_per_day=1500)
+    together.wait(60)
+    results.put(sum(1 for _ in range(1000) if limits.admit(acme, "search_manuals")[0] is None))
 
 
 def test_separate_processes_sharing_a_sqlite_file_lose_no_update(tmp_path):
     path = str(tmp_path / "state.db")
     SqliteStore(path)
     ctx = multiprocessing.get_context("spawn")
-    workers = [ctx.Process(target=_hammer, args=(path, 100)) for _ in range(4)]
+    together = ctx.Barrier(4)
+    workers = [ctx.Process(target=_hammer, args=(path, 1500, together)) for _ in range(4)]
     for w in workers:
         w.start()
     for w in workers:
-        w.join(60)
+        w.join(120)
     assert [w.exitcode for w in workers] == [0, 0, 0, 0]
-    assert SqliteStore(path).read("hits") == {"n": 400}
+    assert SqliteStore(path).read("hits") == {"n": 6000}
 
 
 def test_separate_processes_share_one_partner_allowance(tmp_path):
-    """Three processes each try 20 calls against a daily allowance of 30. In memory each would allow 20."""
+    """Three processes each try 1000 calls against a daily allowance of 1500. In memory each would allow 1000.
+    Checked by removing the transaction from SqliteStore.update: both of these tests then fail."""
     path = str(tmp_path / "state.db")
     SqliteStore(path)
     ctx = multiprocessing.get_context("spawn")
-    results = ctx.Queue()
-    workers = [ctx.Process(target=_admit_from_another_process, args=(path, results)) for _ in range(3)]
+    results, together = ctx.Queue(), ctx.Barrier(3)
+    workers = [ctx.Process(target=_admit_from_another_process, args=(path, results, together)) for _ in range(3)]
     for w in workers:
         w.start()
-    admitted = [results.get(timeout=60) for _ in workers]
+    admitted = [results.get(timeout=120) for _ in workers]
     for w in workers:
-        w.join(60)
-    assert sum(admitted) == 30
+        w.join(120)
+    assert sum(admitted) == 1500 and max(admitted) < 1500
 
 
 def test_a_sqlite_store_that_cannot_be_used_is_unavailable_not_empty(tmp_path):
@@ -172,7 +176,7 @@ def test_redis_redoes_an_update_when_someone_else_wrote_first():
     def slow_add(value):
         calls.append(value)
         if len(calls) == 1:
-            client.set("eap:a", '{"n":10}')                                  # another replica writes between read and write
+            client.set("eap:a", '{"m":"other","v":{"n":10}}')                # another replica writes between read and write
         return {"n": (value or {"n": 0})["n"] + 1}, None
 
     store.update("a", slow_add)
@@ -185,12 +189,109 @@ def test_redis_gives_up_rather_than_spin_forever(monkeypatch):
 
     def always_beaten(value):
         n[0] += 1
-        client.set("eap:a", f'{{"n":{n[0]}}}')
+        client.set("eap:a", f'{{"m":"other","v":{{"n":{n[0]}}}}}')
         return {"n": -1}, None
 
     with pytest.raises(StateUnavailable):
         store.update("a", always_beaten)
     assert n[0] == shared_state.MAX_ATTEMPTS and store.read("a") == {"n": n[0]}
+    monkeypatch.setattr(RedisStore, "UPDATE_SECONDS", 0.0)                   # and after a set time, however few the attempts
+    n[0] = 0
+    with pytest.raises(StateUnavailable):
+        store.update("a", always_beaten)
+    assert n[0] == 0
+
+
+class LosesTheReply:
+    """A client whose transaction reaches the server and is applied, but whose reply never arrives. redis-py reports
+    that as WatchError, the same as a real conflict. Scripted here; not a real network fault."""
+
+    def __init__(self, client, times):
+        self._client, self.left = client, times
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    def pipeline(self):
+        outer, pipe = self, self._client.pipeline()
+
+        class Pipe:
+            def __getattr__(self, name):
+                return getattr(pipe, name)
+
+            def execute(self):
+                done = pipe.execute()
+                if outer.left > 0:
+                    outer.left -= 1
+                    raise redis.WatchError("Watched variable changed.")
+                return done
+
+        return Pipe()
+
+
+def test_redis_does_not_apply_an_update_twice_when_only_the_reply_was_lost():
+    clock = Clock()
+    store = RedisStore(LosesTheReply(fakeredis.FakeRedis(decode_responses=True), times=0))
+    for lost in (1, 3):
+        store._client.left = lost
+        assert store.update("hits", add(1)) == store.read("hits")["n"]       # the result of the attempt that landed
+    assert store.read("hits") == {"n": 2}
+    store._client.left = 1
+    budgets = TeamBudgets({"*": 10**6}, clock, store)
+    budgets.spend("OPS_ANALYST", {"total_tokens": 1000, "estimated_cost_usd": 0.5, "model_calls": 1})
+    assert budgets.report()[0] | {"token_allowance": 0} == {"team": "OPS_ANALYST", "requests_today": 1, "tokens_today": 1000, "token_allowance": 0, "estimated_cost_usd_today": 0.5}
+    limits, acme = PartnerLimits(clock, store), partner()
+    store._client.left = 1
+    assert limits.admit(acme, "run_sql") == (None, 1000)
+    store._client.left = 1
+    limits.settle(acme, 1000, 10)
+    assert limits.usage(acme) == {"calls_today": 1, "rows_today": 10, "calls_last_minute": 1, "rows_reserved": 0}
+    store._client.left = 1
+    assert store.update("hits", lambda value: (None, "gone")) == "gone"      # an emptied key keeps the mark, so this holds too
+    assert store.read("hits") is None and "hits" not in store.keys("")
+    assert store.update("hits", add(5)) == 5                                 # and the key can be used again
+
+
+def test_a_damaged_value_is_unavailable_never_an_unused_allowance(tmp_path):
+    clock = Clock()
+    raw = fakeredis.FakeRedis(decode_responses=True)
+    sqlite_store = SqliteStore(str(tmp_path / "state.db"))
+    memory = MemoryStore()
+
+    def damage(store, key, text):
+        if store is memory:
+            memory._values[key] = text
+        elif store is sqlite_store:
+            sqlite_store._connection().execute("INSERT OR REPLACE INTO state (key, value, touched) VALUES (?, ?, 0)", (key, text))
+        else:
+            raw.set("eap:" + key, text)
+
+    for store in (memory, sqlite_store, RedisStore(raw)):
+        for text in ("not json", "[]", "0", '"text"', '{"m":1,"v":{}}' if not isinstance(store, (MemoryStore, SqliteStore)) else "null"):
+            damage(store, "partner:acme", text)
+            damage(store, "team:OPS_ANALYST", text)
+            with pytest.raises(StateUnavailable):
+                store.read("partner:acme")
+            with pytest.raises(StateUnavailable):
+                store.update("partner:acme", add(1))
+            assert PartnerLimits(clock, store).admit(partner(), "run_sql") == ("allowances cannot be checked right now", 0)
+            PartnerLimits(clock, store).settle(partner(), 0, 5)              # does not raise
+            budgets = TeamBudgets({"*": 100}, clock, store)
+            with pytest.raises(TeamBudgetUnavailable):
+                budgets.check("OPS_ANALYST")
+            budgets.spend("OPS_ANALYST", {"total_tokens": 5})                # does not raise
+    # A value of the right outer shape whose fields are wrong: the rule fails, and that is a refusal too.
+    memory._values["partner:acme"] = '{"recent":"x","calls":"many"}'
+    memory._values["team:OPS_ANALYST"] = '{"day":"today","tokens":[]}'
+    assert PartnerLimits(clock, memory).admit(partner(), "run_sql")[0] == "allowances cannot be checked right now"
+    with pytest.raises(TeamBudgetUnavailable):
+        TeamBudgets({"*": 100}, clock, memory).check("OPS_ANALYST")
+
+
+def test_a_bad_redis_address_is_refused_without_repeating_it():
+    with pytest.raises(ValueError) as caught:
+        store_from_url("redis://:hunter2/part2@cache.internal:6379/0")
+    assert "hunter2" not in str(caught.value) and caught.value.__cause__ is None and caught.value.__suppress_context__
 
 
 def test_redis_keys_expire_and_an_unreachable_server_is_unavailable():
@@ -268,6 +369,25 @@ def test_two_replicas_share_a_partners_call_and_row_allowances(store):
     assert b.admit(acme, "search_manuals") == (None, 0)                    # a new day
 
 
+def test_a_reservation_nobody_settled_is_gone_the_next_day_not_for_good(store):
+    clock = Clock()
+    limits, acme = PartnerLimits(clock, store), partner(calls_per_minute=100, calls_per_day=100)
+    assert limits.admit(acme, "run_sql") == (None, 1000) and limits.admit(acme, "run_sql") == (None, 500)
+    assert "row allowance" in limits.admit(acme, "run_sql")[0]               # the two holders died without settling
+    clock.now += 86400
+    assert limits.usage(acme)["rows_reserved"] == 0 and limits.admit(acme, "run_sql") == (None, 1000)
+
+
+def test_tenancy_refuses_a_partner_when_the_store_is_down(tmp_path):
+    from auth import IDP, authenticate_user
+    from tenancy import PartnerRegistry, Tenancy
+
+    acme = partner()
+    ctx = authenticate_user(IDP.issue_user_token("dana.ops@contoso.com", "oid-1", ["Lakehouse.Operator"]), partner_surface=True)
+    admitted = Tenancy(PartnerRegistry([acme]), PartnerLimits(store=Down())).admit(ctx, "run_sql", "trace-1")
+    assert admitted.refusal and "cannot be checked" in admitted.refusal
+
+
 def test_a_partner_is_refused_when_the_store_is_down_and_settling_does_not_raise():
     limits = PartnerLimits(store=Down())
     assert limits.admit(partner(), "run_sql") == ("allowances cannot be checked right now", 0)
@@ -295,6 +415,9 @@ def test_a_team_is_refused_when_its_allowance_cannot_be_read_but_an_unlimited_te
     unlimited = TeamBudgets({"OPS_ANALYST": 100}, store=Down())
     unlimited.check("OTHER")                                                 # no allowance, so nothing to read
     unlimited.spend("OTHER", {"total_tokens": 5})                            # lost and logged, not raised
+    priced = TeamBudgets({})
+    priced.spend("OTHER", {"total_tokens": 5, "estimated_cost_usd": float("inf"), "model_calls": 1})   # a price that is not a number
+    assert priced.report() == [{"team": "OTHER", "requests_today": 1, "tokens_today": 5, "token_allowance": None, "estimated_cost_usd_today": None}]
     with pytest.raises(StateUnavailable):
         unlimited.report()
 
@@ -343,3 +466,27 @@ def test_the_api_answers_503_not_an_unmetered_run_when_team_allowances_cannot_be
     assert refused.status_code == 503 and ran == [] and "down" not in refused.text
     usage = client.get("/v1/usage", headers={"Authorization": f"Bearer {admin}"})
     assert usage.status_code == 200 and usage.json()["teams"] is None       # unknown, not zero
+
+
+def test_a_review_is_not_resumed_when_allowances_cannot_be_read_and_the_hold_is_kept(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import main
+    from auth import IDP
+    from graph import AgentDeps, build_graph
+    from schemas import Citation
+
+    def fabricating(query, passages):
+        return "Pump is fine.", [Citation(passage_id=passages[0].passage_id, snippet="this snippet was invented by the model, not the source")]
+
+    monkeypatch.setattr(main, "GRAPH", build_graph(AgentDeps(synthesizer=fabricating), checkpointer=main.CHECKPOINTER))
+    client = TestClient(main.app)
+    dana = {"Authorization": "Bearer " + IDP.issue_user_token("dana.ops@contoso.com", "oid-hold-dana", ["Lakehouse.Operator"])}
+    lee = {"Authorization": "Bearer " + IDP.issue_user_token("lee.admin@contoso.com", "oid-hold-lee", ["Lakehouse.Admin"])}
+    paused = client.post("/v1/query", json={"query": "What is the bearing temperature alarm limit for pump P-101?"}, headers=dana).json()
+    assert paused["status"] == "HITL_REVIEW"
+    working = main.TEAM_BUDGETS
+    monkeypatch.setattr(main, "TEAM_BUDGETS", TeamBudgets({"*": 10**9}, store=Down()))
+    assert client.post(f"/v1/review/{paused['thread_id']}", json={"approved": True}, headers=lee).status_code == 503
+    monkeypatch.setattr(main, "TEAM_BUDGETS", working)
+    assert client.post(f"/v1/review/{paused['thread_id']}", json={"approved": False}, headers=lee).status_code == 200   # still there to decide

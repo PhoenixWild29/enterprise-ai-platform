@@ -36,7 +36,7 @@ from typing import Any
 
 from auth import AuthContext
 from schemas import DataDomain
-from shared_state import MemoryStore, StateStore, StateUnavailable, configured_store
+from shared_state import MemoryStore, StateStore, configured_store
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +95,9 @@ def _usage(value: dict[str, Any] | None, now: float) -> dict[str, Any]:
     """A partner's counters as of `now`: yesterday's totals dropped, calls older than a minute forgotten."""
     usage = {"recent": [], "day": -1, "calls": 0, "rows": 0, "reserved": 0} | (value or {})
     if int(now // DAY) > usage["day"]:                    # only forwards: a clock stepping back resets nothing
-        usage["day"], usage["calls"], usage["rows"] = int(now // DAY), 0, 0
+        # Reservations go too. One left by a process that died, or by a settle the store never got, would otherwise
+        # stand for good now that the counts outlive the process. A statement running across midnight loses its hold.
+        usage["day"], usage["calls"], usage["rows"], usage["reserved"] = int(now // DAY), 0, 0, 0
     usage["recent"] = [t for t in usage["recent"] if now - t < MINUTE]
     return usage
 
@@ -110,8 +112,8 @@ class PartnerLimits:
     statement can still take the count past the allowance, by less than one statement's worth.
 
     A reservation belongs to a running call. If the process dies mid-call it is never settled, and the partner's
-    row allowance is short by that much until the day rolls over. If the store cannot be reached the call is
-    refused."""
+    row allowance is short by that much until the day rolls over, when every reservation is dropped. If the store
+    cannot be reached, or holds something unreadable, the call is refused."""
 
     def __init__(self, clock: Callable[[], float] = time.time, store: StateStore | None = None) -> None:
         self._clock, self._store = clock, store if store is not None else MemoryStore()
@@ -144,8 +146,8 @@ class PartnerLimits:
 
         try:
             return self._store.update(self._key(partner), decide)
-        except StateUnavailable:
-            logger.error("tenancy.limits_unavailable partner=%s", partner.partner_id)
+        except Exception as err:  # noqa: BLE001 - unreachable, or a stored value of the wrong shape: refuse either way
+            logger.error("tenancy.limits_unavailable partner=%s error=%s", partner.partner_id, type(err).__name__)
             return "allowances cannot be checked right now", 0
 
     def settle(self, partner: Partner, reserved: int, rows: int) -> None:
@@ -159,9 +161,9 @@ class PartnerLimits:
 
         try:
             self._store.update(self._key(partner), settle)
-        except StateUnavailable:
-            # The call already ran. Its rows go uncounted and its reservation stays until the day rolls over.
-            logger.error("tenancy.settle_lost partner=%s rows=%s", partner.partner_id, rows)
+        except Exception as err:  # noqa: BLE001 - must not raise: the call already ran and its reply is on the way
+            # Its rows go uncounted and its reservation stays until the day rolls over.
+            logger.error("tenancy.settle_lost partner=%s rows=%s error=%s", partner.partner_id, rows, type(err).__name__)
 
     def usage(self, partner: Partner) -> dict[str, int]:
         usage = _usage(self._store.read(self._key(partner)), self._clock())
