@@ -247,7 +247,7 @@ variable "state_store" {
   }
 
   validation {
-    condition     = !contains(keys(var.environment), "STATE_STORE")
+    condition     = length(var.state_store) > 0 && !contains(keys(var.environment), "STATE_STORE")
     error_message = "Set the store with state_store (or as a secret in service_secret_arns), not in environment: an entry there would be overridden."
   }
 }
