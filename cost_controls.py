@@ -7,8 +7,8 @@ Two things were missing for a platform several teams share:
   * a fallback model, so a throttled or unavailable model is an answered request and not a refusal
 
 A team here is the caller's warehouse role, so a scheduled job shares the allowance of the people with its role.
-Allowances are counted in this process's memory: correct for one replica only, like the partner allowances in
-tenancy.py. They cover the API (main.py). The AgentCore entry point and the MCP server are not checked or charged.
+Allowances are counted in a shared store (shared_state.py). With STATE_STORE unset that is this process's
+memory: correct for one replica only. They cover the API (main.py). The AgentCore entry point and the MCP server are not checked or charged.
 Simulated: no real spend has been measured with this.
 """
 
@@ -20,6 +20,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from shared_state import MemoryStore, StateStore, StateUnavailable, configured_store
+
 DAY = 86400.0
 Completion = Callable[[str], str]
 
@@ -28,76 +30,96 @@ class TeamBudgetExceeded(RuntimeError):
     """The team's daily allowance is used up. The request is refused before any model is called."""
 
 
-@dataclass
-class _Spend:
-    day: int = -1
-    tokens: int = 0
-    requests: int = 0
-    cost_usd: float = 0.0
-    unpriced_requests: int = 0
+class TeamBudgetUnavailable(RuntimeError):
+    """The allowance could not be read. The request is refused: a limit that cannot be checked was not passed."""
+
+
+def _spend(value: dict[str, Any] | None, day: int) -> dict[str, Any]:
+    spend = {"day": -1, "tokens": 0, "requests": 0, "cost_usd": 0.0, "unpriced_requests": 0} | (value or {})
+    if day > spend["day"]:                                # only forwards: a clock stepping back resets nothing
+        spend = {"day": day, "tokens": 0, "requests": 0, "cost_usd": 0.0, "unpriced_requests": 0}
+    return spend
 
 
 class TeamBudgets:
     """Daily token allowances by team. `limits` maps a team to its allowance; "*" is the allowance for a team that
-    is not named. A team with no allowance at all is not limited, and its usage is still counted."""
+    is not named. A team with no allowance at all is not limited, and its usage is still counted.
 
-    def __init__(self, limits: dict[str, int] | None = None, clock: Callable[[], float] = time.time) -> None:
+    The counts live in a shared store (shared_state.py), so replicas that share the store share the allowance.
+    With the default in-memory store they are this process's own."""
+
+    def __init__(self, limits: dict[str, int] | None = None, clock: Callable[[], float] = time.time,
+                 store: StateStore | None = None) -> None:
         for team, limit in (limits or {}).items():
             if not isinstance(team, str) or not team.strip() or type(limit) is not int or limit < 0:
                 raise ValueError("Team budgets map a team name to a whole number of tokens, zero or more.")
-        self._limits, self._clock, self._spend, self._lock = dict(limits or {}), clock, {}, threading.Lock()
+        self._limits, self._clock, self._store = dict(limits or {}), clock, store if store is not None else MemoryStore()
 
     @classmethod
     def from_env(cls) -> "TeamBudgets":
         """TEAM_TOKEN_BUDGETS_JSON, for example {"OPS_ANALYST": 2000000, "*": 500000}. Malformed JSON raises: a
-        service that silently dropped its limits would spend without one."""
+        service that silently dropped its limits would spend without one. The counts go to the store named by
+        STATE_STORE."""
         raw = os.environ.get("TEAM_TOKEN_BUDGETS_JSON", "").strip()
         if not raw:
-            return cls()
+            return cls(store=configured_store())
         limits = json.loads(raw)
         if not isinstance(limits, dict):
             raise ValueError("TEAM_TOKEN_BUDGETS_JSON must be an object.")
         if "*" not in limits:
             # Without it, a team whose name is misspelt here would be quietly unlimited.
             raise ValueError("TEAM_TOKEN_BUDGETS_JSON must give a '*' allowance for teams it does not name.")
-        return cls(limits)
+        return cls(limits, store=configured_store())
 
     def limit_for(self, team: str) -> int | None:
         return self._limits.get(team, self._limits.get("*"))
 
-    def _for(self, team: str) -> _Spend:
-        spend = self._spend.setdefault(team, _Spend())
-        day = int(self._clock() // DAY)
-        if day > spend.day:                               # only forwards: a clock stepping back resets nothing
-            spend.day, spend.tokens, spend.requests, spend.cost_usd, spend.unpriced_requests = day, 0, 0, 0.0, 0
-        return spend
+    def _day(self) -> int:
+        return int(self._clock() // DAY)
 
     def check(self, team: str) -> None:
         """Before a request. A request already running is never cut off by this, and requests that start together
         all see the same count, so a team can pass its allowance by the per-request ceiling
         (bedrock_models.RequestBudget) times the number of requests in flight."""
         limit = self.limit_for(team)
-        with self._lock:
-            used = self._for(team).tokens
-        if limit is not None and used >= limit:
+        if limit is None:
+            return                                        # no allowance to check: nothing to read
+        try:
+            used = _spend(self._store.read(f"team:{team}"), self._day())["tokens"]
+        except StateUnavailable:
+            raise TeamBudgetUnavailable("Model allowances cannot be checked right now. Try again shortly.") from None
+        if used >= limit:
             raise TeamBudgetExceeded("Your team's daily model allowance is used up. It resets at 00:00 UTC.")
 
     def spend(self, team: str, usage: dict[str, Any]) -> None:
-        """After a request, with RequestBudget.summary()."""
-        with self._lock:
-            spend = self._for(team)
-            spend.requests += 1
-            spend.tokens += int(usage.get("total_tokens") or 0)
+        """After a request, with RequestBudget.summary(). If the store cannot be reached the spend is lost and
+        logged: the request has already run and there is nothing left to refuse."""
+        day = self._day()
+
+        def add(value: dict[str, Any] | None) -> tuple[dict[str, Any], None]:
+            spend = _spend(value, day)
+            spend["requests"] += 1
+            spend["tokens"] += int(usage.get("total_tokens") or 0)
             cost = usage.get("estimated_cost_usd")
             if cost is None and usage.get("model_calls"):
-                spend.unpriced_requests += 1
-            spend.cost_usd += float(cost or 0.0)
+                spend["unpriced_requests"] += 1
+            spend["cost_usd"] += float(cost or 0.0)
+            return spend, None
+
+        try:
+            self._store.update(f"team:{team}", add)
+        except StateUnavailable:
+            import logging
+
+            logging.getLogger(__name__).error("cost.spend_lost team=%s tokens=%s", team, usage.get("total_tokens"))
 
     def report(self) -> list[dict[str, Any]]:
-        with self._lock:
-            return [{"team": team, "requests_today": s.requests, "tokens_today": s.tokens, "token_allowance": self.limit_for(team),
-                     "estimated_cost_usd_today": None if s.unpriced_requests else round(s.cost_usd, 6)}
-                    for team, s in sorted((t, self._for(t)) for t in list(self._spend))]
+        day, rows = self._day(), []
+        for key in self._store.keys("team:"):
+            team, s = key[len("team:"):], _spend(self._store.read(key), day)
+            rows.append({"team": team, "requests_today": s["requests"], "tokens_today": s["tokens"], "token_allowance": self.limit_for(team),
+                         "estimated_cost_usd_today": None if s["unpriced_requests"] else round(s["cost_usd"], 6)})
+        return rows
 
 
 @dataclass

@@ -18,8 +18,9 @@ says nothing about tables, roles or data.
 
 What this door does not have:
   * Human review. An answer that needs it is withheld, as said above.
-  * A shared store. Tasks, the in-flight counts and the team allowances are in this process's memory, so it is
-    for one replica. Tasks are dropped after TASK_TTL_SECONDS or when MAX_TASKS is passed, oldest first.
+  * Shared tasks. The per-caller limit and the team allowances are counted in the store named by STATE_STORE
+    (shared_state.py), but tasks are in this process's memory, so a task can only be read back from the replica
+    that ran it. Tasks are dropped after TASK_TTL_SECONDS or when MAX_TASKS is passed, oldest first.
   * A rate limit beyond MAX_IN_FLIGHT_PER_CALLER running questions per caller and MAX_WORKFLOWS in all.
   * Partner grants. A partner identity is refused, and only where MCP_PARTNERS_FILE is set for this process.
   * Ownership of conversation ids. A task belongs to its caller; a context id does not, though naming someone
@@ -35,7 +36,6 @@ Run:  python a2a_agent.py     (A2A_PUBLIC_URL, A2A_HOST, A2A_PORT)
 
 import logging
 import os
-import threading
 import time
 from collections import OrderedDict
 from typing import Any
@@ -57,7 +57,8 @@ from starlette.responses import JSONResponse
 
 from auth import ACTIVE_IDP, AuthContext, AuthError, IdentityProvider, authenticate_user
 from bedrock_models import request_budget
-from cost_controls import TeamBudgetExceeded, TeamBudgets
+from shared_state import Leases, StateStore, StateUnavailable, configured_store
+from cost_controls import TeamBudgetExceeded, TeamBudgets, TeamBudgetUnavailable
 from graph import AgentDeps, build_graph, run_query
 from schemas import GateStatus
 from telemetry import default_provider, export_run
@@ -195,12 +196,13 @@ class BoundedTaskStore(InMemoryTaskStore):
 class PlatformExecutor(AgentExecutor):
     """One A2A task is one question through the gated workflow."""
 
-    def __init__(self, deps: AgentDeps | None = None, budgets: TeamBudgets | None = None) -> None:
+    def __init__(self, deps: AgentDeps | None = None, budgets: TeamBudgets | None = None, store: StateStore | None = None) -> None:
         self._graph = build_graph(deps or AgentDeps())
         self._budgets = budgets if budgets is not None else TeamBudgets.from_env()
-        self._workflows = anyio.CapacityLimiter(MAX_WORKFLOWS)      # not the default pool: sign-in checks use that
-        self._in_flight: dict[str, int] = {}
-        self._guard = threading.Lock()
+        self._workflows = anyio.CapacityLimiter(MAX_WORKFLOWS)      # not the default pool: sign-in checks use that; per process
+        # Per caller, across every replica that shares the store. A lease outlives a crashed process by at most
+        # LEASE_SECONDS; a question still running after that long is no longer counted.
+        self._running = Leases(store if store is not None else configured_store(), MAX_IN_FLIGHT_PER_CALLER)
 
     def _governed_run(self, question: str, caller: AuthContext) -> dict[str, Any]:
         """The workflow as the API runs it (main._run): team allowance, per-request token ceiling, trace."""
@@ -238,23 +240,23 @@ class PlatformExecutor(AgentExecutor):
             if not question or len(question) > MAX_QUESTION:
                 await updater.reject(say(f"Send one question of up to {MAX_QUESTION} characters as plain text."))
                 return
-            with self._guard:
-                if self._in_flight.get(owner, 0) >= MAX_IN_FLIGHT_PER_CALLER:
-                    busy = True
-                else:
-                    busy, self._in_flight[owner] = False, self._in_flight.get(owner, 0) + 1
-            if busy:
+            try:
+                lease = await anyio.to_thread.run_sync(self._running.acquire, owner)     # the store may be on the network
+            except StateUnavailable:
+                logger.error("a2a.limits_unavailable caller=%s", caller.token_fingerprint)
+                await updater.reject(say("Limits cannot be checked right now. Try again shortly."))
+                return
+            if lease is None:
                 await updater.reject(say("Too many questions from this caller are still running. Try again when one finishes."))
                 return
             try:
                 outcome = await anyio.to_thread.run_sync(self._governed_run, question, caller, limiter=self._workflows)
             finally:
-                with self._guard:
-                    left = self._in_flight.get(owner, 1) - 1
-                    if left > 0:
-                        self._in_flight[owner] = left
-                    else:
-                        self._in_flight.pop(owner, None)
+                with anyio.CancelScope(shield=True):                 # a cancelled request still gives its place back
+                    try:
+                        await anyio.to_thread.run_sync(self._running.release, owner, lease)
+                    except StateUnavailable:
+                        logger.error("a2a.release_lost caller=%s", caller.token_fingerprint)   # the lease expires on its own
             status = GateStatus(outcome.get("gate_status", GateStatus.REFUSED))
             if outcome.get("__interrupt__") or status is GateStatus.HITL_REVIEW:
                 await updater.reject(say("This answer needs human review and was withheld. Ask through the platform's own interface to have it reviewed."))
@@ -265,7 +267,7 @@ class PlatformExecutor(AgentExecutor):
             citations = [c.model_dump(mode="json") if hasattr(c, "model_dump") else c for c in outcome.get("citations", [])]
             released = dict(zip(RELEASED_FIELDS, (citations, outcome.get("trace_id")), strict=True))
             answer_parts = [new_text_part(str(outcome["final_response"])), new_data_part(released)]
-        except TeamBudgetExceeded as err:
+        except (TeamBudgetExceeded, TeamBudgetUnavailable) as err:
             await updater.reject(say(str(err)))
             return
         except Exception:  # noqa: BLE001 - a crash is a failed task; the detail stays in the log
@@ -280,9 +282,10 @@ class PlatformExecutor(AgentExecutor):
 
 
 def build_app(public_url: str, idp: IdentityProvider | None = None, deps: AgentDeps | None = None,
-              budgets: TeamBudgets | None = None, task_store: InMemoryTaskStore | None = None) -> RequireCaller:
+              budgets: TeamBudgets | None = None, task_store: InMemoryTaskStore | None = None,
+              store: StateStore | None = None) -> RequireCaller:
     card = agent_card(public_url)
-    handler = DefaultRequestHandler(agent_executor=PlatformExecutor(deps, budgets), task_store=task_store or BoundedTaskStore(), agent_card=card)
+    handler = DefaultRequestHandler(agent_executor=PlatformExecutor(deps, budgets, store), task_store=task_store or BoundedTaskStore(), agent_card=card)
     routes = [*create_agent_card_routes(card, card_url=CARD_PATH), *create_jsonrpc_routes(handler, RPC_PATH, context_builder=CallerContext())]
     return RequireCaller(Starlette(routes=routes), idp)
 

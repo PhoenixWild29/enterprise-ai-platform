@@ -16,8 +16,8 @@ What this is not:
     security here is per user, not per partner.
   * A warehouse control. The Snowflake session still opens with the caller's own role; the narrowing is done by
     the gates in this process.
-  * Safe for more than one replica. Allowances are counted in this process's memory, so each replica would allow
-    the full amount. The counters have to move to a shared store (Redis or DynamoDB) first.
+  * Shared by default. Allowances live in a store (shared_state.py). With STATE_STORE unset that store is this
+    process's memory, and each replica would allow the full amount. Set STATE_STORE for replicas to share them.
   * A substitute for a separate token audience. The refusal on other entry points works only where those
     services are given the same partner file. Partner tokens should also be issued for their own audience.
 
@@ -29,7 +29,6 @@ import logging
 import os
 import threading
 import time
-from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,6 +36,7 @@ from typing import Any
 
 from auth import AuthContext
 from schemas import DataDomain
+from shared_state import MemoryStore, StateStore, StateUnavailable, configured_store
 
 logger = logging.getLogger(__name__)
 
@@ -91,65 +91,81 @@ class PartnerRegistry:
         return self._by_identity.get(ctx.object_id)
 
 
-@dataclass
-class _Usage:
-    recent: deque[float] = field(default_factory=deque)   # times of admitted calls in the last minute
-    day: int = -1
-    calls: int = 0
-    rows: int = 0
-    reserved: int = 0                                     # rows held for statements that are still running
+def _usage(value: dict[str, Any] | None, now: float) -> dict[str, Any]:
+    """A partner's counters as of `now`: yesterday's totals dropped, calls older than a minute forgotten."""
+    usage = {"recent": [], "day": -1, "calls": 0, "rows": 0, "reserved": 0} | (value or {})
+    if int(now // DAY) > usage["day"]:                    # only forwards: a clock stepping back resets nothing
+        usage["day"], usage["calls"], usage["rows"] = int(now // DAY), 0, 0
+    usage["recent"] = [t for t in usage["recent"] if now - t < MINUTE]
+    return usage
 
 
 class PartnerLimits:
-    """Call and row allowances per partner.
+    """Call and row allowances per partner, kept in a shared store (shared_state.py) so that every replica counts
+    against the same numbers. With the default in-memory store they are this process's own.
 
     Only admitted calls are counted, so a partner that keeps knocking after being refused does not push its own
     window further out. Rows are reserved when a statement is admitted and settled when it finishes, so calls
-    running at the same time cannot each see the same remaining allowance. One statement can still take the
-    count past the allowance, by less than one statement's worth; statements in parallel cannot multiply that."""
+    running at the same time, in this process or another, cannot each see the same remaining allowance. One
+    statement can still take the count past the allowance, by less than one statement's worth.
 
-    def __init__(self, clock: Callable[[], float] = time.time) -> None:
-        self._clock, self._usage, self._lock = clock, {}, threading.Lock()
+    A reservation belongs to a running call. If the process dies mid-call it is never settled, and the partner's
+    row allowance is short by that much until the day rolls over. If the store cannot be reached the call is
+    refused."""
 
-    def _for(self, partner: Partner, now: float) -> _Usage:
-        usage = self._usage.setdefault(partner.partner_id, _Usage())
-        if int(now // DAY) > usage.day:                   # only forwards: a clock stepping back resets nothing
-            usage.day, usage.calls, usage.rows = int(now // DAY), 0, 0
-        while usage.recent and now - usage.recent[0] >= MINUTE:
-            usage.recent.popleft()
-        return usage
+    def __init__(self, clock: Callable[[], float] = time.time, store: StateStore | None = None) -> None:
+        self._clock, self._store = clock, store if store is not None else MemoryStore()
+
+    @staticmethod
+    def _key(partner: Partner) -> str:
+        return f"partner:{partner.partner_id}"
 
     def admit(self, partner: Partner, tool: str) -> tuple[str | None, int]:
         """(why not, 0) or (None, rows reserved). An admitted call is counted."""
         now = self._clock()
-        with self._lock:
-            usage = self._for(partner, now)
-            if usage.calls >= partner.calls_per_day:
-                return "the daily call allowance is used up", 0
+
+        def decide(value: dict[str, Any] | None) -> tuple[dict[str, Any], tuple[str | None, int]]:
+            usage = _usage(value, now)
+            if usage["calls"] >= partner.calls_per_day:
+                return usage, ("the daily call allowance is used up", 0)
             reserve = 0
             if tool == "run_sql":                         # only a query returns rows, so only a query is held to them
-                left = partner.rows_per_day - usage.rows - usage.reserved
+                left = partner.rows_per_day - usage["rows"] - usage["reserved"]
                 if left <= 0:
-                    return "the daily row allowance is used up", 0
+                    return usage, ("the daily row allowance is used up", 0)
                 reserve = min(ROWS_RESERVED_PER_QUERY, left)
-            if len(usage.recent) >= partner.calls_per_minute:
-                wait = max(1, int(MINUTE - (now - usage.recent[0]) + 0.999)) if usage.recent else int(MINUTE)
-                return f"too many calls in the last minute, try again in {wait} seconds", 0
-            usage.recent.append(now)
-            usage.calls += 1
-            usage.reserved += reserve
-            return None, reserve
+            if len(usage["recent"]) >= partner.calls_per_minute:
+                wait = max(1, int(MINUTE - (now - usage["recent"][0]) + 0.999)) if usage["recent"] else int(MINUTE)
+                return usage, (f"too many calls in the last minute, try again in {wait} seconds", 0)
+            usage["recent"].append(now)
+            usage["calls"] += 1
+            usage["reserved"] += reserve
+            return usage, (None, reserve)
+
+        try:
+            return self._store.update(self._key(partner), decide)
+        except StateUnavailable:
+            logger.error("tenancy.limits_unavailable partner=%s", partner.partner_id)
+            return "allowances cannot be checked right now", 0
 
     def settle(self, partner: Partner, reserved: int, rows: int) -> None:
-        with self._lock:
-            usage = self._for(partner, self._clock())
-            usage.reserved = max(0, usage.reserved - reserved)
-            usage.rows += max(0, rows)
+        now = self._clock()
+
+        def settle(value: dict[str, Any] | None) -> tuple[dict[str, Any], None]:
+            usage = _usage(value, now)
+            usage["reserved"] = max(0, usage["reserved"] - reserved)
+            usage["rows"] += max(0, rows)
+            return usage, None
+
+        try:
+            self._store.update(self._key(partner), settle)
+        except StateUnavailable:
+            # The call already ran. Its rows go uncounted and its reservation stays until the day rolls over.
+            logger.error("tenancy.settle_lost partner=%s rows=%s", partner.partner_id, rows)
 
     def usage(self, partner: Partner) -> dict[str, int]:
-        with self._lock:
-            usage = self._for(partner, self._clock())
-            return {"calls_today": usage.calls, "rows_today": usage.rows, "calls_last_minute": len(usage.recent), "rows_reserved": usage.reserved}
+        usage = _usage(self._store.read(self._key(partner)), self._clock())
+        return {"calls_today": usage["calls"], "rows_today": usage["rows"], "calls_last_minute": len(usage["recent"]), "rows_reserved": usage["reserved"]}
 
 
 def narrowed(ctx: AuthContext, partner: Partner) -> AuthContext:
@@ -260,7 +276,7 @@ def tenancy_from_env(production: bool) -> Tenancy | None:
     if mode == "partners":
         if not os.environ.get("MCP_PARTNERS_FILE", "").strip():
             raise ValueError("MCP_TENANCY=partners needs MCP_PARTNERS_FILE.")
-        return Tenancy(configured_registry())
+        return Tenancy(configured_registry(), PartnerLimits(store=configured_store()))
     if mode == "off" or (mode == "" and not production and not os.environ.get("MCP_PARTNERS_FILE", "").strip()):
         return None
     raise ValueError("Set MCP_TENANCY to 'partners' or 'off'.")

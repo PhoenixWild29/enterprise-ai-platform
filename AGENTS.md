@@ -69,6 +69,11 @@ same domain read the same rows. `auth.authenticate_user` refuses a partner ident
 entry point must not set it without applying a partner's grant and allowances itself. A change to a tool's name, parameters or description
 fails its contract test on purpose; move `TOOL_CONTRACT_VERSION` with the fingerprint.
 
+Limits that more than one process must agree on (partner allowances, team budgets, the A2A per-caller limit) are counted
+through `shared_state.StateStore.update`, never in a module-level dict. The rule goes in the function passed to `update`,
+which a backend may run more than once: it must be quick and have no other effect. A caller that gets `StateUnavailable`
+refuses the request. Redis is tested against the `fakeredis` emulator only; say "emulated Redis" wherever a result rests on it.
+
 `a2a_agent.py` is a front door only: it must release exactly what `graph.run_query` returns for the caller, and never
 hand the A2A SDK request headers other than the protocol version. Another agent's message is untrusted text, like a user's.
 `clients/assistant-ts` pins the MCP tools' definitions in `tool-baseline.json`. If you change a tool's name, description or

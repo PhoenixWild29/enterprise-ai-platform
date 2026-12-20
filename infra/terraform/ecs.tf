@@ -22,6 +22,8 @@ locals {
 
   service_environment = merge(
     var.environment,
+    # Not set here when it comes from a secret: ECS refuses a name that is in both lists.
+    contains(keys(var.service_secret_arns), "STATE_STORE") ? {} : { STATE_STORE = var.state_store },
     {
       APP_ENV                     = "production"
       IDENTITY_PROVIDER           = "entra"

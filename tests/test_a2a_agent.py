@@ -382,3 +382,58 @@ def test_a_partner_identity_is_refused_here_because_this_door_applies_no_partner
                 out[who] = (await client_http.post("/a2a", json=body, headers={"A2A-Version": "1.0"})).status_code
         return out
     assert asyncio.run(run()) == {"dana": 401, "fay": 200}
+
+
+def test_two_replicas_of_the_door_count_one_callers_running_questions_together(monkeypatch):
+    """Two apps on one shared store stand in for two replicas: two slow questions on the first use up the caller's
+    places on the second. Simulated: both apps are in this process and the store is the in-memory one."""
+    import threading
+
+    from shared_state import MemoryStore
+
+    release, started = threading.Event(), threading.Semaphore(0)
+    real = a2a_agent.run_query
+
+    def slow(question, caller, graph):
+        if not release.is_set():
+            started.release()
+            release.wait(20)
+        return real(question, caller, graph)
+
+    monkeypatch.setattr(a2a_agent, "run_query", slow)
+    shared = MemoryStore()
+    one_replica, another = a2a_agent.build_app(BASE, idp=IDP, store=shared), a2a_agent.build_app(BASE, idp=IDP, store=shared)
+
+    async def run():
+        async def one(door, who):
+            async with http(door, who) as client_http:
+                client = await create_client(BASE, ClientConfig(streaming=False, httpx_client=client_http))
+                events = [e async for e in client.send_message(pb.SendMessageRequest(message=new_text_message(QUESTIONS[0], role=pb.Role.ROLE_USER)))]
+                return events[-1].task
+        first, second = asyncio.create_task(one(one_replica, "dana")), asyncio.create_task(one(one_replica, "dana"))
+        for _ in range(2):
+            assert await asyncio.to_thread(started.acquire, True, 10)
+        third = await one(another, "dana")
+        release.set()
+        return await first, await second, third
+    first, second, third = asyncio.run(run())
+    assert third.status.state == pb.TaskState.TASK_STATE_REJECTED and "still running" in refusal_of(third)
+    assert first.status.state == second.status.state == pb.TaskState.TASK_STATE_COMPLETED
+    assert shared.keys("lease:") == []                                                             # every place was given back
+    assert ask(another, "dana", QUESTIONS[0]).status.state == pb.TaskState.TASK_STATE_COMPLETED
+
+
+def test_when_the_shared_store_is_down_the_question_is_refused_and_never_run(monkeypatch):
+    from shared_state import StateUnavailable
+
+    class Down:
+        def update(self, key, fn):
+            raise StateUnavailable("redis://user:secret@cache.internal is unreachable")
+
+        read = keys = update
+
+    ran = []
+    monkeypatch.setattr(a2a_agent, "run_query", lambda *a: ran.append(a))
+    task = ask(a2a_agent.build_app(BASE, idp=IDP, store=Down()), "dana", QUESTIONS[0])
+    assert task.status.state == pb.TaskState.TASK_STATE_REJECTED and ran == []
+    assert refusal_of(task) == "Limits cannot be checked right now. Try again shortly." and "secret" not in str(task)
