@@ -154,22 +154,38 @@ variable "client_cidr_blocks" {
 variable "api_desired_count" {
   type        = number
   default     = 1
-  description = "Tasks of the API service."
+  description = "Tasks of the API service. More than one needs what the tasks must share to be shared: checkpoint_backend = postgres (runs waiting for review) and a state_store other than memory (limits, the count of waiting runs, one decision per run). Two API processes sharing both have been run on one machine with SQLite standing in; Postgres and a load balancer in front have not."
 
   validation {
-    condition     = var.api_desired_count == 1
-    error_message = "Team budgets can be shared (state_store), but human-review holds are serialised and the token vault is kept inside one API process. Run one task until those are shared too."
+    condition     = var.api_desired_count >= 1 && var.api_desired_count <= 10 && (var.api_desired_count == 1 || (var.checkpoint_backend == "postgres" && (var.state_store != "memory" || contains(keys(var.service_secret_arns), "STATE_STORE"))))
+    error_message = "More than one API task (up to 10) needs checkpoint_backend = postgres and a shared state_store. Otherwise each task would keep its own waiting reviews and its own limits."
   }
 }
 
 variable "mcp_desired_count" {
   type        = number
   default     = 1
-  description = "Tasks of the MCP server."
+  description = "Tasks of the MCP server. It runs stateless, so any task can answer any request; more than one needs a state_store other than memory so that partner allowances are counted once."
 
   validation {
-    condition     = var.mcp_desired_count == 1
-    error_message = "Partner allowances can be shared (state_store), but MCP sessions live in one process and the load balancer has no session affinity. Run one task until that is solved."
+    condition     = var.mcp_desired_count >= 1 && var.mcp_desired_count <= 10 && (var.mcp_desired_count == 1 || var.state_store != "memory" || contains(keys(var.service_secret_arns), "STATE_STORE"))
+    error_message = "More than one MCP task (up to 10) needs a shared state_store. Otherwise each task would allow every partner its full allowance."
+  }
+}
+
+variable "checkpoint_backend" {
+  type        = string
+  default     = "sqlite"
+  description = "Where the API keeps runs waiting for human review (CHECKPOINT_BACKEND). sqlite is a file on the task's own disk and is lost with the task. postgres needs CHECKPOINT_DSN in service_secret_arns; no database is created here and none has been run against."
+
+  validation {
+    condition     = contains(["sqlite", "postgres"], var.checkpoint_backend)
+    error_message = "checkpoint_backend is sqlite or postgres."
+  }
+
+  validation {
+    condition     = var.checkpoint_backend == "sqlite" || contains(keys(var.service_secret_arns), "CHECKPOINT_DSN")
+    error_message = "checkpoint_backend = postgres needs CHECKPOINT_DSN in service_secret_arns."
   }
 }
 
@@ -239,7 +255,7 @@ variable "logs_kms_key_arn" {
 variable "state_store" {
   type        = string
   default     = "memory"
-  description = "Where partner allowances, team budgets and the A2A per-caller limit are counted (STATE_STORE): memory, or a redis:// or rediss:// address that both services can reach. No Redis is created here and none has been tested against; a URL that carries a password belongs in service_secret_arns as STATE_STORE instead."
+  description = "Where partner allowances, team budgets, the A2A per-caller limit, the count of runs waiting for review and the one-decision-per-review lease are kept (STATE_STORE): memory, or a redis:// or rediss:// address that both services can reach. No Redis is created here and none has been tested against; a URL that carries a password belongs in service_secret_arns as STATE_STORE instead."
 
   validation {
     condition     = var.state_store == "memory" || (can(regex("^rediss?://[^@?#[:space:]]+$", var.state_store)))
@@ -250,4 +266,13 @@ variable "state_store" {
     condition     = length(var.state_store) > 0 && !contains(keys(var.environment), "STATE_STORE")
     error_message = "Set the store with state_store (or as a secret in service_secret_arns), not in environment: an entry there would be overridden."
   }
+}
+
+variable "store_egress" {
+  type = list(object({
+    security_group_id = string
+    port              = number
+  }))
+  default     = []
+  description = "Ports the tasks may reach on the security groups of stores that already exist: 5432 on the Postgres that holds runs waiting for review, 6379 or 6380 on the Redis named by state_store. The tasks' only other way out is HTTPS. More than one task needs these; nothing here creates the stores."
 }

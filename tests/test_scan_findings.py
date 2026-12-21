@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 import main
+from shared_state import MemoryStore
 from auth import AuthContext, AuthError, AuthPath, authenticate_service, authorize_sql, log_failure, loggable, note_hidden_tables
 from gates import DEFAULT_CATALOG, payload_safety_gate, sql_ast_gate
 from graph import AgentDeps, _visible_catalog, build_graph, template_sql_generator
@@ -439,18 +440,21 @@ def test_tools_refuse_oversized_input_before_doing_any_work(monkeypatch):
 
 
 def test_runs_held_for_review_are_capped_per_caller_and_in_total(monkeypatch):
-    monkeypatch.setattr(main, "_HOLDS", {})
+    monkeypatch.setattr(main, "STATE", MemoryStore())
     monkeypatch.setattr(main, "MAX_HOLDS_PER_PRINCIPAL", 2)
     monkeypatch.setattr(main, "MAX_HOLDS_TOTAL", 3)
+    # These ids have no stored run behind them, so the check that drops such entries is set aside here
+    # (tests/test_review_shared.py covers it): this test is about the counting alone.
+    monkeypatch.setattr(main, "_reconcile_holds", lambda principal=None: None)
     assert main._hold("t1", "a") and main._hold("t2", "a") and not main._hold("t3", "a")
     assert main._hold("t4", "b") and not main._hold("t5", "c")          # the store's own limit
     main._release("t1")
-    assert main._hold("t6", "a") and set(main._HOLDS) == {"t2", "t4", "t6"}
+    assert main._hold("t6", "a") and set(main._held()) == {"t2", "t4", "t6"}
 
 
 def test_a_held_run_past_the_cap_is_refused_and_nothing_is_kept(monkeypatch):
     forgotten = []
-    monkeypatch.setattr(main, "_HOLDS", {})
+    monkeypatch.setattr(main, "STATE", MemoryStore())
     monkeypatch.setattr(main, "MAX_HOLDS_PER_PRINCIPAL", 0)
     monkeypatch.setattr(main, "forget_thread", lambda checkpointer, thread_id: forgotten.append(thread_id))
 
@@ -462,7 +466,7 @@ def test_a_held_run_past_the_cap_is_refused_and_nothing_is_kept(monkeypatch):
     client = TestClient(main.app)
     token = client.post("/v1/dev/token", json={"upn": "dana.ops@contoso.com", "role": "Lakehouse.Operator"}).json()["access_token"]
     r = client.post("/v1/query", json={"query": "anything"}, headers={"Authorization": f"Bearer {token}"})
-    assert r.status_code == 429 and "Nothing was kept" in r.json()["detail"] and len(forgotten) == 1 and main._HOLDS == {}
+    assert r.status_code == 429 and "Nothing was kept" in r.json()["detail"] and len(forgotten) == 1 and main._held() == {}
 
 
 def test_start_up_counts_held_runs_in_a_store_on_disk_without_hanging(tmp_path):
@@ -488,18 +492,19 @@ def test_start_up_counts_held_runs_in_a_store_on_disk_without_hanging(tmp_path):
         "    t = c.post('/v1/dev/token', json={'upn': name, 'role': 'Lakehouse.Operator'}).json()['access_token']\n"
         "    r = c.post('/v1/query', json={'query': 'What is the bearing temperature alarm limit for pump P-101?'}, headers={'Authorization': 'Bearer ' + t})\n"
         "    assert r.json()['status'] == 'HITL_REVIEW', r.text\n"
-        "print(len(main._HOLDS))\n"
+        "print(len(main._held()))\n"
     )
     first = subprocess.run([sys.executable, "-c", hold], cwd=root, env=env, capture_output=True, text=True, timeout=120)
     assert first.returncode == 0 and first.stdout.strip().endswith("3"), first.stderr[-600:]
-    boot = "import main; print(sorted(main._HOLDS.values()))"
+    boot = "import main; print(sorted(main._held().values()))"
     second = subprocess.run([sys.executable, "-c", boot], cwd=root, env=env, capture_output=True, text=True, timeout=60)
     assert second.returncode == 0, second.stderr[-600:]
     assert second.stdout.strip().endswith("['dana.ops@contoso.com', 'dana.ops@contoso.com', 'lee.ops@contoso.com']"), second.stdout
 
 
 def test_a_review_decision_frees_the_callers_slot(monkeypatch):
-    monkeypatch.setattr(main, "_HOLDS", {"t-held": "dana.ops@contoso.com"})
+    monkeypatch.setattr(main, "STATE", MemoryStore())
+    assert main._hold("t-held", "dana.ops@contoso.com")
     monkeypatch.setattr(main, "forget_thread", lambda checkpointer, thread_id: (_ for _ in ()).throw(RuntimeError("store is down")))
 
     class Decided:
@@ -515,7 +520,7 @@ def test_a_review_decision_frees_the_callers_slot(monkeypatch):
     client = TestClient(main.app, raise_server_exceptions=False)
     admin = client.post("/v1/dev/token", json={"upn": "avery.admin@contoso.com", "role": "Lakehouse.Admin"}).json()["access_token"]
     client.post("/v1/review/t-held", json={"approved": False}, headers={"Authorization": f"Bearer {admin}"})
-    assert main._HOLDS == {}   # freed even though dropping the stored state failed
+    assert main._held() == {}   # freed even though dropping the stored state failed
 
 
 # -- Claude Security, medium effort, 2026-12-10: three LOW findings -------------------------------------------------
