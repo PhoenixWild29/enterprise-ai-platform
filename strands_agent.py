@@ -208,13 +208,18 @@ def run_strands_query(
     except AuthError as err:
         return _outcome(None, query, GateStatus.REFUSED, f"I cannot answer this request. [auth_gate] {err}",
                         refusal_reason=f"[auth_gate] {err}")
+    # The same check as the workflow's first node, before the model or any tool is built and before anything else
+    # touches the text. The same two events are recorded, and the text is not carried in the outcome.
+    problem = question_input_problem(query)
+    if problem:
+        refused = RunLedger(query="", ctx=ctx, trace_id=secrets.token_hex(16))
+        refused.audit.append(ctx.to_audit_event("auth_gate"))
+        refused.record(GATE_QUESTION_INPUT, "security", problem, GateStatus.REFUSED, security_violation=True)
+        return _outcome(refused, "", GateStatus.REFUSED, f"I cannot answer this request. [{GATE_QUESTION_INPUT}] {problem}",
+                        refusal_reason=f"[{GATE_QUESTION_INPUT}] {problem}")
     if not query.strip():
         return _outcome(None, query, GateStatus.REFUSED, "I cannot answer this request. The question is empty.",
                         refusal_reason="[strands_agent] Query is empty.")
-    problem = question_input_problem(query)   # the same check as the workflow's first node, before the model or any tool is built
-    if problem:
-        return _outcome(None, query, GateStatus.REFUSED, f"I cannot answer this request. [{GATE_QUESTION_INPUT}] {problem}",
-                        refusal_reason=f"[{GATE_QUESTION_INPUT}] {problem}")
 
     ledger = RunLedger(query=query, ctx=ctx, trace_id=secrets.token_hex(16))
     ledger.audit.append(ctx.to_audit_event("auth_gate"))

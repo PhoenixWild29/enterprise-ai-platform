@@ -52,12 +52,21 @@ GATE_QUESTION_INPUT = "question_input"
 # so a new entry point that calls the workflow or the agent directly is held to them too: both runtimes check this
 # before any model, gate or parser sees the text. Tab, line feed and carriage return are ordinary text.
 MAX_QUESTION_CHARS = 4_000
-_CONTROL_CHARACTER = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+# Length is counted in characters (code points), not bytes. Lone surrogates are refused with the control characters:
+# they are not text, and nothing downstream can encode them. Not refused: zero-width characters, direction overrides,
+# the line and paragraph separators (U+2028, U+2029) and other format characters.
+_CONTROL_CHARACTER = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
 
 
 def has_control_character(text: str) -> bool:
-    """A NUL or another C0 or C1 control character, or DEL. Not tab, line feed or carriage return."""
+    """A NUL or another C0 or C1 control character, DEL, or a lone surrogate. Not tab, line feed or carriage return."""
     return _CONTROL_CHARACTER.search(text) is not None
+
+
+def without_control_characters(text: str) -> str:
+    """Text that goes back to a caller, with terminal escape sequences and any other control character taken out.
+    A parser's error message can carry them: sqlglot underlines the failing token with escape codes."""
+    return _CONTROL_CHARACTER.sub("", re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text))
 
 
 def question_input_problem(question: Any) -> str | None:
@@ -565,7 +574,12 @@ def parse_read_only_sql(sql: str) -> exp.Expression:
     try:
         statements = [s for s in sqlglot.parse(sql, read=SQL_DIALECT) if s is not None]
     except SqlglotError as err:
-        raise SQLValidationError(f"SQL failed to parse: {err}") from err
+        # The parser's own message quotes the query around the failing token and underlines it with escape codes.
+        # The caller is told what and where, not shown the text again.
+        first = (getattr(err, "errors", None) or [{}])[0]
+        where = f" Line {first['line']}, Col: {first['col']}." if first.get("line") and first.get("col") else ""
+        what = without_control_characters(str(first.get("description") or "the query is not valid SQL")).rstrip(".")
+        raise SQLValidationError(f"SQL failed to parse: {what}.{where}") from err
     except RecursionError as err:
         raise SQLValidationError("SQL is nested too deeply to validate.") from err
     if not statements:
@@ -1021,6 +1035,7 @@ def _run_gate(
 
     span.attributes["gate.status"] = result.status.value
     span.end(ok=result.passed, message="; ".join(result.reasons) or None)
+    result = result.model_copy(update={"reasons": [without_control_characters(r) for r in result.reasons]})
     update: dict[str, Any] = {
         "gate_status": result.status,
         "gate_results": [result],

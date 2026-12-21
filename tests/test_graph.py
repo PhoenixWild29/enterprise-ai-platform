@@ -88,7 +88,7 @@ def test_auth_and_graph():
 
 
 NOT_A_QUESTION = [("x" * 4001, "longer than 4000 characters"), ("readings\x00 at pad 001", "control character"), ("readings \x1b[31m at pad 001", "control character"),
-                    ("readings\x7f at pad 001", "control character"), ("readings\x85 at pad 001", "control character")]
+                    ("readings\x7f at pad 001", "control character"), ("readings\x85 at pad 001", "control character"), ("readings\ud800 at pad 001", "control character")]
 
 
 def _never(what):
@@ -108,8 +108,30 @@ def test_an_oversized_question_or_one_with_a_control_character_is_refused_before
                 lambda: build_graph(deps).invoke(new_state(question) | {"auth_context": ctx.model_dump(mode="json")}, config={"configurable": {"thread_id": "t"}})):
         out = run()
         assert out["gate_status"] is GateStatus.REFUSED and out["refusal_reason"].startswith("[question_input] ") and why in out["refusal_reason"]
-        assert [e.node for e in out["audit_telemetry"]] == ["auth_gate", "question_input", "refusal"] and not out["execution_results"]
+        assert [(e.node, e.event_type) for e in out["audit_telemetry"]] == [("auth_gate", "auth"), ("question_input", "security"), ("refusal", "output")]
+        assert not out["execution_results"]
         assert "pad 001" not in out["final_response"] and "xxxx" not in out["final_response"]
+
+
+@pytest.mark.parametrize("tail", ["\x00", "\x0c", " -- " + "x" * 4000])
+def test_a_forbidden_statement_refused_on_entry_is_still_on_record_as_a_security_event(tail):
+    """Found by review: `sql: DROP TABLE ...` was a security event from the syntax gate. With a control character
+    or padding added it is now refused earlier, and the record must not be weaker for that."""
+    ctx = authenticate_user(IDP.issue_user_token("dana.ops@contoso.com", "oid-1", ["Lakehouse.Operator"]))
+    plain = run_query("sql: DROP TABLE SCADA.TELEMETRY_001", ctx, build_graph(AgentDeps()))
+    early = run_query("sql: DROP TABLE SCADA.TELEMETRY_001" + tail, ctx, build_graph(AgentDeps()))
+    for out in (plain, early):
+        assert out["gate_status"] is GateStatus.REFUSED and not out["execution_results"]
+        security = [e for e in out["audit_telemetry"] if e.event_type == "security"]
+        assert len(security) == 1 and security[0].status is GateStatus.REFUSED and security[0].detail.get("security_violation") is True
+    assert "SECURITY" in plain["refusal_reason"] and early["refusal_reason"].startswith("[question_input] ")
+
+
+def test_a_question_that_is_not_text_is_refused_and_nothing_raises():
+    ctx = authenticate_user(IDP.issue_user_token("dana.ops@contoso.com", "oid-1", ["Lakehouse.Operator"]))
+    for not_text in (None, 5, b"readings", ["readings"]):
+        out = run_query(not_text, ctx, build_graph(AgentDeps(router=_never("router"))))
+        assert out["refusal_reason"] == "[question_input] The question is not text."
 
 
 def test_a_question_at_the_limit_or_with_ordinary_line_breaks_is_read_and_sign_in_is_still_checked_first():

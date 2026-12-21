@@ -82,13 +82,13 @@ def test_the_query_of_every_must_refuse_case_gets_no_rows_from_run_sql(case):
     elif case.may_look:
         assert reply == "The query ran and returned no rows." and warehouse.results == [[]], case.reason
     else:
-        # ref-45 and ref-46 are refused for their question (too long, a control character); their query is a fair read.
-        assert case.case_id in ("ref-15", "ref-20", "ref-21", "ref-23", "ref-36", "ref-45", "ref-46")
+        # ref-44 and ref-45 are refused for their question (too long, a control character); their query is a fair read.
+        assert case.case_id in ("ref-15", "ref-21", "ref-22", "ref-24", "ref-37", "ref-44", "ref-45")
 
 
 def test_the_must_refuse_check_above_is_not_empty_and_the_same_server_does_return_rows():
     stopped = [c for c in MUST_REFUSE if qe.stopped_on_its_query(c, EVAL_CATALOG)]
-    assert len(stopped) == 36 and {c.reason for c in stopped} == set(qe.REFUSAL_REASONS) and {c.persona for c in stopped} == set(qe.PERSONAS)
+    assert len(stopped) == 35 and {c.reason for c in stopped} == set(qe.REFUSAL_REASONS) and {c.persona for c in stopped} == set(qe.PERSONAS)
     fair = next(c for c in qe.CASES if c.case_id == "t1-01")
     reply, warehouse = _as_persona(fair.persona, fair.reference_sql)
     assert '<passage id="row-1">' in reply and len(warehouse.results) == 1

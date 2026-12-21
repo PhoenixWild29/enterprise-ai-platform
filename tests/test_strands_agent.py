@@ -312,13 +312,25 @@ def test_find_tables_also_searches_the_request_as_the_caller_wrote_it():
 
 
 @pytest.mark.parametrize("question, why", [("x" * 4001, "longer than 4000 characters"), ("readings\x00 at pad 001", "control character"), ("readings \x1b[31m at pad 001", "control character"),
-                    ("readings\x7f at pad 001", "control character"), ("readings\x85 at pad 001", "control character")])
+                    ("readings\x7f at pad 001", "control character"), ("readings\x85 at pad 001", "control character"), ("readings\ud800 at pad 001", "control character")])
 def test_an_oversized_question_or_one_with_a_control_character_never_reaches_the_model_or_a_tool(question, why):
     """The same check as the workflow's first node (gates.question_input_problem), at the agent's own entry."""
     out, model = _run([SEARCH, _answer(("sop-pump-014", "alarm limit is 85 C"))], ask=question)
     assert out["gate_status"] == "REFUSED" and out["refusal_reason"].startswith("[question_input] ") and why in out["refusal_reason"]
     assert model.calls == [] and out["raw_passages"] == [] and out["execution_results"] == []
     assert "pad 001" not in out["final_response"] and "xxxx" not in out["final_response"]
+    # The same record the workflow keeps, and the text is not carried in the outcome.
+    assert [(e.node, e.event_type) for e in out["audit_telemetry"]] == [("auth_gate", "auth"), ("question_input", "security"), ("refusal", "output")]
+    assert out["query"] == "" and "pad 001" not in str(out) and "xxxx" not in str(out)
+
+
+def test_a_question_that_is_not_text_is_refused_and_nothing_raises():
+    """The entry promises never to raise. None and a number used to fail on `.strip()`."""
+    for not_text in (None, 5, b"readings", ["readings"]):
+        out, model = _run([SEARCH], ask=not_text)
+        assert out["gate_status"] == "REFUSED" and out["refusal_reason"] == "[question_input] The question is not text." and model.calls == []
+    out, _ = _run([SEARCH], ask="   ")
+    assert out["refusal_reason"] == "[strands_agent] Query is empty."
 
 
 def test_a_question_at_the_limit_or_with_ordinary_line_breaks_reaches_the_model():

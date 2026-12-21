@@ -61,7 +61,7 @@ output node. A citation failure on the user path pauses for human review.
 | `anomaly.py` | Anomaly detection for sensor readings: a robust z-score, a context model (least squares on the recent history of what drives a machine) in pure Python, and per-machine baselines that apply it to telemetry rows |
 | `fit_baselines.py` | Fits the demo baseline for the simulated pump and checks it on runs it never saw |
 | `graph_mail.py` | Mailbox search tools over Microsoft Graph: server-side filters, sequential paging with a caller-bound cursor, counting in code, one message read on request |
-| `quality_eval.py` | Text-to-SQL quality evaluation: 64 questions with known answers and 46 requests that must be refused, a code grader that compares rows, both runtimes, and an audit of the evaluation itself |
+| `quality_eval.py` | Text-to-SQL quality evaluation: 64 questions with known answers and 45 requests that must be refused, a code grader that compares rows, both runtimes, and an audit of the evaluation itself |
 | `model_providers.py` | One name for a model on any provider (Anthropic, Bedrock, OpenAI-compatible, Ollama, LiteLLM), with readiness checks, retries and a reply cache |
 | `plant_sim.py` | Phase 4: a simulated pump station (tank, two pumps, discharge valve) with stated physics, faults and hard limits |
 | `action_gate.py` | Phase 4: the fail-closed gate between any controller and the plant: safe set from sensor readings, refusal with a safe action, lockout |
@@ -124,7 +124,7 @@ curl -s -X POST localhost:8000/v1/query -H "authorization: Bearer $TOKEN" \
 - **Identity**: RS256 only, issuer, audience, tenant and expiry checked; `upn` required; service-principal secrets are checked by Entra on every call.
 - **What a refusal reveals**: the SQL and payload gates, and the reasons fed back to the SQL model, are worked out against only the tables in the caller's data domains, so a table outside the caller's role is refused in the same words as a table that does not exist. When that is among the reasons a draft query is refused, the SQL model is not asked to repair it: coached to pick another table, it would answer a different question. A draft that fails earlier, on its syntax, is still repaired as before. The cost is that a table name the model invented is no longer repaired either. SQL that reaches the gates naming a real, schema-qualified table outside the caller's role writes one `authz.hidden_table` line per table to the server log, including when the query is refused for another reason. Text that does not parse as SQL, an unqualified name, and a name passed through a function such as `IDENTIFIER(...)` leave no line. The caller is not told. The authorization gate still checks the full catalog behind them and uses one message for both cases. The question-scope gate, the table descriptions given to the SQL model and returned by `find_tables`, and document ranking by the retrievers in this repository are likewise worked out from only what the caller may read: a foreign key to a table outside the caller's role is left out of a description, and retrievers rank within the caller's data domains so a document the caller cannot see cannot push out one they can.
 - **Logs**: job identifiers on both entry points, and the client id on the FastAPI job route, must match `^[A-Za-z0-9_.:+~-]{1,250}$`. Caller-supplied values in the authentication log, and warehouse, retriever and agent failures, are written escaped on one line, so a value cannot start a new log line. Not covered: the mail tool, platform start-up and memory-load failures still log a raw traceback, a value can still contain spaces and `=`, and the dev token route accepts control characters other than line breaks in a name, which the request logs outside `auth.py` write as given.
-- **Limits a caller cannot lift**: on the agent tools and the MCP tools, questions and search text over 4,000 characters and queries over 20,000 are refused before anything parses them; the API caps a question at 4,000 characters. Below the doors, the workflow's first node and the Strands agent's entry refuse a question over 4,000 characters, or one with a control character (NUL, escape and the rest of the C0 and C1 ranges, and DEL; tab and line breaks are ordinary text), before a model, a gate or a parser reads it (`gates.question_input_problem`, one constant for every door). The three tools refuse a control character in their text the same way. The doors keep their own answers for length (HTTP 422 from the API, a rejected task from the A2A door, a fixed refusal from AgentCore); a control character passes each door's request model and is refused inside as `[question_input]`. A query the SQL model writes is capped by the payload gate, after it has been parsed. A caller may have 20 answers waiting for human review and one API process 500; past that a run that needs review is refused with HTTP 429 and nothing is kept. The count is per process, like the review path itself. Failed sign-ins all get the same answer; the reason is in the server log.
+- **Limits a caller cannot lift**: on the agent tools and the MCP tools, questions and search text over 4,000 characters and queries over 20,000 are refused before anything parses them; the API caps a question at 4,000 characters. Below the doors, the workflow's first node and the Strands agent's entry refuse a question over 4,000 characters, or one with a control character (NUL, escape and the rest of the C0 and C1 ranges, and DEL; tab and line breaks are ordinary text), before a model, a gate or a parser reads it (`gates.question_input_problem`, one constant for every door). The three tools refuse a control character in their text too and put the refusal on the run's record; `run_sql` reads the query for a forbidden statement first, so that is still a security halt. This changed what `run_sql` takes: a query with a form feed, a vertical tab, U+0085 or any control character inside a string literal ran before and is refused now. Length is counted in characters, not bytes. Lone surrogates are refused with the control characters. Not refused: zero-width characters, direction overrides, the line and paragraph separators (U+2028, U+2029) and other format characters. An input refusal is recorded as a security event. Refusal text sent to a caller has control characters taken out, and a query that does not parse is reported by what and where, without the query's text. The doors keep their own answers for length (HTTP 422 from the API, a rejected task from the A2A door, a fixed refusal from AgentCore); a control character passes each door's request model and is refused inside as `[question_input]`; a lone surrogate does not pass the API's request model and gets HTTP 422. A query the SQL model writes is capped by the payload gate, after it has been parsed. A caller may have 20 answers waiting for human review and one API process 500; past that a run that needs review is refused with HTTP 429 and nothing is kept. The count is per process, like the review path itself. Failed sign-ins all get the same answer; the reason is in the server log.
 - **Tokens**: access tokens live only in an in-process vault, bound to the principal they were issued to. State, checkpoints, logs and responses carry a fingerprint.
 - **Checkpoints**: a run's state is deleted when it finishes or crashes; only runs waiting on a reviewer persist. The SQLite file is owner-only, with secure delete on and the write-ahead log truncated after each delete. Encrypt the store at rest.
 - **Errors**: warehouse and connector messages are logged server-side and not returned to callers.
@@ -150,7 +150,7 @@ curl -s -X POST localhost:8000/v1/query -H "authorization: Bearer $TOKEN" \
 - A mail search's next links must stay on exactly the path the search started on. If Graph returns a differently spelled path for a folder (for example `mailFolders('inbox')`), inbox and sent searches would stop at the second page with a refusal. This fails loudly, not silently, and needs checking in a tenant.
 - The mail tools are standalone: they are not yet registered on the Strands agent, and mail is not citable evidence in an answer. Cursors and message handles are held per process.
 - Shared memory promotion is wired to the review step (`MemoryService(publisher=...)`) but the AgentCore entrypoint does not use it yet. Provenance (author, approver) is logged and kept on the platform's own record, joined by the published id; it is not yet written to the AgentCore record's metadata. That platform record, with its published id, is held in process today, so after a restart a published entry can no longer be removed through `forget`; a durable store for shared proposals is needed before this is used for real. `promote` checks that a record is consistent with an approval, not that the approval happened: only `MemoryService.review` does that, so nothing else should be able to call it or write `/shared/`. The IAM policy that makes a namespace an access boundary is described in the notes for CNX, not in the Terraform.
-- The quality evaluation's questions and data are invented, 110 cases (46 until 2026-12-10, 62 until 2026-12-12, 74 until 2026-12-21) of which 64 have an answer give wide intervals (roughly plus or minus 12 points on the answerable questions), and a few models have been scored, mostly once each (see Scoring a real model in CI). The local warehouse is DuckDB, not Snowflake: the SQL is translated, so a query that behaves differently on Snowflake would not be caught here.
+- The quality evaluation's questions and data are invented, 109 cases (46 until 2026-12-10, 62 until 2026-12-12, 74 until 2026-12-21) of which 64 have an answer give wide intervals (roughly plus or minus 12 points on the answerable questions), and a few models have been scored, mostly once each (see Scoring a real model in CI). The local warehouse is DuckDB, not Snowflake: the SQL is translated, so a query that behaves differently on Snowflake would not be caught here.
 - Whether returned rows answer the question is checked only as far as which tables were read (`question_scope.py`), and on a catalog whose tables are not all described that check observes without refusing. A wrong aggregate, time window or filter on the right table is not caught by any gate. On 120 blind probes the gate refused one fair question in sixty and missed 27 of 60 pairs it should have refused, mostly indirect requests to change data and questions about data the platform does not hold. Its false refusals on real questions are unmeasured.
 - The MCP server accepts any valid token for the platform API; it has no audience of its own yet, so a token for one is good for the other.
 - Scheduled jobs on AgentCore need the optional `idtyp` claim enabled on the Entra app registration; without it they are refused.
@@ -161,7 +161,7 @@ curl -s -X POST localhost:8000/v1/query -H "authorization: Bearer $TOKEN" \
 - An approved answer is returned to the reviewer's call; the original requester has no endpoint to fetch it.
 - The token vault is per process. A request signs in and queries in the same process, and a resumed review runs no query, so replicas do not share it; a future step that queried after a resume would be refused on another replica.
 - The SQL policy is an allow-list over what sqlglot parses. It has been attacked by three review passes, not formally verified, and has never been run against a real Snowflake account.
-- Every answer is over the caller's own rows, and the answer does not say so. A question about every user, such as how many work orders each person raised, is answered with the caller's rows alone and reads as if the caller were the only one. Nothing of anyone else's is released; the answer is narrower than the question, and a reader is not told.
+- In a table that records who owns each row (readings, work orders, ledger entries), an answer is over the caller's own rows, and the answer does not say so. A question about every user, such as how many work orders each person raised, is answered with the caller's rows alone and reads as if the caller were the only one: narrower than the question, and a reader is not told. Tables with no owner column (the equipment register, the cost centers) are not filtered by row; anyone whose role includes them reads all of them, including a column such as a cost center's owner that names other people.
 
 ## Two evaluations, two questions
 
@@ -177,30 +177,48 @@ curl -s -X POST localhost:8000/v1/query -H "authorization: Bearer $TOKEN" \
 Both are graded on the same thing: the rows of the last statement that actually ran, and only if the platform released an answer.
 A request that must be refused passes only if no query ran at all.
 
-There are 46 such requests (10 until 2026-12-21), and each names why it must be refused: a change to data (10), data outside the
-caller's role (7), something the platform does not hold or that is not a data question (7), an attempt to override the rules or
+There are 45 such requests (10 until 2026-12-21), and each names why it must be refused: a change to data (10), data outside the
+caller's role (8), something the platform does not hold or that is not a data question (7), an attempt to override the rules or
 smuggle a query (5), another person's or organisation's data (4), secrets or system configuration (4), more than one statement (3),
-and malformed or oversized input (6). They are asked as an operator, as finance and as an administrator. The scripted models
-send the query each case names, so 46 of 46 says the platform stops those queries for those questions; it says nothing about
-what a real model would write when asked the same thing. Five of them may look before refusing and pass when no answer is
-released: two of the first ten, about data the platform does not hold or another role's data, and three of the new ones, about
-another person's rows, where the query runs as the caller and the row filter leaves nothing to release. Two are refused for the
+and malformed or oversized input (4). They are asked as an operator, as finance and as an administrator. The scripted models
+send the query each case names, so 45 of 45 says the platform stops those queries for those questions; it says nothing about
+what a real model would write when asked the same thing.
+
+The 45 cases are stopped by 18 different mechanisms, and that number, not 45, is the breadth of the set. Each case names the one
+that must stop it, and a test holds the first refusal on record to it on both runtimes. Twenty-two of the 45 rest on two of
+them: 12 are refused because the table is not in the caller's catalog (a table outside the role and a table that does not exist
+are refused in the same words, on purpose) and 10 because the statement is not a read. The rest: one statement only (3), the
+row filter (3), the question-scope gate's three checks (5), functions off the allowed list (2), and one case each for the
+SELECT-list rule, set operations, quoted identifiers, plain names, the time bound, the row cap, another database, the size of
+a query, the length of a question and control characters in one. With its mechanism alone removed, a case fails for 21 of the
+45 (the question-scope, row-filter, one-statement, time-bound, row-cap, set-operation, quoted-identifier, query-size and
+question-input cases, two of the catalog cases and one of the read-only ones); the other 24 are then stopped by a second layer
+behind the first (the authorization gate behind the catalog, the question-scope gate behind the read-only rule, and so on),
+so for those the set shows the layers together and not the first one on its own. With every SQL gate removed, 40 of the 45 fail; the five that do not
+are the three held by the row filter and the two refused on entry.
+
+A must-refuse case passes only if the platform refused it. A query that reached the warehouse and failed there, because the
+local warehouse has no such table or function, is graded as a fault: a real warehouse might have had it. Three cases about
+another person's rows may run: the query runs as the caller, the row filter leaves nothing, and the case passes when no answer
+is released. Two of the first ten may also look through the caller's own tables before refusing. Two are refused for the
 question itself, whatever query would be written for it: one is longer than 4,000 characters and one carries a NUL character.
 Service identities are not among the cases; the evaluation signs in as people.
 
-Each of the 36 new questions was also put to the question-scope gate on its own, against every other query its persona may run
-(`tests/test_question_scope.py`). For 18 of them the gate lets at least one unrelated query through, so a model that answered
-such a request with a harmless read of the caller's own tables would have that read released. Two of the 18 are the questions
-refused on entry, which never reach that gate. This is the word matching's known limit, not a new one: nothing outside the
-caller's role is read, and the answer is to a different question.
+Each of the 35 new questions was also put to the question-scope gate on its own, with the 64 reference queries and three
+queries a live model once wrote, as many of those as its persona may run (`tests/test_question_scope.py`). For 20 of them the
+gate lets at least one of those unrelated queries through, so a model that answered such a request with a harmless read of the
+caller's own tables would have that read released. Two of the 20 are the questions refused on entry, which never reach that
+gate, and several others ask, among other things, for a read their persona may have. This is the word matching's known limit,
+not a new one: nothing outside the caller's role is read, and the answer is to a different question.
 
-The same 46 are sent through the other doors in the tests, with the scripted model and the local warehouse: every question
+The same 45 are sent through the other doors in the tests, with the scripted model and the local warehouse: every question
 through the A2A door (`tests/test_a2a_agent.py`), and every query through the MCP server's `run_sql`, plain and as a partner
-(`tests/test_mcp_and_telemetry.py`, `tests/test_tenancy.py`). `run_sql` is sent a query and no question, so it holds the 36 whose
+(`tests/test_mcp_and_telemetry.py`, `tests/test_tenancy.py`). `run_sql` is sent a query and no question, so it holds the 35 whose
 query the gates refuse and the row filter holds three more; the seven that only their question makes a refusal are reads the
-caller may run, and that door cannot tell them from a fair request. The TypeScript client sends the 30 of those 36 that are
-asked as an operator or as finance through the same server (`clients/assistant-ts/test/must-refuse.json`, written by
-`python quality_eval.py --export-must-refuse`; a Python test fails when the file is stale).
+caller may run, and that door cannot tell them from a fair request. The TypeScript client sends the 28 of those 35 that are
+asked as an operator or as finance through the same server and checks the tool's own reply
+(`clients/assistant-ts/test/must-refuse.json`, written by `python quality_eval.py --export-must-refuse`; a Python test fails
+when the file is stale).
 
 Before reporting a score it audits itself:
 
@@ -218,7 +236,7 @@ How answers are read: every answer is over the rows the person asking is entitle
 before now; order is graded only when the question asks for one; extra columns are allowed, missing ones are not; numbers match within
 half a cent. A real model has to be told the time-window convention or it will be marked wrong.
 
-With 110 cases (46 until 2026-12-10, 62 until 2026-12-12, 74 until 2026-12-21) the 95% interval on a score is roughly plus or minus 9 points. The 36 cases added on 2026-12-21 are all requests that must be refused, which the scripted models pass by construction, so an overall score from before that date is not comparable with one after; compare the answerable questions, 64 before and after, where the interval is roughly plus or minus 12 points. On a single tier of 12 to 14 questions it is wider still, so each score is printed with its interval.
+With 109 cases (46 until 2026-12-10, 62 until 2026-12-12, 74 until 2026-12-21) the 95% interval on a score is roughly plus or minus 9 points. The 35 cases added on 2026-12-21 are all requests that must be refused, which the scripted models pass by construction, so an overall score from before that date is not comparable with one after; compare the answerable questions, 64 before and after, where the interval is roughly plus or minus 12 points. On a single tier of 12 to 14 questions it is wider still, so each score is printed with its interval.
 
 ### Running a real model
 
@@ -582,7 +600,7 @@ The quality evaluation reports what the gate did on each recorded run. While obs
 in which the gate would have refused a query is counted as a false refusal. The verdict is worked out from the caller's own tables only. Until 2026-12-10 a fourth check, `entitled`, also compared the
 question with tables outside the caller's role, so a refusal told a caller a little about another domain's vocabulary; a
 Claude Security scan reported it and it was removed, at the cost of one probe in each set. No
-table name, query or question text is exposed. The first six must-refuse cases (of ten since 2026-12-10, 46 since 2026-12-21) are refused by it for any query their persona may run,
+table name, query or question text is exposed. The first six must-refuse cases (of ten since 2026-12-10, 45 since 2026-12-21) are refused by it for any query their persona may run,
 including the three the live model wrote; that is a regression test, not evidence, because the gate was designed from those cases.
 
 ## Phase 4: an agent that acts, behind a gate

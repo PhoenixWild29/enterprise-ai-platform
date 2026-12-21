@@ -394,7 +394,9 @@ def auth_gate(state: AgentState) -> dict[str, Any]:
     # entry point added later. Nothing has read the question yet: no router, no model, no gate, no parser.
     problem = question_input_problem(state.get("query"))
     if problem:
-        refused = _refuse(GATE_QUESTION_INPUT, problem)
+        # Recorded as a security event: text like this was, until this check, read further, and a forbidden
+        # statement inside it was recorded as one. The record must not be weaker for being refused earlier.
+        refused = _refuse(GATE_QUESTION_INPUT, problem, event_type="security", security_violation=True)
         return refused | {"principal": ctx.principal, "audit_telemetry": [ctx.to_audit_event(N_AUTH), *refused["audit_telemetry"]]}
     return {
         "gate_status": GateStatus.PASSED,

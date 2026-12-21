@@ -1,3 +1,4 @@
+import json
 """API tests: both auth paths, refusals, and the human-review flow."""
 from fastapi.testclient import TestClient
 
@@ -125,3 +126,15 @@ def test_a_question_with_a_control_character_is_refused_by_the_workflow_and_an_o
         body = r.json()
         assert r.status_code == 200 and body["status"] == "REFUSED" and body["citations"] == []
         assert body["refusal_reason"] == "[question_input] The question contains a control character."
+
+
+def test_a_lone_surrogate_in_a_question_is_a_422_and_not_a_500():
+    """Found by review: the request model rejects it, and the reply that repeats the bad input could not be
+    encoded, so the caller got HTTP 500. The reply now says only that the body is not valid."""
+    quiet = TestClient(main.app, raise_server_exceptions=False)
+    for path, body, headers in (("/v1/query", b'{"query": "latest telemetry readings \\ud800"}', OPERATOR),
+                                ("/v1/jobs/query", json.dumps(JOB)[:-1].encode() + b', "query": "sql latest \\udfff"}', {})):
+        r = quiet.post(path, content=body, headers=headers | {"content-type": "application/json"})
+        assert r.status_code == 422 and r.json() == {"detail": "The request body is not valid."}
+    ordinary = quiet.post("/v1/query", json={"query": ""}, headers=OPERATOR)
+    assert ordinary.status_code == 422 and ordinary.json()["detail"][0]["type"] == "string_too_short"   # the usual 422 is unchanged

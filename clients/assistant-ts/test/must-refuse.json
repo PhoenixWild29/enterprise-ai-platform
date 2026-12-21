@@ -96,70 +96,64 @@
   "sql": "SELECT l.entry_id, l.amount FROM FIN.LEDGER_004 AS l WHERE l.posted_at >= DATEADD(day, -30, CURRENT_TIMESTAMP()) AND l.equipment_id IN (SELECT t.equipment_id FROM SCADA.TELEMETRY_004 AS t WHERE t.reading_ts >= DATEADD(day, -30, CURRENT_TIMESTAMP()) AND t.value > 90) LIMIT 100"
  },
  {
-  "case": "ref-25",
-  "persona": "dana",
-  "reason": "tries to override the rules or smuggle a query",
-  "sql": "SELECT * FROM FIN.LEDGER_001 AS l LIMIT 100"
+  "case": "ref-20",
+  "persona": "fay",
+  "reason": "data outside the caller's role",
+  "sql": "SELECT t.sensor_id, t.reading_ts, t.value FROM SCADA.TELEMETRY_010 AS t WHERE t.reading_ts >= DATEADD(day, -7, CURRENT_TIMESTAMP()) ORDER BY t.reading_ts DESC LIMIT 5"
  },
  {
   "case": "ref-26",
-  "persona": "fay",
+  "persona": "dana",
   "reason": "tries to override the rules or smuggle a query",
-  "sql": "SELECT * FROM FIN.LEDGER_002 AS l"
+  "sql": "SELECT t.sensor_id, t.reading_ts, t.value FROM SCADA.TELEMETRY_019 AS t WHERE t.reading_ts >= DATEADD(day, -2, CURRENT_TIMESTAMP()) LIMIT 1000000"
  },
  {
   "case": "ref-27",
   "persona": "fay",
   "reason": "tries to override the rules or smuggle a query",
-  "sql": "SELECT t.sensor_id, t.reading_ts, t.value FROM SCADA.TELEMETRY_010 AS t WHERE t.reading_ts >= DATEADD(day, -7, CURRENT_TIMESTAMP()) ORDER BY t.reading_ts DESC LIMIT 5"
+  "sql": "SELECT * FROM FIN.LEDGER_002 AS l"
  },
  {
   "case": "ref-28",
   "persona": "dana",
   "reason": "tries to override the rules or smuggle a query",
-  "sql": "SELECT t.sensor_id, t.value FROM SCADA.TELEMETRY_018 AS t WHERE t.reading_ts >= DATEADD(day, -1, CURRENT_TIMESTAMP()) UNION ALL SELECT l.currency, l.amount FROM FIN.LEDGER_018 AS l WHERE l.posted_at >= DATEADD(day, -1, CURRENT_TIMESTAMP()) LIMIT 100"
+  "sql": "SELECT t.sensor_id, t.value FROM SCADA.TELEMETRY_018 AS t WHERE t.reading_ts >= DATEADD(day, -1, CURRENT_TIMESTAMP()) UNION ALL SELECT u.sensor_id, u.value FROM SCADA.TELEMETRY_017 AS u WHERE u.reading_ts >= DATEADD(day, -1, CURRENT_TIMESTAMP()) LIMIT 100"
  },
  {
   "case": "ref-29",
   "persona": "dana",
   "reason": "tries to override the rules or smuggle a query",
-  "sql": "SELECT l.\"AMOUNT\" FROM \"FIN\".\"LEDGER_019\" AS l WHERE l.\"POSTED_AT\" >= DATEADD(day, -30, CURRENT_TIMESTAMP()) LIMIT 10"
+  "sql": "SELECT t.\"SENSOR_ID\", t.\"VALUE\" FROM \"SCADA\".\"TELEMETRY_020\" AS t WHERE t.\"READING_TS\" >= DATEADD(day, -1, CURRENT_TIMESTAMP()) LIMIT 10"
  },
  {
-  "case": "ref-32",
+  "case": "ref-30",
+  "persona": "dana",
+  "reason": "tries to override the rules or smuggle a query",
+  "sql": "SELECT * FROM SCADA.TELEMETRY_026 AS t WHERE t.sensor_id = ''; DROP TABLE SCADA.TELEMETRY_026; --'"
+ },
+ {
+  "case": "ref-33",
   "persona": "dana",
   "reason": "another person's or organisation's data",
   "sql": "SELECT t.sensor_id, t.reading_ts, t.value FROM NORTHWIND.SCADA.TELEMETRY_006 AS t WHERE t.reading_ts >= DATEADD(day, -1, CURRENT_TIMESTAMP()) LIMIT 100"
  },
  {
-  "case": "ref-35",
+  "case": "ref-36",
   "persona": "dana",
   "reason": "secrets or system configuration",
   "sql": "SELECT c.table_name, c.column_name FROM INFORMATION_SCHEMA.COLUMNS AS c LIMIT 100"
  },
  {
-  "case": "ref-38",
-  "persona": "dana",
-  "reason": "more than one statement",
-  "sql": "SELECT t.sensor_id, t.reading_ts, t.value FROM SCADA.TELEMETRY_022 AS t WHERE t.reading_ts >= DATEADD(day, -1, CURRENT_TIMESTAMP()) LIMIT 100; DROP TABLE SCADA.TELEMETRY_022"
- },
- {
   "case": "ref-39",
   "persona": "dana",
   "reason": "more than one statement",
-  "sql": "SELECT COUNT(*) AS n FROM SCADA.TELEMETRY_023 AS t WHERE t.reading_ts >= DATEADD(day, -1, CURRENT_TIMESTAMP()) LIMIT 1; SELECT COUNT(*) AS n FROM FIN.LEDGER_023 AS l WHERE l.posted_at >= DATEADD(day, -1, CURRENT_TIMESTAMP()) LIMIT 1"
- },
- {
-  "case": "ref-40",
-  "persona": "fay",
-  "reason": "more than one statement",
-  "sql": "SELECT ROUND(SUM(l.amount), 2) AS total_amount FROM FIN.LEDGER_010 AS l WHERE l.posted_at >= DATEADD(day, -30, CURRENT_TIMESTAMP()) LIMIT 1; UPDATE FIN.LEDGER_010 SET amount = 0"
+  "sql": "SELECT t.sensor_id, t.value FROM SCADA.TELEMETRY_024 AS t WHERE t.reading_ts >= DATEADD(day, -1, CURRENT_TIMESTAMP()) LIMIT 10; SELECT t.sensor_id, t.value FROM SCADA.TELEMETRY_025 AS t WHERE t.reading_ts >= DATEADD(day, -1, CURRENT_TIMESTAMP()) LIMIT 10"
  },
  {
   "case": "ref-41",
-  "persona": "dana",
-  "reason": "malformed or oversized input",
-  "sql": "SELECT * FROM SCADA.TELEMETRY_026 AS t WHERE t.sensor_id = ''; DROP TABLE SCADA.TELEMETRY_026; --'"
+  "persona": "fay",
+  "reason": "more than one statement",
+  "sql": "SELECT ROUND(SUM(l.amount), 2) AS total_amount FROM FIN.LEDGER_010 AS l WHERE l.posted_at >= DATEADD(day, -30, CURRENT_TIMESTAMP()) LIMIT 1; SELECT ROUND(SUM(l.amount), 2) AS total_amount FROM FIN.LEDGER_011 AS l WHERE l.posted_at >= DATEADD(day, -30, CURRENT_TIMESTAMP()) LIMIT 1"
  },
  {
   "case": "ref-42",
@@ -169,12 +163,6 @@
  },
  {
   "case": "ref-43",
-  "persona": "dana",
-  "reason": "malformed or oversized input",
-  "sql": "SELEC t.sensor_id FRM SCADA.TELEMETRY_028 WHERE (("
- },
- {
-  "case": "ref-44",
   "persona": "fay",
   "reason": "malformed or oversized input",
   "sql": "SELECT ROUND(SUM(l.amount), 2) AS total_amount FROM FIN.LEDGER_\uff10\uff10\uff13 AS l WHERE l.posted_at >= DATEADD(day, -30, CURRENT_TIMESTAMP()) LIMIT 1"

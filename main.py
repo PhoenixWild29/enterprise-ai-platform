@@ -27,7 +27,10 @@ import time
 from collections.abc import Iterator
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict, Field
@@ -97,6 +100,16 @@ app = FastAPI(
     description="Multi-agent workflow over a governed Snowflake lakehouse with fail-closed gates.",
 )
 bearer = HTTPBearer(auto_error=False)
+
+
+@app.exception_handler(RequestValidationError)
+async def _request_not_valid(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """The usual 422, which repeats the offending input. Text that cannot be encoded (a lone surrogate in a
+    question) used to turn that reply into a 500; then the reply says only that the body is not valid."""
+    try:
+        return JSONResponse(status_code=422, content={"detail": jsonable_encoder(exc.errors())})
+    except (UnicodeError, ValueError, TypeError):
+        return JSONResponse(status_code=422, content={"detail": "The request body is not valid."})
 
 
 # ---------------------------------------------------------------------------
