@@ -16,7 +16,9 @@ Backends, chosen by STATE_STORE:
   sqlite:///<path>       a file. Real transactions, so processes that share the file agree. Tested here with
                          several real processes. Good for replicas on one host or one shared volume, not across hosts.
   redis://<host>...      optimistic transactions (WATCH / MULTI / EXEC). For replicas across hosts. Tested against an
-                         emulator (fakeredis), NOT against a Redis server.
+                         emulator (fakeredis) and, when TEST_REDIS_URL is set, against one Redis 7 server on the
+                         test machine (run locally against 7.0.15; the CI workflow starts a redis:7 container for
+                         it). NOT tested: a cluster, failover, eviction, a network partition, a managed service.
 
 If the store cannot be reached, or holds something that is not a value it wrote, `update` raises
 StateUnavailable. Every caller treats that as a refusal: a limit that cannot be checked is not a limit that was
@@ -34,6 +36,7 @@ see README, "More than one replica").
 
 import json
 import os
+import random
 import sqlite3
 import threading
 import time
@@ -43,7 +46,8 @@ from typing import Any, Protocol, TypeVar
 T = TypeVar("T")
 Value = dict[str, Any] | None
 Update = Callable[[Value], tuple[Value, T]]
-MAX_ATTEMPTS = 50
+MAX_ATTEMPTS = 200
+_sleep = time.sleep                  # a name of this module's own, so a test can replace it without changing `time` for everyone
 KEY_TTL_SECONDS = 3 * 86400          # counters are per day; a key nobody has touched for three days is dropped
 
 
@@ -187,20 +191,69 @@ class RedisStore:
     else wrote in between; otherwise it starts again. `fn` can therefore run several times for one update.
 
     A reply can be lost after the server has already applied the write, and the client reports that the same way
-    as "someone else wrote first". So every write carries a mark that is unique to the update, and a retry that
-    finds its own mark in the store knows the write landed and stops there instead of applying `fn` on top of
-    itself. For the same reason a value is never deleted outright: an emptied key holds the mark and no value,
-    and expires shortly after.
+    as "someone else wrote first". A retry must then find out whether its own write landed, and the value cannot
+    tell it: another writer may have replaced the value in between. So each attempt writes two keys in one
+    transaction: the value, and a "done" key that belongs to this one update (`<prefix>~done:<mark>`, holding the
+    number of the attempt, gone after DONE_TTL_SECONDS). Once an attempt has been sent, every later attempt reads
+    the done key first, and if it is there returns the result that attempt computed, without running `fn` again.
+    Nobody else writes an update's done key, so what other writers do to the value does not matter.
 
-    One update gives up after UPDATE_SECONDS in all, whatever the cause.
+    The case to think through is an attempt whose transaction is still on its way when the client gives up on the
+    connection and tries again on a new one. Every attempt watches both the value key and the done key. If the old
+    transaction runs before the new attempt's WATCH, the new attempt reads the done key and stops. If it runs
+    between the new attempt's WATCH and EXEC, it changes both watched keys, the new EXEC is refused, and the next
+    attempt reads the done key. If it runs after the new attempt's EXEC, the new attempt has changed the keys the
+    old one was watching and the old one is refused by the server. So at most one attempt of an update is applied.
+    (Each attempt writes the value key, so watching that alone would already refuse the other; the done key is
+    watched as well so that this does not rest on that detail.) The second and third cases are tested against a
+    real server with a relay that holds a transaction back; the first is the ordinary lost reply.
 
-    Tested against fakeredis, plus a scripted lost reply. Not tested: a real server, a cluster, failover. Counters
+    The value is stored in an envelope that also names the update that wrote it last, and an emptied key is
+    written as an empty envelope with a short life instead of being deleted. Both are kept from an earlier design
+    in which the retry trusted the envelope; a retry no longer does. Keys that start with `~done:` are refused.
+
+    An attempt that was beaten waits a random moment before the next one, up to BACKOFF_CAP_SECONDS. At their
+    longest the waits of all MAX_ATTEMPTS add up to just under the deadline, so for a contended key it is the
+    deadline that ends an update, and the attempt count is a second stop. Without the wait, and with 50 attempts,
+    writers of one key could keep beating the same one: with four processes on one key an update used all its
+    attempts and was refused, within milliseconds, in roughly one run in six to ten. With a wait of up to 0.05
+    seconds and still 50 attempts, 16 writers used all 50 for one update in two runs of three and one update was
+    refused. Hence 200 attempts and shorter waits. Measured with those on one 2-core machine against Redis 7.0.15,
+    each process writing one key 300 times as fast as it can, three runs per row:
+
+        writers   most attempts for one update   refused   slowest update
+           4                   17                   0          0.19 s
+           8                   20                   0          0.23 s
+          16                   36                   0          0.74 s
+
+    Those are counts from three runs each, not rates, and more than 16 writers of one key has not been tried.
+    The only test that fails reliably when the wait is removed is the one that checks that a wait happens; the
+    tests with several processes pass about nine times in ten without it.
+
+    The deadline, UPDATE_SECONDS, is looked at before each attempt and before each round trip inside one, and
+    nothing is sent after it: the update is refused instead. A round trip already under way is waited for, so an
+    update can end later than the deadline by one socket timeout (2 seconds with the client `from_url` builds). On
+    a connection that is new, the first round trip also connects and does the client library's handshake, and
+    each reply in that has its own 2 second timeout: with every reply held back 1.8 seconds, an update on a new
+    connection was refused after 7.2 seconds (redis-py 8.2.1, Redis 7.0.15). An update refused this way after an attempt
+    was sent may or may not have been applied, as with any lost connection; callers treat it as a refusal.
+
+    Tested (tests/test_shared_state.py) against fakeredis with scripted faults, and, when TEST_REDIS_URL is set,
+    against one real Redis 7 server on the same machine as the tests: threads, several processes, two clients
+    sharing the limits, key expiry, and a transaction whose request or reply is dropped on purpose by a relay on
+    localhost, with and without another writer changing the value before the retry. A closed port and a listener
+    that never answers are tested through the real client and need no server. Not tested: a cluster (the two keys
+    of one transaction would have to live in one slot, and nothing here arranges that), a failover, eviction, a
+    network partition, a server on another host, a managed service such as ElastiCache, TLS, a password. Counters
     here are only as durable as the server: with eviction allowed, no persistence, or a failover to a replica
-    that is behind, a key can vanish, and a vanished counter reads as an unused allowance. Run it with
-    `maxmemory-policy noeviction` and persistence."""
+    that is behind, a key can vanish, and a vanished counter reads as an unused allowance; a vanished done key
+    lets an update whose reply was lost be applied again. Run it with `maxmemory-policy noeviction` and persistence."""
 
     UPDATE_SECONDS = 5.0
+    BACKOFF_CAP_SECONDS = 0.025
     EMPTIED_TTL_SECONDS = 120
+    DONE = "~done:"
+    DONE_TTL_SECONDS = 60
 
     def __init__(self, client: Any, prefix: str = "eap:", ttl_seconds: int = KEY_TTL_SECONDS) -> None:
         self._client, self._prefix, self._ttl = client, prefix, ttl_seconds
@@ -226,14 +279,26 @@ class RedisStore:
             raise StateUnavailable("a stored value has the wrong shape")
         return envelope["m"], value
 
+    def _name(self, key: str) -> str:
+        if key.startswith(self.DONE):
+            raise ValueError("A key may not start with '~done:'; the store keeps its own records there.")
+        return self._prefix + key
+
     def update(self, key: str, fn: "Update[T]") -> T:
         import secrets
 
         import redis
 
-        name, mark, deadline = self._prefix + key, secrets.token_hex(8), time.monotonic() + self.UPDATE_SECONDS
-        sent, result = False, None
-        for _ in range(MAX_ATTEMPTS):
+        name, mark, deadline = self._name(key), secrets.token_hex(8), time.monotonic() + self.UPDATE_SECONDS
+        done = self._prefix + self.DONE + mark
+        sent: dict[str, Any] = {}                            # number of each attempt that was sent -> the result it computed
+
+        def too_slow() -> StateUnavailable:
+            return StateUnavailable("state store was too slow or too contended to update")
+
+        for attempt in range(MAX_ATTEMPTS):
+            if attempt:                                      # beaten: wait a random moment, longer each time, so that
+                _sleep(random.uniform(0, min(self.BACKOFF_CAP_SECONDS, 0.0005 * 2 ** attempt)))   # writers stop colliding
             if time.monotonic() >= deadline:
                 break
             try:
@@ -242,27 +307,39 @@ class RedisStore:
                 raise StateUnavailable(f"state store is unreachable ({type(err).__name__})") from None
             try:
                 try:
-                    pipe.watch(name)
-                    written_by, current = self._opened(pipe.get(name))
+                    pipe.watch(name, done)                   # both: see the class docstring for why the done key too
+                    if sent:
+                        if time.monotonic() >= deadline:
+                            raise too_slow()
+                        landed = pipe.get(done)
+                        if landed is not None:               # an earlier attempt landed; only its reply was lost
+                            landed = landed.decode() if isinstance(landed, bytes) else str(landed)
+                            if landed not in sent:
+                                raise StateUnavailable("a stored value has the wrong shape")
+                            return sent[landed]
+                    if time.monotonic() >= deadline:
+                        raise too_slow()
+                    current = self._opened(pipe.get(name))[1]
                 except redis.WatchError:
                     continue                                 # the connection dropped while watching: look again
                 except StateUnavailable:
                     raise
                 except Exception as err:  # noqa: BLE001 - not only RedisError: the client raises others on a bad handshake
                     raise StateUnavailable(f"state store is unreachable ({type(err).__name__})") from None
-                if sent and written_by == mark:
-                    return result                            # an earlier attempt landed; only its reply was lost
                 new, result = fn(current)                    # the rule's own exceptions pass straight through
                 text = _checked(new)
                 envelope = json.dumps({"m": mark, "v": new}, allow_nan=False, separators=(",", ":"))
+                if time.monotonic() >= deadline:
+                    raise too_slow()                         # nothing is sent after the deadline
                 try:
                     pipe.multi()
                     pipe.set(name, envelope, ex=self._ttl if text is not None else self.EMPTIED_TTL_SECONDS)
-                    sent = True
+                    pipe.set(done, str(attempt), ex=self.DONE_TTL_SECONDS)
+                    sent[str(attempt)] = result
                     pipe.execute()
                     return result
                 except redis.WatchError:
-                    continue                                 # someone else wrote first, or the reply was lost: read again
+                    continue                                 # someone else wrote first, or the reply was lost: look again
                 except Exception as err:  # noqa: BLE001
                     raise StateUnavailable(f"state store is unreachable ({type(err).__name__})") from None
             finally:
@@ -270,11 +347,12 @@ class RedisStore:
                     pipe.reset()
                 except Exception:  # noqa: BLE001
                     pass
-        raise StateUnavailable("state store was too slow or too contended to update")
+        raise too_slow()
 
     def read(self, key: str) -> Value:
+        name = self._name(key)
         try:
-            current = self._client.get(self._prefix + key)
+            current = self._client.get(name)
         except Exception as err:  # noqa: BLE001
             raise StateUnavailable(f"state store is unreachable ({type(err).__name__})") from None
         return self._opened(current)[1]
@@ -283,6 +361,7 @@ class RedisStore:
         try:
             literal = "".join("\\" + c if c in "*?[]\\" else c for c in self._prefix + prefix)      # glob characters matched as themselves
             names = [n.decode() if isinstance(n, bytes) else n for n in self._client.scan_iter(match=literal + "*", count=500)]
+            names = [n for n in names if not n.startswith(self._prefix + self.DONE)]         # the store's own records are not keys
             values = self._client.mget(names) if names else []
         except Exception as err:  # noqa: BLE001
             raise StateUnavailable(f"state store is unreachable ({type(err).__name__})") from None
