@@ -1,7 +1,8 @@
 -r requirements.txt
 # tests
 pytest>=8
-# an in-process Redis emulator for tests/test_shared_state.py (no server is contacted)
+# an in-process Redis emulator for tests/test_shared_state.py. The same tests also run against a real server
+# when TEST_REDIS_URL is set (CI sets it); that needs only the `redis` client from requirements.txt.
 fakeredis>=2.26,<3
 # local SQL engine for the quality evaluation (quality_eval.py)
 duckdb>=1.1

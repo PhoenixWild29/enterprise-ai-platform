@@ -72,7 +72,13 @@ fails its contract test on purpose; move `TOOL_CONTRACT_VERSION` with the finger
 Limits that more than one process must agree on (partner allowances, team budgets, the A2A per-caller limit) are counted
 through `shared_state.StateStore.update`, never in a module-level dict. The rule goes in the function passed to `update`,
 which a backend may run more than once: it must be quick and have no other effect. A caller that gets `StateUnavailable`
-refuses the request. Redis is tested against the `fakeredis` emulator only; say "emulated Redis" wherever a result rests on it.
+refuses the request. Redis is tested against the `fakeredis` emulator everywhere, and against one real Redis 7 server only
+when `TEST_REDIS_URL` is set. CI sets it to a `redis:7` container, with `REQUIRE_REAL_REDIS=1` so a missing server fails the
+run instead of skipping; a local run without it has used the emulator only, and says so in its skip reasons. Say "emulated
+Redis" or "a single Redis server in CI" for what a result rests on. No cluster, failover, eviction, network partition or
+managed service (ElastiCache) has been run, and Terraform creates no Redis. The lost-reply test with `LosesTheReply` is
+scripted in the client; the relay tests drop a real reply, on purpose, on localhost. Real-server tests use a key prefix of
+their own in the database the address names and delete only their own keys: never `FLUSHDB`, never another database.
 
 `a2a_agent.py` is a front door only: it must release exactly what `graph.run_query` returns for the caller, and never
 hand the A2A SDK request headers other than the protocol version. Another agent's message is untrusted text, like a user's.

@@ -1,11 +1,24 @@
 """The shared store, and the three limits that live in it.
 
 What is real here: the in-memory and SQLite backends, including several operating-system processes writing one
-SQLite file. What is simulated: Redis is `fakeredis`, an emulator in this process. No Redis server, cluster,
-failover or network fault has been exercised."""
+SQLite file.
+
+Redis is tested twice. Always against `fakeredis`, an emulator in this process. And, when TEST_REDIS_URL is set,
+against the one Redis server at that address, through the client that `store_from_url` builds: threads, several
+operating-system processes, two clients sharing the limits, key expiry, and faults made on purpose by a small relay
+in this file that sits between the client and the server on localhost and drops a transaction's request or its
+reply. CI sets TEST_REDIS_URL to a `redis:7` container and REQUIRE_REAL_REDIS=1, which turns a missing server
+into a failure instead of a skip. Without TEST_REDIS_URL those tests are skipped and only the emulator ran.
+
+Not exercised anywhere: a cluster, a failover, eviction, a network partition, a managed service."""
 import multiprocessing
+import os
+import socket
 import sqlite3
 import threading
+import time
+import uuid
+from urllib.parse import urlsplit
 
 import fakeredis
 import pytest
@@ -17,7 +30,55 @@ from cost_controls import TeamBudgetExceeded, TeamBudgets, TeamBudgetUnavailable
 from shared_state import Leases, MemoryStore, RedisStore, SqliteStore, StateUnavailable, store_from_url
 from tenancy import Partner, PartnerLimits
 
-BACKENDS = ["memory", "sqlite", "redis"]
+BACKENDS = ["memory", "sqlite", "fakeredis", "redis-server"]
+REDIS_BACKENDS = ["fakeredis", "redis-server"]
+_answered: dict[str, str | None] = {}                 # address -> why it did not answer, or None; asked once per run
+
+
+def real_redis_url() -> str:
+    """The address of the Redis server to test against. Skips when TEST_REDIS_URL is not set or nothing answers
+    there, unless REQUIRE_REAL_REDIS=1: then either is a failure, so a run that was meant to use a server cannot
+    pass without one. The address is never put in a message; it can hold a password."""
+    url = os.environ.get("TEST_REDIS_URL", "").strip()
+    stop = pytest.fail if os.environ.get("REQUIRE_REAL_REDIS", "").strip() == "1" else pytest.skip
+    if not url:
+        stop("TEST_REDIS_URL is not set, so there is no Redis server to test against (the emulator tests still run).")
+    if url not in _answered:
+        try:
+            store_from_url(url)._client.ping()
+            _answered[url] = None
+        except Exception as err:  # noqa: BLE001
+            _answered[url] = type(err).__name__
+    if _answered[url]:
+        stop(f"TEST_REDIS_URL is set but no Redis server answered there ({_answered[url]}).")
+    return url
+
+
+class RedisBackend:
+    """One Redis to test against: the emulator, or the server at TEST_REDIS_URL. Each test gets its own key prefix,
+    and on the server only the database named in the address is used and only this test's keys are removed."""
+
+    def __init__(self, kind: str) -> None:
+        self.url = real_redis_url() if kind == "redis-server" else None
+        self.prefix = f"eap-test:{uuid.uuid4().hex}:"
+        self._emulator = fakeredis.FakeServer()
+
+    def client(self, decode_responses: bool = True, url: str | None = None):
+        """A new client with its own connections. On the server it is the one `store_from_url` builds."""
+        if self.url is None:
+            return fakeredis.FakeRedis(server=self._emulator, decode_responses=decode_responses)
+        if decode_responses:
+            return store_from_url(url or self.url)._client
+        return redis.Redis.from_url(self.url, socket_timeout=2.0, socket_connect_timeout=2.0)
+
+    def store(self, client=None, **settings) -> RedisStore:
+        return RedisStore(client or self.client(), prefix=self.prefix, **settings)
+
+    def cleanup(self) -> None:
+        if self.url is not None:
+            client = self.client()
+            for name in list(client.scan_iter(match=self.prefix + "*", count=500)):
+                client.delete(name)
 
 
 class Clock:
@@ -34,7 +95,23 @@ def store(request, tmp_path):
         return MemoryStore()
     if request.param == "sqlite":
         return SqliteStore(str(tmp_path / "state.db"))
-    return RedisStore(fakeredis.FakeRedis(decode_responses=True))
+    backend = RedisBackend(request.param)
+    request.addfinalizer(backend.cleanup)
+    return backend.store()
+
+
+@pytest.fixture(params=REDIS_BACKENDS)
+def redis_backend(request):
+    backend = RedisBackend(request.param)
+    request.addfinalizer(backend.cleanup)
+    return backend
+
+
+@pytest.fixture
+def redis_server():
+    backend = RedisBackend("redis-server")
+    yield backend
+    backend.cleanup()
 
 
 def add(n):
@@ -59,11 +136,13 @@ def test_returning_none_deletes_the_key(store):
 
 
 def test_keys_lists_by_literal_prefix(store):
-    for key in ("team:A", "team:B", "partner:x", "team*:odd", "teamX:odd"):
+    for key in ("team:A", "team:B", "partner:x", "team*:odd", "teamX:odd", "team?:odd", "team[X]:odd", "team\\:odd"):
         store.update(key, add(1))
     assert store.keys("team:") == ["team:A", "team:B"]
     assert store.keys("team*") == ["team*:odd"]                              # "*" is a character here, not a wildcard
-    assert store.keys("nothing") == []
+    assert store.keys("team?") == ["team?:odd"] and store.keys("team[X]") == ["team[X]:odd"]
+    assert store.keys("team\\") == ["team\\:odd"] and store.keys("team[") == ["team[X]:odd"]
+    assert store.keys("nothing") == [] and len(store.keys("")) == 8
 
 
 def test_an_update_that_raises_changes_nothing(store):
@@ -167,29 +246,47 @@ def test_prune_drops_only_old_keys(tmp_path):
     assert store.prune() == 1 and store.keys("") == ["new"]
 
 
-# -- Redis (emulated) ------------------------------------------------------------------------------------------------
+# -- Redis: the emulator, and the server at TEST_REDIS_URL when there is one ----------------------------------------------
 
-def test_redis_redoes_an_update_when_someone_else_wrote_first():
-    client = fakeredis.FakeRedis(decode_responses=True)
-    store, calls = RedisStore(client), []
+def test_a_run_that_requires_a_redis_server_fails_without_one_instead_of_skipping(monkeypatch):
+    monkeypatch.delenv("TEST_REDIS_URL", raising=False)
+    monkeypatch.delenv("REQUIRE_REAL_REDIS", raising=False)
+    with pytest.raises(pytest.skip.Exception):
+        real_redis_url()
+    monkeypatch.setenv("REQUIRE_REAL_REDIS", "1")
+    with pytest.raises(pytest.fail.Exception):
+        real_redis_url()
+    with nothing_listening() as port:
+        monkeypatch.setenv("TEST_REDIS_URL", f"redis://:hunter2@127.0.0.1:{port}/15")
+        with pytest.raises(pytest.fail.Exception) as caught:
+            real_redis_url()
+        assert "ConnectionError" in str(caught.value) and "hunter2" not in str(caught.value)
+        monkeypatch.setenv("REQUIRE_REAL_REDIS", "0")
+        with pytest.raises(pytest.skip.Exception):
+            real_redis_url()
+
+
+def test_redis_redoes_an_update_when_someone_else_wrote_first(redis_backend):
+    client = redis_backend.client()
+    store, calls = redis_backend.store(client), []
 
     def slow_add(value):
         calls.append(value)
         if len(calls) == 1:
-            client.set("eap:a", '{"m":"other","v":{"n":10}}')                # another replica writes between read and write
+            client.set(redis_backend.prefix + "a", '{"m":"other","v":{"n":10}}')   # another replica writes between read and write
         return {"n": (value or {"n": 0})["n"] + 1}, None
 
     store.update("a", slow_add)
     assert calls == [None, {"n": 10}] and store.read("a") == {"n": 11}       # ran twice; the other write was not lost
 
 
-def test_redis_gives_up_rather_than_spin_forever(monkeypatch):
-    client = fakeredis.FakeRedis(decode_responses=True)
-    store, n = RedisStore(client), [0]
+def test_redis_gives_up_rather_than_spin_forever(redis_backend, monkeypatch):
+    client = redis_backend.client()
+    store, n = redis_backend.store(client), [0]
 
     def always_beaten(value):
         n[0] += 1
-        client.set("eap:a", f'{{"m":"other","v":{{"n":{n[0]}}}}}')
+        client.set(redis_backend.prefix + "a", f'{{"m":"other","v":{{"n":{n[0]}}}}}')
         return {"n": -1}, None
 
     with pytest.raises(StateUnavailable):
@@ -202,9 +299,27 @@ def test_redis_gives_up_rather_than_spin_forever(monkeypatch):
     assert n[0] == 0
 
 
+def test_redis_waits_a_random_moment_after_being_beaten_and_not_before(redis_backend, monkeypatch):
+    client = redis_backend.client()
+    store, waits, n = redis_backend.store(client), [], [0]
+    monkeypatch.setattr(shared_state.time, "sleep", waits.append)
+    store.update("a", add(1))
+    assert waits == []                                                       # nobody in the way: no wait
+
+    def beaten_three_times(value):
+        n[0] += 1
+        if n[0] <= 3:
+            client.set(redis_backend.prefix + "a", f'{{"m":"other","v":{{"n":{n[0] * 10}}}}}')
+        return add(1)(value)
+
+    assert store.update("a", beaten_three_times) == 31
+    assert len(waits) == 3 and all(0 <= w <= RedisStore.BACKOFF_CAP_SECONDS for w in waits) and len(set(waits)) == 3
+
+
 class LosesTheReply:
     """A client whose transaction reaches the server and is applied, but whose reply never arrives. redis-py reports
-    that as WatchError, the same as a real conflict. Scripted here; not a real network fault."""
+    that as WatchError, the same as a real conflict. Scripted here, in the client, whichever Redis is behind it; not a
+    network fault. The relay tests further down lose a real reply on a real connection."""
 
     def __init__(self, client, times):
         self._client, self.left = client, times
@@ -229,9 +344,10 @@ class LosesTheReply:
         return Pipe()
 
 
-def test_redis_does_not_apply_an_update_twice_when_only_the_reply_was_lost():
+def test_redis_does_not_apply_an_update_twice_when_only_the_reply_was_lost(redis_backend):
+    """Scripted: the loss is raised by the wrapper above."""
     clock = Clock()
-    store = RedisStore(LosesTheReply(fakeredis.FakeRedis(decode_responses=True), times=0))
+    store = redis_backend.store(LosesTheReply(redis_backend.client(), times=0))
     for lost in (1, 3):
         store._client.left = lost
         assert store.update("hits", add(1)) == store.read("hits")["n"]       # the result of the attempt that landed
@@ -252,9 +368,9 @@ def test_redis_does_not_apply_an_update_twice_when_only_the_reply_was_lost():
     assert store.update("hits", add(5)) == 5                                 # and the key can be used again
 
 
-def test_a_damaged_value_is_unavailable_never_an_unused_allowance(tmp_path):
+def test_a_damaged_value_is_unavailable_never_an_unused_allowance(redis_backend, tmp_path):
     clock = Clock()
-    raw = fakeredis.FakeRedis(decode_responses=True)
+    raw = redis_backend.client()
     sqlite_store = SqliteStore(str(tmp_path / "state.db"))
     memory = MemoryStore()
 
@@ -264,9 +380,9 @@ def test_a_damaged_value_is_unavailable_never_an_unused_allowance(tmp_path):
         elif store is sqlite_store:
             sqlite_store._connection().execute("INSERT OR REPLACE INTO state (key, value, touched) VALUES (?, ?, 0)", (key, text))
         else:
-            raw.set("eap:" + key, text)
+            raw.set(redis_backend.prefix + key, text)
 
-    for store in (memory, sqlite_store, RedisStore(raw)):
+    for store in (memory, sqlite_store, redis_backend.store(raw)):
         for text in ("not json", "[]", "0", '"text"', '{"m":1,"v":{}}' if not isinstance(store, (MemoryStore, SqliteStore)) else "null"):
             damage(store, "partner:acme", text)
             damage(store, "team:OPS_ANALYST", text)
@@ -294,10 +410,26 @@ def test_a_bad_redis_address_is_refused_without_repeating_it():
     assert "hunter2" not in str(caught.value) and caught.value.__cause__ is None and caught.value.__suppress_context__
 
 
-def test_redis_keys_expire_and_an_unreachable_server_is_unavailable():
-    client = fakeredis.FakeRedis(decode_responses=True)
-    RedisStore(client, ttl_seconds=60).update("a", add(1))
-    assert 0 < client.ttl("eap:a") <= 60
+def test_redis_keys_expire(redis_backend):
+    client = redis_backend.client()
+    store, name = redis_backend.store(client), redis_backend.prefix + "a"
+    store.update("a", add(1))
+    assert shared_state.KEY_TTL_SECONDS - 60 < client.ttl(name) <= shared_state.KEY_TTL_SECONDS
+    store.update("a", lambda value: (None, None))
+    assert 0 < client.ttl(name) <= RedisStore.EMPTIED_TTL_SECONDS            # emptied: the mark only, and not for long
+    assert client.exists(name) == 1 and store.read("a") is None
+    store.update("a", add(1))
+    assert client.ttl(name) > RedisStore.EMPTIED_TTL_SECONDS                 # written again: the long life again
+    brief = redis_backend.store(client, ttl_seconds=1)
+    brief.update("b", add(1))
+    assert 0 < client.ttl(redis_backend.prefix + "b") <= 1
+    waited = time.monotonic()
+    while client.exists(redis_backend.prefix + "b") and time.monotonic() - waited < 10:
+        time.sleep(0.1)
+    assert brief.read("b") is None and brief.keys("") == ["a"]               # the server dropped it; nothing here did
+
+
+def test_a_disconnected_emulator_is_unavailable():
     server = fakeredis.FakeServer()
     down = RedisStore(fakeredis.FakeRedis(server=server, decode_responses=True))
     server.connected = False
@@ -307,10 +439,256 @@ def test_redis_keys_expire_and_an_unreachable_server_is_unavailable():
         assert "ConnectionError" in str(caught.value) and caught.value.__cause__ is None
 
 
-def test_redis_works_with_a_client_that_returns_bytes():
-    store = RedisStore(fakeredis.FakeRedis())
+def test_redis_works_with_a_client_that_returns_bytes(redis_backend):
+    store = redis_backend.store(redis_backend.client(decode_responses=False))
     assert store.update("a", add(1)) == 1 and store.update("a", add(1)) == 2
     assert store.read("a") == {"n": 2} and store.keys("") == ["a"]
+
+
+def test_two_replicas_with_their_own_connections_share_every_limit(redis_backend):
+    """Two clients, each with its own connections, as two replicas would have. One keyspace."""
+    clock = Clock()
+    one, two = redis_backend.store(), redis_backend.store()
+    assert one._client is not two._client
+    a, b, acme = PartnerLimits(clock, one), PartnerLimits(clock, two), partner(calls_per_minute=100)
+    assert a.admit(acme, "run_sql") == (None, 1000) and b.admit(acme, "run_sql") == (None, 500)
+    assert "row allowance" in a.admit(acme, "run_sql")[0]
+    a.settle(acme, 1000, 40)
+    b.settle(acme, 500, 7)
+    assert a.usage(acme) == b.usage(acme) == {"calls_today": 2, "rows_today": 47, "calls_last_minute": 2, "rows_reserved": 0}
+    assert [r.admit(acme, "search_manuals") for r in (b, a, b)] == [(None, 0)] * 3
+    assert "daily call allowance" in a.admit(acme, "search_manuals")[0]      # five a day, counted across both
+    spent_a, spent_b = TeamBudgets({"*": 1000}, clock, one), TeamBudgets({"*": 1000}, clock, two)
+    spent_a.spend("OPS_ANALYST", {"total_tokens": 600, "estimated_cost_usd": 0.01, "model_calls": 1})
+    spent_b.check("OPS_ANALYST")
+    spent_b.spend("OPS_ANALYST", {"total_tokens": 600, "estimated_cost_usd": 0.02, "model_calls": 1})
+    for replica in (spent_a, spent_b):
+        with pytest.raises(TeamBudgetExceeded):
+            replica.check("OPS_ANALYST")
+    assert spent_a.report() == spent_b.report() and spent_a.report()[0]["tokens_today"] == 1200
+    held_a, held_b = Leases(one, 2, 900, clock), Leases(two, 2, 900, clock)
+    first, second = held_a.acquire("caller"), held_b.acquire("caller")
+    assert first and second and held_a.acquire("caller") is None and held_b.acquire("caller") is None
+    held_b.release("caller", first)                                          # the other replica releases it
+    assert held_a.held("caller") == 1 and held_a.acquire("caller")
+    clock.now += 901
+    assert held_b.held("caller") == 0 and held_b.acquire("caller")
+
+
+# -- Redis: the real client against addresses on this machine, no Redis needed -------------------------------------------
+
+class nothing_listening:
+    """A port on this machine that refuses connections for as long as the block lasts: bound, never listening."""
+
+    def __enter__(self) -> int:
+        self._socket = socket.socket()
+        self._socket.bind(("127.0.0.1", 0))
+        return self._socket.getsockname()[1]
+
+    def __exit__(self, *exc) -> None:
+        self._socket.close()
+
+
+def test_a_closed_port_is_unavailable_at_once_through_the_real_client():
+    with nothing_listening() as port:
+        down = store_from_url(f"redis://:hunter2@127.0.0.1:{port}/15")
+        for call in (lambda: down.update("a", add(1)), lambda: down.read("a"), lambda: down.keys("")):
+            started = time.monotonic()
+            with pytest.raises(StateUnavailable) as caught:
+                call()
+            assert time.monotonic() - started < RedisStore.UPDATE_SECONDS
+            assert "ConnectionError" in str(caught.value) and caught.value.__cause__ is None
+            assert "hunter2" not in str(caught.value) and str(port) not in str(caught.value)
+        assert PartnerLimits(Clock(), down).admit(partner(), "run_sql") == ("allowances cannot be checked right now", 0)
+
+
+def test_a_server_that_accepts_and_never_answers_is_unavailable_after_the_socket_timeout():
+    """Something is listening but is not Redis and says nothing. The client waits its 2 second socket timeout once."""
+    listener = socket.socket()
+    try:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(8)                               # the kernel completes the connection; nobody ever replies
+        silent = store_from_url(f"redis://127.0.0.1:{listener.getsockname()[1]}/15")
+        started = time.monotonic()
+        with pytest.raises(StateUnavailable) as caught:
+            silent.update("a", add(1))
+        assert 1.5 < time.monotonic() - started < RedisStore.UPDATE_SECONDS and "TimeoutError" in str(caught.value)
+    finally:
+        listener.close()
+
+
+# -- Redis: a real server only (skipped without TEST_REDIS_URL) ----------------------------------------------------------
+
+def _hammer_redis(url, prefix, times, together):
+    s = RedisStore(store_from_url(url)._client, prefix=prefix)
+    s.read("hits")                                     # connected before the start, so the writes overlap
+    together.wait(60)
+    for _ in range(times):
+        s.update("hits", add(1))
+
+
+def _admit_through_redis_from_another_process(url, prefix, results, together):
+    limits = PartnerLimits(store=RedisStore(store_from_url(url)._client, prefix=prefix))
+    acme = partner(calls_per_minute=10**6, calls_per_day=600)
+    limits.usage(acme)
+    together.wait(60)
+    results.put(sum(1 for _ in range(400) if limits.admit(acme, "search_manuals")[0] is None))
+
+
+def test_separate_processes_sharing_a_redis_server_lose_no_update(redis_server):
+    """Also the test that showed writers being starved: before RedisStore waited a random moment after a beaten
+    attempt, one of the four processes was now and then refused here (2 of 12 runs on a 2-core machine)."""
+    ctx = multiprocessing.get_context("spawn")
+    together = ctx.Barrier(4)
+    workers = [ctx.Process(target=_hammer_redis, args=(redis_server.url, redis_server.prefix, 500, together)) for _ in range(4)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join(120)
+    assert [w.exitcode for w in workers] == [0, 0, 0, 0]                     # 1 means an update was refused as too contended
+    assert redis_server.store().read("hits") == {"n": 2000}
+
+
+def test_separate_processes_share_one_partner_allowance_through_a_redis_server(redis_server):
+    """Three processes each try 400 calls against a daily allowance of 600. In memory each would allow 400.
+    Checked by taking the WATCH out of RedisStore.update: this test and the one above then fail."""
+    ctx = multiprocessing.get_context("spawn")
+    results, together = ctx.Queue(), ctx.Barrier(3)
+    workers = [ctx.Process(target=_admit_through_redis_from_another_process, args=(redis_server.url, redis_server.prefix, results, together))
+               for _ in range(3)]
+    for w in workers:
+        w.start()
+    admitted = [results.get(timeout=120) for _ in workers]
+    for w in workers:
+        w.join(120)
+    assert sum(admitted) == 600 and max(admitted) < 600
+
+
+class Relay:
+    """Sits between the client and the Redis server on localhost and passes bytes both ways, until told to break one
+    transaction. A real connection and a real server; the fault is made here on purpose, not met in the wild.
+
+      request   the transaction never reaches the server; the connection closes.
+      reply     the server applies the transaction; its reply is thrown away and the connection closes.
+      silence   the server applies the transaction; its reply is thrown away and the connection stays open.
+      slow      nothing is lost; every reply is held back for `delay` seconds."""
+
+    def __init__(self, url: str) -> None:
+        parts = urlsplit(url)
+        if parts.scheme != "redis":
+            pytest.skip("the relay speaks plain TCP only, and TEST_REDIS_URL is not a redis:// address")
+        self._target, self.fault, self.left, self.delay = (parts.hostname, parts.port or 6379), None, 0, 0.0
+        self._listener = socket.socket()
+        self._listener.bind(("127.0.0.1", 0))
+        self._listener.listen(16)
+        login = parts.netloc.rpartition("@")[0]
+        self.url = parts._replace(netloc=(login + "@" if login else "") + f"127.0.0.1:{self._listener.getsockname()[1]}").geturl()
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def close(self) -> None:
+        self._listener.close()
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                client, _ = self._listener.accept()
+                server = socket.create_connection(self._target)
+            except OSError:
+                return
+            broken: list[str] = []
+            threading.Thread(target=self._to_server, args=(client, server, broken), daemon=True).start()
+            threading.Thread(target=self._to_client, args=(client, server, broken), daemon=True).start()
+
+    def _to_server(self, client, server, broken) -> None:
+        try:
+            while data := client.recv(65536):
+                if self.left > 0 and self.fault in ("request", "reply", "silence") and b"EXEC" in data:
+                    self.left -= 1
+                    broken.append(self.fault)
+                    if self.fault == "request":
+                        self._hang_up(client)
+                        break
+                server.sendall(data)
+        except OSError:
+            pass
+        finally:
+            server.close()
+
+    def _to_client(self, client, server, broken) -> None:
+        try:
+            while data := server.recv(65536):
+                if "reply" in broken:
+                    break
+                if "silence" in broken:
+                    continue
+                if self.fault == "slow":
+                    time.sleep(self.delay)
+                client.sendall(data)
+        except OSError:
+            pass
+        finally:
+            if "silence" not in broken:
+                self._hang_up(client)
+
+    @staticmethod
+    def _hang_up(client) -> None:
+        try:
+            client.shutdown(socket.SHUT_RDWR)            # the other thread may be reading it; close alone would not end that
+        except OSError:
+            pass
+        client.close()
+
+
+@pytest.fixture
+def relay(redis_server):
+    relay = Relay(redis_server.url)
+    yield relay
+    relay.close()
+
+
+@pytest.mark.parametrize("fault", ["request", "reply", "silence"])
+def test_a_transaction_broken_on_the_wire_is_applied_exactly_once(redis_server, relay, fault):
+    """The update's request or its reply is lost on a real connection to the server. Either way the caller gets the
+    result of one application, and the server holds one application: the mark tells "it landed" from "it did not"."""
+    store, direct, calls = redis_server.store(redis_server.client(url=relay.url)), redis_server.store(), []
+
+    def counted(value):
+        calls.append(value)
+        return add(1)(value)
+
+    assert store.update("hits", counted) == 1
+    relay.fault, relay.left = fault, 1
+    started = time.monotonic()
+    assert store.update("hits", counted) == 2
+    assert relay.left == 0 and direct.read("hits") == {"n": 2}
+    assert calls == ([None, {"n": 1}, {"n": 1}] if fault == "request" else [None, {"n": 1}])   # redone only if it never landed
+    assert time.monotonic() - started < RedisStore.UPDATE_SECONDS            # "silence" costs one socket timeout
+    relay.fault, relay.left = fault, 1
+    assert store.update("hits", lambda value: (None, "gone")) == "gone" and direct.read("hits") is None
+    assert store.update("hits", counted) == 1 and direct.keys("") == ["hits"]
+
+
+def test_a_partner_is_charged_once_when_the_reply_to_a_real_server_is_lost(redis_server, relay):
+    clock, acme = Clock(), partner()
+    limits = PartnerLimits(clock, redis_server.store(redis_server.client(url=relay.url)))
+    relay.fault, relay.left = "reply", 1
+    assert limits.admit(acme, "run_sql") == (None, 1000)
+    relay.fault, relay.left = "reply", 1
+    limits.settle(acme, 1000, 10)
+    assert relay.left == 0
+    assert PartnerLimits(clock, redis_server.store()).usage(acme) == {"calls_today": 1, "rows_today": 10, "calls_last_minute": 1, "rows_reserved": 0}
+
+
+def test_an_attempt_under_way_is_finished_not_cut_off_at_the_deadline(redis_server, relay, monkeypatch):
+    """The deadline is looked at between attempts. A slow server can therefore hold one update for longer than
+    UPDATE_SECONDS: at most the socket timeouts of the attempt that was already running."""
+    store = redis_server.store(redis_server.client(url=relay.url))
+    assert store.update("hits", add(1)) == 1                                 # connected, before anything is slowed
+    monkeypatch.setattr(RedisStore, "UPDATE_SECONDS", 0.2)
+    relay.fault, relay.delay = "slow", 0.15
+    started = time.monotonic()
+    assert store.update("hits", add(1)) == 2                                 # three replies, each held back
+    assert time.monotonic() - started > RedisStore.UPDATE_SECONDS
 
 
 # -- choosing a backend ------------------------------------------------------------------------------------------------

@@ -16,7 +16,8 @@ Backends, chosen by STATE_STORE:
   sqlite:///<path>       a file. Real transactions, so processes that share the file agree. Tested here with
                          several real processes. Good for replicas on one host or one shared volume, not across hosts.
   redis://<host>...      optimistic transactions (WATCH / MULTI / EXEC). For replicas across hosts. Tested against an
-                         emulator (fakeredis), NOT against a Redis server.
+                         emulator (fakeredis) and, in CI, against one Redis 7 server in a container on the test
+                         machine. NOT tested: a cluster, failover, eviction, a network partition, a managed service.
 
 If the store cannot be reached, or holds something that is not a value it wrote, `update` raises
 StateUnavailable. Every caller treats that as a refusal: a limit that cannot be checked is not a limit that was
@@ -33,6 +34,7 @@ token vault, A2A tasks, and MCP sessions. A service is not safe to scale out on 
 
 import json
 import os
+import random
 import sqlite3
 import threading
 import time
@@ -191,14 +193,27 @@ class RedisStore:
     itself. For the same reason a value is never deleted outright: an emptied key holds the mark and no value,
     and expires shortly after.
 
-    One update gives up after UPDATE_SECONDS in all, whatever the cause.
+    An attempt that was beaten waits a random moment before the next one, up to BACKOFF_CAP_SECONDS. Without the
+    wait, writers that share one key could keep beating the same one: against a real server, with four processes
+    writing one key, an update used up all MAX_ATTEMPTS and was refused in 2 of 12 runs, though updates were taking
+    milliseconds and the deadline is seconds. With the wait: 0 of 6 runs, and at most 14 attempts for any update.
+    That is a count from one 2-core machine, not a rate.
 
-    Tested against fakeredis, plus a scripted lost reply. Not tested: a real server, a cluster, failover. Counters
+    No attempt starts after UPDATE_SECONDS. An attempt already under way is finished, not cut off, so against a
+    slow server one update can take longer: at worst the socket timeouts of that last attempt (2 seconds to
+    connect and for each of its three round trips, with the client `from_url` builds).
+
+    Tested (tests/test_shared_state.py) against fakeredis with a scripted lost reply, and, when TEST_REDIS_URL is
+    set, as it is in CI, against one real Redis 7 server on the same machine as the tests: threads, several
+    processes, two clients sharing the limits, key expiry, a closed port, and a transaction whose request or reply
+    is dropped on purpose by a relay on localhost. Not tested: a cluster, a failover, eviction, a network
+    partition, a server on another host, a managed service such as ElastiCache, TLS, a password. Counters
     here are only as durable as the server: with eviction allowed, no persistence, or a failover to a replica
     that is behind, a key can vanish, and a vanished counter reads as an unused allowance. Run it with
     `maxmemory-policy noeviction` and persistence."""
 
     UPDATE_SECONDS = 5.0
+    BACKOFF_CAP_SECONDS = 0.02
     EMPTIED_TTL_SECONDS = 120
 
     def __init__(self, client: Any, prefix: str = "eap:", ttl_seconds: int = KEY_TTL_SECONDS) -> None:
@@ -232,7 +247,9 @@ class RedisStore:
 
         name, mark, deadline = self._prefix + key, secrets.token_hex(8), time.monotonic() + self.UPDATE_SECONDS
         sent, result = False, None
-        for _ in range(MAX_ATTEMPTS):
+        for attempt in range(MAX_ATTEMPTS):
+            if attempt:                                      # beaten: wait a random moment, longer each time, so that
+                time.sleep(random.uniform(0, min(self.BACKOFF_CAP_SECONDS, 0.0005 * 2 ** attempt)))   # writers stop colliding
             if time.monotonic() >= deadline:
                 break
             try:

@@ -17,8 +17,20 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U postgres" --health-interval 5s
           --health-timeout 5s --health-retries 10
+      # One Redis server for tests/test_shared_state.py. A single node with default settings: no cluster, no
+      # failover, no eviction policy, no password. The job waits for the health check before its steps run.
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s
+          --health-timeout 5s --health-retries 10
     env:
       TEST_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/postgres
+      # The tests keep to database 15 and to keys under a prefix of their own. REQUIRE_REAL_REDIS makes a missing
+      # or unreachable server a failure; without it those tests would skip and the run would still be green.
+      TEST_REDIS_URL: redis://localhost:6379/15
+      REQUIRE_REAL_REDIS: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
