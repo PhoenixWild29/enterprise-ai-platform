@@ -42,7 +42,7 @@ from auth import (
     authenticate_user,
     loggable,
 )
-from gates import MCP_TOOL_REGISTRY
+from gates import MAX_QUESTION_CHARS, MCP_TOOL_REGISTRY
 from graph import build_graph
 from bedrock_models import METER, request_budget
 from cost_controls import FALLBACKS, TeamBudgetExceeded, TeamBudgets, TeamBudgetUnavailable
@@ -107,7 +107,7 @@ class _Request(BaseModel):
 
 
 class QueryRequest(_Request):
-    query: str = Field(min_length=1, max_length=4_000)
+    query: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
 
 
 # Identifiers only: these are logged and exported in traces. The same rule as agentcore_app.JobRun.
@@ -120,7 +120,7 @@ class JobQueryRequest(_Request):
     client_secret: str = Field(min_length=1, max_length=512)
     airflow_dag_id: str = Field(pattern=_IDENTIFIER)
     airflow_dag_run_id: str = Field(pattern=_IDENTIFIER)
-    query: str = Field(min_length=1, max_length=4_000)
+    query: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
 
 
 class ReviewRequest(_Request):

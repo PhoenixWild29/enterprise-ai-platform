@@ -46,6 +46,30 @@ MAX_SENSOR_LIMIT = 10_000
 CITATION_SNIPPET_CHARS = 40
 
 GATE_THIN_SET = "thin_set_refusal"
+GATE_QUESTION_INPUT = "question_input"
+
+# The longest question any entry point takes, and the characters none of them takes. One constant and one function,
+# so a new entry point that calls the workflow or the agent directly is held to them too: both runtimes check this
+# before any model, gate or parser sees the text. Tab, line feed and carriage return are ordinary text.
+MAX_QUESTION_CHARS = 4_000
+_CONTROL_CHARACTER = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+
+
+def has_control_character(text: str) -> bool:
+    """A NUL or another C0 or C1 control character, or DEL. Not tab, line feed or carriage return."""
+    return _CONTROL_CHARACTER.search(text) is not None
+
+
+def question_input_problem(question: Any) -> str | None:
+    """Why this text may not be taken as a question, or None. Says nothing about the text itself."""
+    if not isinstance(question, str):
+        return "The question is not text."
+    if len(question) > MAX_QUESTION_CHARS:
+        return f"The question is longer than {MAX_QUESTION_CHARS} characters."
+    if has_control_character(question):
+        return "The question contains a control character."
+    return None
+
 GATE_SQL_AST = "sql_ast_parser"
 GATE_PAYLOAD = "payload_safety"
 GATE_CITATION = "verbatim_citation"

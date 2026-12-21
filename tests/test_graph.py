@@ -7,6 +7,7 @@ from graph import *
 from schemas import *
 from gates import DEFAULT_CATALOG as CAT
 import base64, json
+import pytest
 from gates import sql_ast_gate
 
 
@@ -84,3 +85,53 @@ def test_auth_and_graph():
         o = g.invoke(Command(resume={"approved": approved, "reviewer": reviewer}), config={"configurable": {"thread_id": tid}})
         print("  resumed ->", o["gate_status"], "|", str(o["final_response"])[:90]); assert o["gate_status"] == want
     print("\nALL OK")
+
+
+NOT_A_QUESTION = [("x" * 4001, "longer than 4000 characters"), ("readings\x00 at pad 001", "control character"), ("readings \x1b[31m at pad 001", "control character"),
+                    ("readings\x7f at pad 001", "control character"), ("readings\x85 at pad 001", "control character")]
+
+
+def _never(what):
+    def called(*args, **kwargs):
+        raise AssertionError(f"the {what} was given a question that must be refused on entry")
+    return called
+
+
+@pytest.mark.parametrize("question, why", NOT_A_QUESTION)
+def test_an_oversized_question_or_one_with_a_control_character_is_refused_before_anything_reads_it(question, why):
+    """Held in the workflow's first node, below every door, so an entry point that calls the workflow directly is
+    held too. No router, model, retriever, gate or warehouse is reached, and the reason does not repeat the text."""
+    deps = AgentDeps(router=_never("router"), sql_generator=_never("SQL model"), retriever=_never("retriever"), executor=_never("warehouse"),
+                     synthesizer=_never("synthesizer"))
+    ctx = authenticate_user(IDP.issue_user_token("dana.ops@contoso.com", "oid-1", ["Lakehouse.Operator"]))
+    for run in (lambda: run_query(question, ctx, build_graph(deps)),
+                lambda: build_graph(deps).invoke(new_state(question) | {"auth_context": ctx.model_dump(mode="json")}, config={"configurable": {"thread_id": "t"}})):
+        out = run()
+        assert out["gate_status"] is GateStatus.REFUSED and out["refusal_reason"].startswith("[question_input] ") and why in out["refusal_reason"]
+        assert [e.node for e in out["audit_telemetry"]] == ["auth_gate", "question_input", "refusal"] and not out["execution_results"]
+        assert "pad 001" not in out["final_response"] and "xxxx" not in out["final_response"]
+
+
+def test_a_question_at_the_limit_or_with_ordinary_line_breaks_is_read_and_sign_in_is_still_checked_first():
+    routed = []
+    deps = AgentDeps(router=lambda query: routed.append(query) or Route.REFUSE)
+    ctx = authenticate_user(IDP.issue_user_token("dana.ops@contoso.com", "oid-1", ["Lakehouse.Operator"]))
+    for fair in ("x" * 4000, "readings\tat pad 001\r\nfor the last day\n", "caf\u00e9 \u65e5\u672c pad 001"):
+        assert "question_input" not in str(run_query(fair, ctx, build_graph(deps))["refusal_reason"])
+    assert len(routed) == 3
+    unsigned = run_query("readings\x00", None, build_graph(deps))
+    assert unsigned["refusal_reason"].startswith("[auth_gate]") and len(routed) == 3
+
+
+def test_every_entry_point_shares_the_one_question_limit():
+    import a2a_agent
+    import agentcore_app
+    import gates
+    import main
+    import platform_tools
+
+    limit = gates.MAX_QUESTION_CHARS
+    assert limit == 4000 == a2a_agent.MAX_QUESTION == platform_tools.MAX_TEXT_CHARS
+    for model, field in ((main.QueryRequest, "query"), (main.JobQueryRequest, "query"), (agentcore_app.Invocation, "prompt")):
+        assert [m.max_length for m in model.model_fields[field].metadata if hasattr(m, "max_length")] == [limit]
+    assert gates.question_input_problem(None) and gates.question_input_problem("pad 001") is None

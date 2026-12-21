@@ -59,6 +59,7 @@ from auth import ACTIVE_IDP, AuthContext, AuthError, IdentityProvider, authentic
 from bedrock_models import request_budget
 from shared_state import Leases, StateStore, StateUnavailable, configured_store
 from cost_controls import TeamBudgetExceeded, TeamBudgets, TeamBudgetUnavailable
+from gates import MAX_QUESTION_CHARS
 from graph import AgentDeps, build_graph, run_query
 from schemas import GateStatus
 from telemetry import default_provider, export_run
@@ -68,7 +69,7 @@ logger = logging.getLogger(__name__)
 SKILL_ID = "answer_governed_question"
 RPC_PATH = "/a2a"
 CARD_PATH = "/.well-known/agent-card.json"
-MAX_QUESTION = 4000                 # the API's own limit (main.QueryRequest)
+MAX_QUESTION = MAX_QUESTION_CHARS   # the one limit every entry point shares (gates.question_input_problem)
 MAX_BODY_BYTES = 64 * 1024
 MAX_WORKFLOWS = 8                   # questions running at once, in their own threads, apart from sign-in checks
 MAX_IN_FLIGHT_PER_CALLER = 2

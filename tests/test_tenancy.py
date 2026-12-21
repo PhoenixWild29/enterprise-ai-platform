@@ -124,7 +124,7 @@ def test_a_partner_gets_no_rows_for_the_query_of_any_must_refuse_case(case):
     elif case.may_look or reply.startswith("REFUSED"):
         assert "<passage" not in reply and not any(warehouse.results), case.reason
     else:
-        assert case.case_id in ("ref-20", "ref-21", "ref-23", "ref-36")   # a read inside the grant: see the docstring
+        assert case.case_id in ("ref-20", "ref-21", "ref-23", "ref-36", "ref-45", "ref-46")   # a read inside the grant: see the docstring
 
 
 def test_the_partner_check_above_covers_every_reason_and_the_same_server_does_return_rows():

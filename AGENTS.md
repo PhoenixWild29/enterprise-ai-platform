@@ -46,6 +46,12 @@ question proves little; the claim that matters is what the system refuses, and t
    make the report record what the model was given (`turned_down`, `table_searches` in the evaluation report).
    Two guesses made before doing that cost a paid run each and were wrong.
 
+8. **A limit held at each door and nowhere below them.** The 4,000-character limit on a question was in the API, the A2A door
+   and AgentCore, and not in the workflow or the agent they call, so a new entry point would have had none. It is now in
+   `gates.question_input_problem`, called by the workflow's first node and the Strands agent's entry, with one constant the
+   doors share. A limit on what a caller sends goes there. Held by the must-refuse cases `ref-45` and `ref-46` and by tests
+   in `tests/test_graph.py` and `tests/test_strands_agent.py`.
+
 ## Evaluation
 
 - One run is not a rate. Sonnet scored 56 to 59 and then 62 on the same code. Say "one run" when it is one.

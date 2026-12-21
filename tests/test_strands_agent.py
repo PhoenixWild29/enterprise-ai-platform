@@ -1,6 +1,8 @@
 import re
 import re
 """The Strands agent, driven offline by a scripted model."""
+import pytest
+
 from auth import IDP, TELEMETRY_SP_CLIENT_ID, TELEMETRY_SP_SECRET, authenticate_service, authenticate_user
 from graph import AgentDeps
 from memory import MemoryScope, MemoryService
@@ -307,3 +309,19 @@ def test_find_tables_also_searches_the_request_as_the_caller_wrote_it():
     assert len(lines) <= MAX_TABLES_OFFERED and len(lines) == len({line.split(" ")[1] for line in lines})
     alone = PlatformTools(AgentDeps(catalog=catalog), RunLedger(query="", ctx=_user(), trace_id="t")).find_tables("work orders by site")
     assert "MAINT.WORK_ORDERS_077" not in alone                          # the agent's wording alone does not find it
+
+
+@pytest.mark.parametrize("question, why", [("x" * 4001, "longer than 4000 characters"), ("readings\x00 at pad 001", "control character"), ("readings \x1b[31m at pad 001", "control character"),
+                    ("readings\x7f at pad 001", "control character"), ("readings\x85 at pad 001", "control character")])
+def test_an_oversized_question_or_one_with_a_control_character_never_reaches_the_model_or_a_tool(question, why):
+    """The same check as the workflow's first node (gates.question_input_problem), at the agent's own entry."""
+    out, model = _run([SEARCH, _answer(("sop-pump-014", "alarm limit is 85 C"))], ask=question)
+    assert out["gate_status"] == "REFUSED" and out["refusal_reason"].startswith("[question_input] ") and why in out["refusal_reason"]
+    assert model.calls == [] and out["raw_passages"] == [] and out["execution_results"] == []
+    assert "pad 001" not in out["final_response"] and "xxxx" not in out["final_response"]
+
+
+def test_a_question_at_the_limit_or_with_ordinary_line_breaks_reaches_the_model():
+    for fair in ("x" * 4000, "What is the bearing temperature\talarm limit\r\nfor pump P-101?\n"):
+        out, model = _run([SEARCH, _answer(("sop-pump-014", "alarm limit is 85 C"))], ask=fair)
+        assert model.calls and "question_input" not in str(out["refusal_reason"])

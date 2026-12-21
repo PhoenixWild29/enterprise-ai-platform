@@ -32,7 +32,7 @@ from strands.tools.executors import SequentialToolExecutor
 
 from auth import AuthContext, AuthError, AuthPath, load_auth_context, log_failure
 from bedrock_models import DEFAULT_MAX_TOKENS_PER_REQUEST, METER
-from gates import verbatim_citation_gate
+from gates import GATE_QUESTION_INPUT, question_input_problem, verbatim_citation_gate
 from graph import AgentDeps
 from llm_agents import as_data, build_extractive_answer
 from memory import MemoryRefused, MemoryService, render_for_prompt
@@ -211,6 +211,10 @@ def run_strands_query(
     if not query.strip():
         return _outcome(None, query, GateStatus.REFUSED, "I cannot answer this request. The question is empty.",
                         refusal_reason="[strands_agent] Query is empty.")
+    problem = question_input_problem(query)   # the same check as the workflow's first node, before the model or any tool is built
+    if problem:
+        return _outcome(None, query, GateStatus.REFUSED, f"I cannot answer this request. [{GATE_QUESTION_INPUT}] {problem}",
+                        refusal_reason=f"[{GATE_QUESTION_INPUT}] {problem}")
 
     ledger = RunLedger(query=query, ctx=ctx, trace_id=secrets.token_hex(16))
     ledger.audit.append(ctx.to_audit_event("auth_gate"))

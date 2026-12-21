@@ -736,3 +736,21 @@ def test_one_common_word_in_a_callers_few_documents_is_not_evidence():
     hits = dict((p.passage_id, c) for c, p in sparse.search("K-204 status", 4, allowed))
     assert hits.get("p-FINANCE-2", 0) > 0
     del dense, HybridRetriever
+
+
+def test_tools_refuse_a_control_character_in_any_text_argument_before_doing_any_work(monkeypatch):
+    """The agent's tools and the MCP server's tools are these three. Tab and line breaks are ordinary text."""
+    import platform_tools
+
+    ctx = _operator()
+    for name in ("note_hidden_tables", "select_schema_context", "sql_ast_gate"):
+        monkeypatch.setattr(platform_tools, name, lambda *a, **k: (_ for _ in ()).throw(AssertionError("read text that must be refused")))
+    tools = PlatformTools(AgentDeps(question_scope="off", retriever=lambda *a, **k: (_ for _ in ()).throw(AssertionError("searched"))), RunLedger(query="q", ctx=ctx, trace_id="t"))
+    for bad in ("\x00", "\x1b[31m", "\x7f", "\x85", "\x0b"):
+        assert tools.find_tables(f"pump{bad} telemetry") == "REFUSED: the question contains a control character."
+        assert tools.search_manuals(f"alarm{bad} limit") == "REFUSED: the search text contains a control character."
+        assert tools.run_sql(f"SELECT 1{bad}") == "REFUSED: the query contains a control character."
+    monkeypatch.undo()
+    fair = PlatformTools(AgentDeps(question_scope="off"), RunLedger(query="q", ctx=ctx, trace_id="t"))
+    assert not fair.find_tables("pump\ttelemetry\r\n").startswith("REFUSED")
+    assert "<passage" in fair.run_sql("SELECT t.sensor_id\n\tFROM SCADA.TELEMETRY_001 AS t\r\nWHERE t.reading_ts >= DATEADD(day, -7, CURRENT_TIMESTAMP()) LIMIT 5")

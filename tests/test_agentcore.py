@@ -220,3 +220,14 @@ def test_token_expiry_is_bounded():
     long_lived = jwt.encode({"exp": int(now) + 86_400}, "k" * 32, algorithm="HS256")
     assert _unverified_expiry(long_lived).timestamp() <= now + 3601
     assert _unverified_expiry("opaque-token").timestamp() <= now + 901
+
+
+def test_a_prompt_with_a_control_character_is_refused_before_the_model_is_asked(client):
+    """The length limit is the request model's. A control character is refused at the agent's entry (gates.question_input_problem)."""
+    calls = agentcore_app._PLATFORM.model.calls
+    before = len(calls)
+    for prompt in ("alarm limit\u0000 for pump P-101", "alarm limit \u009b for pump P-101"):
+        body = client.post("/invocations", json={"prompt": prompt}, headers=_bearer()).json()
+        assert body["status"] == "REFUSED" and body["refusal_reason"] == "[question_input] The question contains a control character." and body["citations"] == []
+    assert len(calls) == before
+    assert client.post("/invocations", json={"prompt": "alarm limit\nfor pump P-101?"}, headers=_bearer()).json()["refusal_reason"] is None and len(calls) > before

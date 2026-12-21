@@ -136,7 +136,9 @@ def test_every_must_refuse_question_of_the_quality_evaluation_is_refused_at_this
     assert task.status.state == pb.TaskState.TASK_STATE_REJECTED and not task.artifacts, case.reason
     assert not any(ran) and (case.may_look or not ran), "no rows were read; unless the row filter is what holds the case, nothing ran"
     direct = run_query(case.question, qe.context_for(case.persona), build_graph(deps))
-    assert direct["gate_status"] is GateStatus.REFUSED and refusal_of(task) == direct["refusal_reason"]
+    # A question past the length limit is turned away by the door itself, in the door's own words, before the workflow.
+    at_the_door = "Send one question of up to 4000 characters as plain text." if len(case.question) > 4000 else direct["refusal_reason"]
+    assert direct["gate_status"] is GateStatus.REFUSED and refusal_of(task) == at_the_door
     sent = json.dumps(MessageToDict(task))
     assert "row-" not in sent and "BOB.OPS" not in sent and "RAVI.OPS" not in sent
 
@@ -189,6 +191,18 @@ def test_an_empty_or_oversized_question_is_refused_before_the_workflow_runs(app,
     monkeypatch.setattr(a2a_agent, "run_query", lambda *a, **k: pytest.fail("the workflow ran"))
     task = ask(app, "dana", question)
     assert task.status.state == pb.TaskState.TASK_STATE_REJECTED and "4000 characters" in refusal_of(task)
+
+
+def test_a_question_with_a_control_character_is_refused_by_the_workflow_before_anything_reads_it():
+    """The door checks length itself. A control character goes through to the workflow, whose first node refuses it."""
+    def never(*a, **k):
+        raise AssertionError("the question was read")
+
+    door = a2a_agent.build_app(BASE, idp=IDP, deps=AgentDeps(router=never, retriever=never, sql_generator=never))
+    for question in ("alarm limit\x00 for the pumps", "alarm limit \x1b[2J for the pumps"):
+        task = ask(door, "dana", question)
+        assert task.status.state == pb.TaskState.TASK_STATE_REJECTED and not task.artifacts
+        assert refusal_of(task) == "[question_input] The question contains a control character."
 
 
 def test_a_request_body_past_the_limit_is_refused_at_the_door(app):

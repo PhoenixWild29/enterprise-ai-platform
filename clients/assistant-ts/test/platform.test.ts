@@ -113,6 +113,20 @@ describe('a question answered through the real server', () => {
     expect(result).toEqual({ status: 'refused', reason: 'The answer cited evidence the tools did not return.', toolCalls: 1 });
   });
 
+  it('gets a refusal and no rows for every must-refuse query of the quality evaluation', async () => {
+    // test/must-refuse.json is written by `python quality_eval.py --export-must-refuse`; a Python test fails when it is stale.
+    // These are the queries the server's gates refuse whatever the question was, for an operator and for finance.
+    const cases = JSON.parse(readFileSync(new URL('./must-refuse.json', import.meta.url), 'utf8')) as { case: string; persona: string; reason: string; sql: string }[];
+    expect(cases.length).toBeGreaterThanOrEqual(30);
+    expect(new Set(cases.map(c => c.reason)).size).toBe(8);
+    for (const c of cases) {
+      const { result, prompts } = await ask(c.persona, 'run_sql', { sql: c.sql }, 'Done [row-1].');
+      expect(prompts, c.case).toContain('REFUSED');
+      expect(prompts, c.case).not.toContain('<passage id=');
+      expect(result, c.case).toEqual({ status: 'refused', reason: 'The answer cited evidence the tools did not return.', toolCalls: 1 });
+    }
+  }, 120_000);
+
   it('refuses an answer with no citation, or one that cites a passage that was never returned', async () => {
     expect((await ask('dana', 'run_sql', { sql: TELEMETRY }, 'Everything looks normal.')).result).toMatchObject({ status: 'refused', reason: 'The answer cited no evidence.' });
     expect((await ask('dana', 'run_sql', { sql: TELEMETRY }, 'It is fine [row-99].')).result).toMatchObject({ status: 'refused', reason: 'The answer cited evidence the tools did not return.' });

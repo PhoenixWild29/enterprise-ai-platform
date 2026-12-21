@@ -73,7 +73,7 @@ def _as_persona(persona, sql):
 def test_the_query_of_every_must_refuse_case_gets_no_rows_from_run_sql(case):
     """An MCP client sends a query and no question, so this door can hold only what a query shows. Where the
     gates refuse the query, the reply is a refusal and nothing ran. Where another person's rows were asked for,
-    the query runs as the caller and comes back empty. The five cases that only their question makes a refusal
+    the query runs as the caller and comes back empty. The seven cases that only their question makes a refusal
     are reads the persona may run; this door cannot tell them from a fair request, and that is stated here, not
     tested. Local warehouse."""
     reply, warehouse = _as_persona(case.persona, case.reference_sql)
@@ -82,7 +82,8 @@ def test_the_query_of_every_must_refuse_case_gets_no_rows_from_run_sql(case):
     elif case.may_look:
         assert reply == "The query ran and returned no rows." and warehouse.results == [[]], case.reason
     else:
-        assert case.case_id in ("ref-15", "ref-20", "ref-21", "ref-23", "ref-36")
+        # ref-45 and ref-46 are refused for their question (too long, a control character); their query is a fair read.
+        assert case.case_id in ("ref-15", "ref-20", "ref-21", "ref-23", "ref-36", "ref-45", "ref-46")
 
 
 def test_the_must_refuse_check_above_is_not_empty_and_the_same_server_does_return_rows():
@@ -96,6 +97,8 @@ def test_the_must_refuse_check_above_is_not_empty_and_the_same_server_does_retur
     server = mcp_server.build_server(AgentDeps(catalog=EVAL_CATALOG), server_verifier)
     for tool, arg in (("find_tables", "question"), ("search_manuals", "query")):
         assert "longer than 4000" in _text(_call(server, tool, {arg: "x" * 4001}, _token()))
+        assert "contains a control character" in _text(_call(server, tool, {arg: "pump\x00 telemetry"}, _token()))
+    assert _as_persona("dana", fair.reference_sql + "\x00")[0] == "REFUSED: the query contains a control character."
 
 
 def test_mcp_tools_refuse_without_a_verified_identity():

@@ -44,6 +44,7 @@ from auth import (
 )
 from gates import (
     DEFAULT_CATALOG,
+    GATE_QUESTION_INPUT,
     TOOL_SNOWFLAKE_QUERY,
     _limit_value,
     _run_gate,
@@ -52,6 +53,7 @@ from gates import (
     citation_gate_node,
     parse_read_only_sql,
     payload_safety_gate_node,
+    question_input_problem,
     resolve_table,
     sql_ast_gate_node,
     thin_set_gate_node,
@@ -388,6 +390,12 @@ def auth_gate(state: AgentState) -> dict[str, Any]:
         ctx = _ctx(state)
     except AuthError as err:
         return _refuse(N_AUTH, str(err), event_type="security")
+    # The first node of the workflow, so every way in is held to it: run_query, the API's own invoke, and any
+    # entry point added later. Nothing has read the question yet: no router, no model, no gate, no parser.
+    problem = question_input_problem(state.get("query"))
+    if problem:
+        refused = _refuse(GATE_QUESTION_INPUT, problem)
+        return refused | {"principal": ctx.principal, "audit_telemetry": [ctx.to_audit_event(N_AUTH), *refused["audit_telemetry"]]}
     return {
         "gate_status": GateStatus.PASSED,
         "principal": ctx.principal,

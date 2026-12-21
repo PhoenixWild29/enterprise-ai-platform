@@ -112,3 +112,16 @@ def test_human_review_flow(monkeypatch):
     # four-eyes: an admin cannot approve their own request
     tid3 = client.post("/v1/query", json=ask, headers=ADMIN).json()["thread_id"]
     assert client.post(f"/v1/review/{tid3}", json={"approved": True}, headers=ADMIN).status_code == 403
+
+
+def test_a_question_with_a_control_character_is_refused_by_the_workflow_and_an_oversized_one_at_the_door(monkeypatch):
+    """The length limit is the request model's, as before (HTTP 422). A control character gets past the request model and
+    is refused by the workflow's first node, as a refusal like any other (HTTP 200), for a person and for a job."""
+    assert client.post("/v1/query", json={"query": "x" * 4001}, headers=OPERATOR).status_code == 422
+    assert client.post("/v1/jobs/query", json=JOB | {"query": "x" * 4001}).status_code == 422
+    for path, payload, headers in (("/v1/query", {"query": "latest telemetry\u0000 readings"}, OPERATOR),
+                                   ("/v1/jobs/query", JOB | {"query": "sql latest telemetry\u001b readings"}, {})):
+        r = client.post(path, json=payload, headers=headers)
+        body = r.json()
+        assert r.status_code == 200 and body["status"] == "REFUSED" and body["citations"] == []
+        assert body["refusal_reason"] == "[question_input] The question contains a control character."

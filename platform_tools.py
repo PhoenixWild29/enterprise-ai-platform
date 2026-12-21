@@ -18,11 +18,13 @@ from anomaly import CUT_MARK, baseline_scan, robust_z_anomalies
 from auth import AuthContext, apply_row_level_security, authorize_sql, log_failure, note_hidden_tables
 from gates import (
     GATE_PAYLOAD,
+    MAX_QUESTION_CHARS,
     GATE_SQL_AST,
     GATE_THIN_SET,
     TOOL_SNOWFLAKE_QUERY,
     SQLSecurityError,
     check_result_columns,
+    has_control_character,
     payload_safety_gate,
     sql_ast_gate,
     thin_set_refusal_gate,
@@ -77,7 +79,7 @@ REFUSED = "REFUSED"
 
 # The same limits as the HTTP API and the payload gate, applied before any tool does work with the text.
 MAX_SQL_CHARS = 20_000
-MAX_TEXT_CHARS = 4_000
+MAX_TEXT_CHARS = MAX_QUESTION_CHARS   # one limit for a question, wherever it is asked (gates.question_input_problem)
 MAX_TABLES_OFFERED = 24  # per find_tables call; two searches of about ten tables each fit whole
 MAX_THIN_SEARCHES = 2   # manual searches in a row that may come back with too little before the tool stops searching
 TABLES_HINT = "The manuals hold procedures and limits. A count, list, total or reading comes from tables: use find_tables, then run_sql."
@@ -148,6 +150,8 @@ class PlatformTools:
         ledger = self._ledger
         if len(question) > MAX_TEXT_CHARS:
             return f"{REFUSED}: the question is longer than {MAX_TEXT_CHARS} characters."
+        if has_control_character(question):
+            return f"{REFUSED}: the question contains a control character."
         # The agent words its own search, and its wording can leave out the one phrase that names the table
         # ("the tri-county night crew", "business unit 013"). Measured on 2026-12-11: every answerable question
         # the agent gave up on was one where its search had not been offered the table. So the request as the
@@ -178,6 +182,8 @@ class PlatformTools:
         ledger = self._ledger
         if len(query) > MAX_TEXT_CHARS:
             return f"{REFUSED}: the search text is longer than {MAX_TEXT_CHARS} characters."
+        if has_control_character(query):
+            return f"{REFUSED}: the search text contains a control character."
         if ledger.halted:
             return f"{REFUSED}: {ledger.halted}"
         if ledger.thin_searches >= MAX_THIN_SEARCHES:
@@ -207,6 +213,8 @@ class PlatformTools:
         """Run one read-only SELECT through every SQL gate, as the caller."""
         if len(sql) > MAX_SQL_CHARS:  # before anything parses it: parsing is the expensive part
             return f"{REFUSED}: the query is longer than {MAX_SQL_CHARS} characters."
+        if has_control_character(sql):   # tab and line breaks are fine in a query; nothing else below a space is
+            return f"{REFUSED}: the query contains a control character."
         with self._lock:
             return self._run_sql(sql)
 
