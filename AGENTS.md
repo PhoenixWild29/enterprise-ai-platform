@@ -69,7 +69,8 @@ same domain read the same rows. `auth.authenticate_user` refuses a partner ident
 entry point must not set it without applying a partner's grant and allowances itself. A change to a tool's name, parameters or description
 fails its contract test on purpose; move `TOOL_CONTRACT_VERSION` with the fingerprint.
 
-Limits that more than one process must agree on (partner allowances, team budgets, the A2A per-caller limit) are counted
+Limits that more than one process must agree on (partner allowances, team budgets, the A2A per-caller limit, runs waiting
+for review, one decision per review) are counted
 through `shared_state.StateStore.update`, never in a module-level dict. The rule goes in the function passed to `update`,
 which a backend may run more than once: it must be quick and have no other effect. A caller that gets `StateUnavailable`
 refuses the request. Redis is tested against the `fakeredis` emulator everywhere, and against one real Redis 7 server only
@@ -111,3 +112,7 @@ the stand-in only if the service's documentation says so, and cite it. These tes
 - Do not type or paste keys, passwords or payment details anywhere. The owner does that.
 - Do not write deliverables for people as Markdown files. This file and the README are the exceptions a
   repository needs.
+
+A claim that something works across replicas needs a test in `tests/test_replicas.py`, which starts real processes. Two
+objects in one test process share memory and prove nothing about replicas. The MCP server must stay stateless: a tool
+that needs a session (a stream, a subscription, server-to-client calls) breaks every replica but the one that opened it.
