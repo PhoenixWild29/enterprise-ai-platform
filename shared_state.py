@@ -362,3 +362,24 @@ def configured_store() -> StateStore:
         if _configured is None or _configured[0] != setting:
             _configured = (setting, store_from_url(setting))
         return _configured[1]
+
+
+def replica_problems(replicas_env: str, needs_shared_checkpoints: bool = False) -> list[str]:
+    """Why this service must not start as one of several replicas, or [] if it may. The deployment says how many
+    it runs through `replicas_env` (the Terraform sets it from the task count). More than one with a store that
+    only this process, or only this host, can see would give each replica its own limits without any error, so
+    the service refuses to start instead."""
+    raw = os.environ.get(replicas_env, "").strip() or "1"
+    try:
+        replicas = int(raw)
+    except ValueError:
+        return [f"{replicas_env} must be a whole number"]
+    if replicas <= 1:
+        return []
+    problems = []
+    setting = os.environ.get("STATE_STORE", "").strip() or "memory"
+    if not setting.startswith(("redis://", "rediss://")):
+        problems.append(f"{replicas_env}={replicas} needs STATE_STORE to be a redis:// address that every replica reaches")
+    if needs_shared_checkpoints and os.environ.get("CHECKPOINT_BACKEND", "sqlite").strip().lower() != "postgres":
+        problems.append(f"{replicas_env}={replicas} needs CHECKPOINT_BACKEND=postgres")
+    return problems

@@ -28,4 +28,4 @@ os.environ["MCP_RESOURCE_URL"] = f"http://127.0.0.1:{port}/mcp"
 os.environ["MCP_ISSUER_URL"] = f"http://127.0.0.1:{port}"
 server = mcp_server.build_server(AgentDeps(), mcp_server.PlatformTokenVerifier(idp=IDP, resource_url=os.environ["MCP_RESOURCE_URL"]))
 print(json.dumps({"url": f"http://127.0.0.1:{port}/mcp", "tokens": tokens, "contract": mcp_server.TOOL_CONTRACT_VERSION}), flush=True)
-server.run(transport="streamable-http", host="127.0.0.1", port=port, stateless_http=True)   # as mcp_server.py runs it
+mcp_server.serve(server, "127.0.0.1", port)   # stateless, as mcp_server.py runs it

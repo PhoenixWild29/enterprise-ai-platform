@@ -34,7 +34,7 @@ def replicas(tmp_path, monkeypatch):
     """start(kind, n, **env) -> base URLs of n running replicas. Tokens issued in the test are accepted by all."""
     key = secrets.token_hex(32)
     monkeypatch.setattr(IDP, "_key", bytes.fromhex(key))
-    running = []
+    running, logs = [], []
 
     def start(kind, n, **extra):
         env = {**os.environ, "APP_ENV": "test", "TEST_SIGNING_KEY": key, "STATE_STORE": f"sqlite:///{tmp_path / 'state.db'}",
@@ -42,14 +42,17 @@ def replicas(tmp_path, monkeypatch):
         urls = []
         for _ in range(n):
             port = free_port()
+            log = open(tmp_path / f"{kind}-{port}.log", "w+")      # a file, not a pipe: a full pipe would stop the replica
             running.append(subprocess.Popen([sys.executable, str(ROOT / "tests" / "replica.py"), kind, str(port)], env=env, cwd=ROOT,
-                                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True))
+                                            stdout=subprocess.DEVNULL, stderr=log, text=True))
+            logs.append(log)
             urls.append(f"http://127.0.0.1:{port}")
         deadline = time.monotonic() + 90
-        for url, process in zip(urls, running[-n:], strict=True):
+        for url, process, log in zip(urls, running[-n:], logs[-n:], strict=True):
             while True:
                 if process.poll() is not None:
-                    raise AssertionError("a replica did not start: " + process.stderr.read()[-1500:])
+                    log.seek(0)
+                    raise AssertionError("a replica did not start: " + log.read()[-1500:])
                 try:
                     httpx.get(url + ("/healthz" if kind == "api" else "/mcp"), timeout=2)
                     break
@@ -66,6 +69,8 @@ def replicas(tmp_path, monkeypatch):
             process.wait(10)
         except subprocess.TimeoutExpired:
             process.kill()
+    for log in logs:
+        log.close()
 
 
 def bearer(upn, role, oid=None):
@@ -140,3 +145,38 @@ def test_any_mcp_replica_answers_any_request_and_they_count_one_partner_allowanc
         assert all("daily call allowance" in text for text in texts[5:])     # five in all, wherever they landed
         assert http.post(a + "/mcp", json={"jsonrpc": "2.0", "id": 9, "method": "tools/list", "params": {}},
                          headers={"Accept": "application/json, text/event-stream"}).status_code == 401   # no token, no answer
+        # No listening stream is opened for anyone: it would be held open, uncounted, and nothing is ever sent on it.
+        stream = {**dana, "Accept": "text/event-stream"}
+        for url in (a, b):
+            refused = http.get(url + "/mcp", headers=stream, timeout=5)
+            assert refused.status_code == 405 and refused.headers["allow"] == "POST" and refused.content == b""
+            assert http.get(url + "/mcp", timeout=5).status_code == 401                             # the health check's answer
+
+
+def test_a_service_refuses_to_start_as_one_of_several_without_stores_they_share(tmp_path):
+    """Terraform passes the task count. A count above one with a store only this process or host can see would
+    run without error and give each replica its own limits, so the service stops instead."""
+    from shared_state import replica_problems
+
+    def problems(**env):
+        saved = {k: os.environ.pop(k, None) for k in ("API_REPLICAS", "STATE_STORE", "CHECKPOINT_BACKEND")}
+        os.environ.update(env)
+        try:
+            return replica_problems("API_REPLICAS", needs_shared_checkpoints=True)
+        finally:
+            for k in env:
+                os.environ.pop(k, None)
+            os.environ.update({k: v for k, v in saved.items() if v is not None})
+
+    assert problems() == [] and problems(API_REPLICAS="1", STATE_STORE="memory") == []
+    assert len(problems(API_REPLICAS="2")) == 2
+    assert len(problems(API_REPLICAS="2", STATE_STORE=f"sqlite:///{tmp_path / 's.db'}", CHECKPOINT_BACKEND="postgres")) == 1
+    assert len(problems(API_REPLICAS="3", STATE_STORE="redis://cache.internal:6379/0", CHECKPOINT_BACKEND="sqlite")) == 1
+    assert problems(API_REPLICAS="3", STATE_STORE="rediss://cache.internal:6380/0", CHECKPOINT_BACKEND="postgres") == []
+    assert problems(API_REPLICAS="two") == ["API_REPLICAS must be a whole number"]
+    for kind, name in (("api", "API_REPLICAS"), ("mcp", "MCP_REPLICAS")):       # and the real processes do stop
+        env = {**os.environ, "APP_ENV": "test", "TEST_SIGNING_KEY": secrets.token_hex(32), name: "2", "CHECKPOINT_BACKEND": "memory"}
+        env.pop("STATE_STORE", None)
+        target = "import main" if kind == "api" else "import runpy; runpy.run_module('mcp_server', run_name='__main__')"
+        done = subprocess.run([sys.executable, "-c", target], env=env, cwd=ROOT, capture_output=True, text=True, timeout=120)
+        assert done.returncode != 0 and "will not start" in done.stderr and f"{name}=2" in done.stderr, done.stderr[-800:]

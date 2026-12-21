@@ -443,6 +443,9 @@ def test_runs_held_for_review_are_capped_per_caller_and_in_total(monkeypatch):
     monkeypatch.setattr(main, "STATE", MemoryStore())
     monkeypatch.setattr(main, "MAX_HOLDS_PER_PRINCIPAL", 2)
     monkeypatch.setattr(main, "MAX_HOLDS_TOTAL", 3)
+    # These ids have no stored run behind them, so the check that drops such entries is set aside here
+    # (tests/test_review_shared.py covers it): this test is about the counting alone.
+    monkeypatch.setattr(main, "_reconcile_holds", lambda principal=None: None)
     assert main._hold("t1", "a") and main._hold("t2", "a") and not main._hold("t3", "a")
     assert main._hold("t4", "b") and not main._hold("t5", "c")          # the store's own limit
     main._release("t1")

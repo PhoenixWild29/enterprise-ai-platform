@@ -24,6 +24,7 @@ from dataclasses import replace
 import secrets
 import threading
 import time
+from typing import Any
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
@@ -159,6 +160,33 @@ def build_server(deps: AgentDeps | None = None, verifier: PlatformTokenVerifier 
     return server
 
 
+def stateless_app(server: MCPServer, host: str = "127.0.0.1") -> Any:
+    """The server as an ASGI app that keeps no session: every request stands alone, carrying its own token, so any
+    replica can answer any request and the load balancer needs no session affinity. The tools are plain request
+    and reply; nothing here sends a message the client did not ask for.
+
+    Without sessions the SDK would still open a listening stream for every signed GET and hold it, uncounted
+    against anyone's allowance. Nothing would ever be sent on it, so a GET that carries credentials is answered
+    405. One without credentials still gets the 401 it always got (the load balancer's health check expects it)."""
+    inner = server.streamable_http_app(stateless_http=True, host=host)
+
+    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] == "http" and scope.get("method") == "GET" and scope.get("path", "").rstrip("/") == "/mcp" \
+                and any(name == b"authorization" for name, _ in scope.get("headers", [])):
+            await send({"type": "http.response.start", "status": 405, "headers": [(b"allow", b"POST"), (b"content-length", b"0")]})
+            await send({"type": "http.response.body", "body": b""})
+            return
+        await inner(scope, receive, send)
+
+    return app
+
+
+def serve(server: MCPServer, host: str, port: int) -> None:
+    import uvicorn
+
+    uvicorn.run(stateless_app(server, host), host=host, port=port, log_level="info")
+
+
 if __name__ == "__main__":
     from auth import IDP
     from runtime import RuntimeConfig, build_agent_deps, catalog_problems
@@ -183,7 +211,8 @@ if __name__ == "__main__":
     except (ValueError, KeyError, TypeError, OSError) as err:
         raise SystemExit(f"The MCP server will not start: {err}") from None
     # MCP_HOST and MCP_PORT: 127.0.0.1:8000 unless set. In a container the host has to be 0.0.0.0 to be reachable.
-    # Stateless: every request stands alone, carrying its own token, so any replica can answer any request and the
-    # load balancer needs no session affinity. The tools are plain request and reply; nothing here needs a session.
-    build_server(deps, tenancy=tenancy).run(transport="streamable-http", host=os.environ.get("MCP_HOST", "127.0.0.1"),
-                                            port=int(os.environ.get("MCP_PORT", "8000")), stateless_http=True)
+    from shared_state import replica_problems
+
+    if problems := replica_problems("MCP_REPLICAS"):
+        raise SystemExit("The MCP server will not start: " + "; ".join(problems))
+    serve(build_server(deps, tenancy=tenancy), os.environ.get("MCP_HOST", "127.0.0.1"), int(os.environ.get("MCP_PORT", "8000")))

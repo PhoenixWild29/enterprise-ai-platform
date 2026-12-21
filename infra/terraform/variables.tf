@@ -255,7 +255,7 @@ variable "logs_kms_key_arn" {
 variable "state_store" {
   type        = string
   default     = "memory"
-  description = "Where partner allowances, team budgets and the A2A per-caller limit are counted (STATE_STORE): memory, or a redis:// or rediss:// address that both services can reach. No Redis is created here and none has been tested against; a URL that carries a password belongs in service_secret_arns as STATE_STORE instead."
+  description = "Where partner allowances, team budgets, the A2A per-caller limit, the count of runs waiting for review and the one-decision-per-review lease are kept (STATE_STORE): memory, or a redis:// or rediss:// address that both services can reach. No Redis is created here and none has been tested against; a URL that carries a password belongs in service_secret_arns as STATE_STORE instead."
 
   validation {
     condition     = var.state_store == "memory" || (can(regex("^rediss?://[^@?#[:space:]]+$", var.state_store)))
@@ -266,4 +266,13 @@ variable "state_store" {
     condition     = length(var.state_store) > 0 && !contains(keys(var.environment), "STATE_STORE")
     error_message = "Set the store with state_store (or as a secret in service_secret_arns), not in environment: an entry there would be overridden."
   }
+}
+
+variable "store_egress" {
+  type = list(object({
+    security_group_id = string
+    port              = number
+  }))
+  default     = []
+  description = "Ports the tasks may reach on the security groups of stores that already exist: 5432 on the Postgres that holds runs waiting for review, 6379 or 6380 on the Redis named by state_store. The tasks' only other way out is HTTPS. More than one task needs these; nothing here creates the stores."
 }

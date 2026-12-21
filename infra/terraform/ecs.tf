@@ -8,9 +8,11 @@
 #
 # Both services use the image built from the repository's Dockerfile, with a different command.
 #
-# One task each, enforced in variables.tf: the state above is in process memory. Scaling out needs that state
-# in a shared store first, which is why there is no autoscaling here. For the same reason a deployment stops the
-# old task before starting the new one: every deployment is a short outage and empties that state.
+# One task each by default. More than one is allowed by variables.tf only when what the tasks must agree on is in
+# stores they share (state_store, and checkpoint_backend = postgres for the API); the services check the same
+# thing again when they start. There is no autoscaling. With one task a deployment stops the old task before
+# starting the new one, which is a short outage and empties what that task held in memory or on its own disk.
+# With more than one, tasks are replaced a few at a time.
 
 locals {
   services_name = replace(var.name, "_", "-")
@@ -19,6 +21,8 @@ locals {
   # Settings both services share. No secrets here: task definitions are stored in plain text. Secrets come from
   # Secrets Manager through var.service_secret_arns and are injected by ECS when the task starts.
   service_secrets = [for name, arn in var.service_secret_arns : { name = name, valueFrom = arn }]
+  # The MCP server holds no runs for review, so it is not given the credential of the database that holds them.
+  mcp_secrets = [for name, arn in var.service_secret_arns : { name = name, valueFrom = arn } if name != "CHECKPOINT_DSN"]
 
   service_environment = merge(
     var.environment,
@@ -227,6 +231,19 @@ resource "aws_vpc_security_group_egress_rule" "tasks_https" {
   ip_protocol       = "tcp"
 }
 
+# The stores that replicas share (Postgres for runs waiting for review, Redis for limits) are not on 443 and are
+# not created here. Each entry opens one port from the tasks to the security group of a store that already exists.
+# Without an entry the tasks cannot reach it: the API fails to start and the MCP server refuses every partner call.
+resource "aws_vpc_security_group_egress_rule" "tasks_stores" {
+  for_each                     = var.enable_services ? { for rule in var.store_egress : "${rule.security_group_id}-${rule.port}" => rule } : {}
+  security_group_id            = aws_security_group.tasks[0].id
+  description                  = "To a shared store"
+  referenced_security_group_id = each.value.security_group_id
+  from_port                    = each.value.port
+  to_port                      = each.value.port
+  ip_protocol                  = "tcp"
+}
+
 resource "aws_lb" "services" {
   count                      = var.enable_services ? 1 : 0
   name                       = local.services_name
@@ -336,6 +353,7 @@ resource "aws_ecs_task_definition" "api" {
       CHECKPOINT_BACKEND      = var.checkpoint_backend
       CHECKPOINT_SQLITE_PATH  = "/app/state/checkpoints.sqlite" # read only when the backend is sqlite
       TEAM_TOKEN_BUDGETS_JSON = var.team_token_budgets_json
+      API_REPLICAS            = tostring(var.api_desired_count) # the API refuses to start as one of several without shared stores
     }) : { name = key, value = value }]
     logConfiguration = {
       logDriver = "awslogs"
@@ -371,11 +389,12 @@ resource "aws_ecs_task_definition" "mcp" {
     user                   = "10001"
     readonlyRootFilesystem = true
     portMappings           = [{ containerPort = 8000, protocol = "tcp" }]
-    secrets                = local.service_secrets
+    secrets                = local.mcp_secrets
     environment = [for key, value in merge(local.service_environment, {
       MCP_HOST         = "0.0.0.0"
       MCP_PORT         = "8000"
       MCP_TENANCY      = var.mcp_tenancy
+      MCP_REPLICAS     = tostring(var.mcp_desired_count)
       MCP_RESOURCE_URL = var.mcp_public_url
       MCP_ISSUER_URL   = "https://login.microsoftonline.com/${var.entra_tenant_id}/v2.0"
     }) : { name = key, value = value }]
@@ -398,10 +417,10 @@ resource "aws_ecs_service" "api" {
   desired_count   = var.api_desired_count
   launch_type     = "FARGATE"
 
-  # One task, and never two at once: a second task would start with empty holds and budgets of its own. The
-  # price is an outage on every deployment, and the loss of whatever was in memory.
-  deployment_minimum_healthy_percent = 0
-  deployment_maximum_percent         = 100
+  # One task: never two at once, because the second would start with holds and budgets of its own. The price is
+  # an outage on every deployment. More than one task shares its stores, so they are replaced in turn.
+  deployment_minimum_healthy_percent = var.api_desired_count == 1 ? 0 : 50
+  deployment_maximum_percent         = var.api_desired_count == 1 ? 100 : 200
 
   deployment_circuit_breaker {
     enable   = true
@@ -431,8 +450,8 @@ resource "aws_ecs_service" "mcp" {
   desired_count   = var.mcp_desired_count
   launch_type     = "FARGATE"
 
-  deployment_minimum_healthy_percent = 0
-  deployment_maximum_percent         = 100
+  deployment_minimum_healthy_percent = var.mcp_desired_count == 1 ? 0 : 50
+  deployment_maximum_percent         = var.mcp_desired_count == 1 ? 100 : 200
 
   deployment_circuit_breaker {
     enable   = true
