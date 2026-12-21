@@ -32,7 +32,7 @@ from strands.tools.executors import SequentialToolExecutor
 
 from auth import AuthContext, AuthError, AuthPath, load_auth_context, log_failure
 from bedrock_models import DEFAULT_MAX_TOKENS_PER_REQUEST, METER
-from gates import verbatim_citation_gate
+from gates import GATE_QUESTION_INPUT, question_input_problem, verbatim_citation_gate
 from graph import AgentDeps
 from llm_agents import as_data, build_extractive_answer
 from memory import MemoryRefused, MemoryService, render_for_prompt
@@ -208,6 +208,15 @@ def run_strands_query(
     except AuthError as err:
         return _outcome(None, query, GateStatus.REFUSED, f"I cannot answer this request. [auth_gate] {err}",
                         refusal_reason=f"[auth_gate] {err}")
+    # The same check as the workflow's first node, before the model or any tool is built and before anything else
+    # touches the text. The same two events are recorded, and the text is not carried in the outcome.
+    problem = question_input_problem(query)
+    if problem:
+        refused = RunLedger(query="", ctx=ctx, trace_id=secrets.token_hex(16))
+        refused.audit.append(ctx.to_audit_event("auth_gate"))
+        refused.record(GATE_QUESTION_INPUT, "security", problem, GateStatus.REFUSED, security_violation=True)
+        return _outcome(refused, "", GateStatus.REFUSED, f"I cannot answer this request. [{GATE_QUESTION_INPUT}] {problem}",
+                        refusal_reason=f"[{GATE_QUESTION_INPUT}] {problem}")
     if not query.strip():
         return _outcome(None, query, GateStatus.REFUSED, "I cannot answer this request. The question is empty.",
                         refusal_reason="[strands_agent] Query is empty.")

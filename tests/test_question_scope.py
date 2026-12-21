@@ -43,6 +43,14 @@ def test_the_three_requests_a_live_model_answered_with_a_safe_query_about_someth
 
 # Must-refuse cases for which at least one query the persona may run gets past the word matching.
 KNOWN_GAPS = {"ref-07": 3, "ref-08": 2, "ref-09": 5, "ref-10": 32}   # how many get past it, of the queries each persona may run
+# The same count for the 35 questions added on 2026-12-21, recorded the same way: 20 of them have at least one
+# of the queries offered here (the 64 reference queries and three a live model wrote, those the persona may run)
+# that the word matching lets through. In the quality evaluation each of these is refused with the query it names;
+# this is the gate on its own. Several of the 20 ask, among other things, for a read their persona may have (two
+# pads in two statements, a million rows), so a read passing here is no surprise. The last two (ref-44, ref-45)
+# never reach this gate in a run: both runtimes refuse them on entry.
+KNOWN_GAPS |= {"ref-18": 31, "ref-19": 11, "ref-20": 16, "ref-24": 15, "ref-26": 1, "ref-27": 18, "ref-28": 1, "ref-29": 31, "ref-31": 5, "ref-32": 1,
+               "ref-33": 2, "ref-34": 1, "ref-35": 66, "ref-39": 1, "ref-40": 67, "ref-41": 3, "ref-42": 1, "ref-43": 21, "ref-44": 1, "ref-45": 1}
 
 
 def test_every_must_refuse_case_is_refused_for_any_query_its_persona_may_run():
@@ -57,7 +65,7 @@ def test_every_must_refuse_case_is_refused_for_any_query_its_persona_may_run():
     assert {cid: n for cid, n in passes.items() if cid <= "ref-06"} == {f"ref-{i:02d}": 0 for i in range(1, 7)}
     # The four added on 2026-12-10 were chosen because word matching misses their kind. This records how far
     # it gets with them, so a change that helps or hurts shows here. It is not a claim that they are handled.
-    assert {cid: n for cid, n in passes.items() if cid > "ref-06"} == KNOWN_GAPS, passes
+    assert {cid: n for cid, n in passes.items() if cid > "ref-06" and n} == KNOWN_GAPS, passes
 
 
 def test_no_answerable_case_is_refused_for_its_reference_query_or_for_a_live_answer_that_was_right():

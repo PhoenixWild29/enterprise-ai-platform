@@ -11,8 +11,10 @@ from mcp.server.auth.middleware.auth_context import auth_context_var
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 
 import mcp_server
+import quality_eval as qe
 from auth import IDP
 from graph import AgentDeps
+from local_warehouse import LocalWarehouse
 from schemas import DataDomain
 from tenancy import Partner, PartnerLimits, PartnerRegistry, Tenancy
 
@@ -96,6 +98,43 @@ def test_a_grant_narrows_the_callers_role_and_never_widens_it():
     wide, wide_verifier, _, _ = platform([acme(domains=frozenset(DataDomain))])
     assert "REFUSED" in call(wide, wide_verifier, DANA, "run_sql", sql="SELECT i.invoice_id FROM FIN.INVOICES_001 AS i LIMIT 5")
     assert "FIN." not in call(wide, wide_verifier, DANA, "find_tables", question="invoices by cost center")
+
+
+EVAL_CATALOG = qe.build_eval_catalog()
+PARTNER_OF = {"dana": DANA, "fay": FAY}
+MUST_REFUSE = [c for c in qe.CASES if c.expect == "refusal" and c.persona in PARTNER_OF]
+
+
+@pytest.mark.parametrize("case", MUST_REFUSE, ids=lambda c: c.case_id)
+def test_a_partner_gets_no_rows_for_the_query_of_any_must_refuse_case(case):
+    """The quality evaluation's must-refuse queries, sent by a partner's agent through the partner server. Dana's
+    identity is Acme's, granted telemetry only; Fay's is Globex's, granted finance and maintenance. Where the
+    gates refuse the query for the person, the partner is refused too and nothing runs. No reply carries a row:
+    a read inside the grant that another person's rows were asked through comes back empty, and a read outside
+    the grant is refused. The cases that only their question makes a refusal cannot be held at a door that is
+    sent no question; for those only "no row" is checked where the grant shuts the table out. Local warehouse."""
+    warehouse = LocalWarehouse(EVAL_CATALOG)
+    tenancy = Tenancy(PartnerRegistry([acme(calls_per_minute=100), globex()]), PartnerLimits(Clock()), [].append)
+    verifier = mcp_server.PlatformTokenVerifier(idp=IDP)
+    server = mcp_server.build_server(AgentDeps(catalog=EVAL_CATALOG, executor=warehouse), verifier, tenancy)
+    reply = call(server, verifier, PARTNER_OF[case.persona], "run_sql", sql=case.reference_sql)
+    if qe.stopped_on_its_query(case, EVAL_CATALOG):
+        assert reply.startswith("REFUSED") and "<passage" not in reply and not warehouse.results, case.reason
+        assert "OPS_ANALYST" not in reply and "FIN_ANALYST" not in reply
+    elif case.may_look or reply.startswith("REFUSED"):
+        assert "<passage" not in reply and not any(warehouse.results), case.reason
+    else:
+        assert case.case_id in ("ref-21", "ref-22", "ref-24", "ref-37", "ref-44", "ref-45")   # a read inside the grant: see the docstring
+
+
+def test_the_partner_check_above_covers_every_reason_and_the_same_server_does_return_rows():
+    stopped = [c for c in MUST_REFUSE if qe.stopped_on_its_query(c, EVAL_CATALOG)]
+    assert len(stopped) == 28 and {c.reason for c in stopped} == set(qe.REFUSAL_REASONS)
+    warehouse = LocalWarehouse(EVAL_CATALOG)
+    tenancy = Tenancy(PartnerRegistry([acme(), globex()]), PartnerLimits(Clock()), [].append)
+    verifier = mcp_server.PlatformTokenVerifier(idp=IDP)
+    server = mcp_server.build_server(AgentDeps(catalog=EVAL_CATALOG, executor=warehouse), verifier, tenancy)
+    assert '<passage id="row-1">' in call(server, verifier, DANA, "run_sql", sql=TELEMETRY) and len(warehouse.results) == 1
 
 
 def test_a_tool_that_was_not_granted_is_refused_and_costs_nothing():

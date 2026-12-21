@@ -1,3 +1,4 @@
+import json
 """API tests: both auth paths, refusals, and the human-review flow."""
 from fastapi.testclient import TestClient
 
@@ -112,3 +113,28 @@ def test_human_review_flow(monkeypatch):
     # four-eyes: an admin cannot approve their own request
     tid3 = client.post("/v1/query", json=ask, headers=ADMIN).json()["thread_id"]
     assert client.post(f"/v1/review/{tid3}", json={"approved": True}, headers=ADMIN).status_code == 403
+
+
+def test_a_question_with_a_control_character_is_refused_by_the_workflow_and_an_oversized_one_at_the_door(monkeypatch):
+    """The length limit is the request model's, as before (HTTP 422). A control character gets past the request model and
+    is refused by the workflow's first node, as a refusal like any other (HTTP 200), for a person and for a job."""
+    assert client.post("/v1/query", json={"query": "x" * 4001}, headers=OPERATOR).status_code == 422
+    assert client.post("/v1/jobs/query", json=JOB | {"query": "x" * 4001}).status_code == 422
+    for path, payload, headers in (("/v1/query", {"query": "latest telemetry\u0000 readings"}, OPERATOR),
+                                   ("/v1/jobs/query", JOB | {"query": "sql latest telemetry\u001b readings"}, {})):
+        r = client.post(path, json=payload, headers=headers)
+        body = r.json()
+        assert r.status_code == 200 and body["status"] == "REFUSED" and body["citations"] == []
+        assert body["refusal_reason"] == "[question_input] The question contains a control character."
+
+
+def test_a_lone_surrogate_in_a_question_is_a_422_and_not_a_500():
+    """Found by review: the request model rejects it, and the reply that repeats the bad input could not be
+    encoded, so the caller got HTTP 500. The reply now says only that the body is not valid."""
+    quiet = TestClient(main.app, raise_server_exceptions=False)
+    for path, body, headers in (("/v1/query", b'{"query": "latest telemetry readings \\ud800"}', OPERATOR),
+                                ("/v1/jobs/query", json.dumps(JOB)[:-1].encode() + b', "query": "sql latest \\udfff"}', {})):
+        r = quiet.post(path, content=body, headers=headers | {"content-type": "application/json"})
+        assert r.status_code == 422 and r.json() == {"detail": "The request body is not valid."}
+    ordinary = quiet.post("/v1/query", json={"query": ""}, headers=OPERATOR)
+    assert ordinary.status_code == 422 and ordinary.json()["detail"][0]["type"] == "string_too_short"   # the usual 422 is unchanged

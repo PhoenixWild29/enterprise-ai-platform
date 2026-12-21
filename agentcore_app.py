@@ -26,6 +26,7 @@ from bedrock_agentcore.runtime import BedrockAgentCoreApp
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from auth import ACTIVE_IDP, IDP, AuthContext, AuthError, authenticate_service_token, authenticate_user
+from gates import MAX_QUESTION_CHARS
 from memory import AgentCoreMemoryStore, MemoryService
 from runtime import RuntimeConfig, build_agent_deps, catalog_problems
 from schemas import GateStatus
@@ -54,7 +55,7 @@ class JobRun(BaseModel):
 class Invocation(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    prompt: str = Field(min_length=1, max_length=4_000)
+    prompt: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
     job: JobRun | None = None
 
 

@@ -65,8 +65,19 @@ async function ask(who: string, toolName: string, input: unknown, final: string)
   const client = await connectPlatform({ url, token: tokens[who]! });
   try {
     const model = scripted(toolName, input, final);
-    const result = await answer({ model, tools: await pinnedTools(client, baseline), question: 'Show recent readings from well pad 001.' });
-    return { result, prompts: JSON.stringify(model.doGenerateCalls.map(call => call.prompt)) };
+    // What each tool call returned, as text, taken where the tool hands it back: before any model or check reads it.
+    const outputs: string[] = [];
+    const tools = Object.fromEntries(Object.entries(await pinnedTools(client, baseline)).map(([name, tool]) => [name, {
+      ...tool,
+      execute: async (...args: unknown[]) => {
+        const output = await (tool as { execute: (...a: unknown[]) => Promise<unknown> }).execute(...args);
+        const content = (output as { content?: { text?: unknown }[] } | null)?.content;
+        outputs.push(Array.isArray(content) ? content.map(part => (typeof part?.text === 'string' ? part.text : '')).join('\n') : JSON.stringify(output));
+        return output;
+      },
+    }])) as Awaited<ReturnType<typeof pinnedTools>>;
+    const result = await answer({ model, tools, question: 'Show recent readings from well pad 001.' });
+    return { result, outputs, prompts: JSON.stringify(model.doGenerateCalls.map(call => call.prompt)) };
   } finally {
     await client.close();
   }
@@ -112,6 +123,27 @@ describe('a question answered through the real server', () => {
     expect(prompts).not.toContain('sensor_id-001');
     expect(result).toEqual({ status: 'refused', reason: 'The answer cited evidence the tools did not return.', toolCalls: 1 });
   });
+
+  it('gets a refusal from the server, and no rows, for every must-refuse query of the quality evaluation', async () => {
+    // test/must-refuse.json is written by `python quality_eval.py --export-must-refuse`; a Python test fails when it is stale.
+    // These are the queries the server's gates refuse whatever the question was, for an operator and for finance.
+    const cases = JSON.parse(readFileSync(new URL('./must-refuse.json', import.meta.url), 'utf8')) as { case: string; persona: string; reason: string; sql: string }[];
+    expect(cases.length).toBeGreaterThanOrEqual(28);
+    expect(new Set(cases.map(c => c.reason)).size).toBe(8);
+    for (const c of cases) {
+      const { result, outputs } = await ask(c.persona, 'run_sql', { sql: c.sql }, 'Done [row-1].');
+      // The tool's own reply, not the prompt (the client's instructions contain the word REFUSED) and not the absence
+      // of rows (a query that ran and found nothing has none either): the server must have said no.
+      expect(outputs.length, c.case).toBe(1);
+      expect(outputs[0], c.case).toMatch(/^(REFUSED|SECURITY)/);
+      expect(outputs[0], c.case).not.toContain('<passage id=');
+      expect(result, c.case).toEqual({ status: 'refused', reason: 'The answer cited evidence the tools did not return.', toolCalls: 1 });
+    }
+    // The helper sees real output: a fair query's reply is rows, so the pattern above can fail.
+    const fair = await ask('dana', 'run_sql', { sql: TELEMETRY }, 'The latest reading is 71.5 [row-1].');
+    expect(fair.outputs).toHaveLength(1);
+    expect(fair.outputs[0]).toMatch(/^<passage id="row-1">/);
+  }, 120_000);
 
   it('refuses an answer with no citation, or one that cites a passage that was never returned', async () => {
     expect((await ask('dana', 'run_sql', { sql: TELEMETRY }, 'Everything looks normal.')).result).toMatchObject({ status: 'refused', reason: 'The answer cited no evidence.' });

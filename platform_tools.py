@@ -18,14 +18,18 @@ from anomaly import CUT_MARK, baseline_scan, robust_z_anomalies
 from auth import AuthContext, apply_row_level_security, authorize_sql, log_failure, note_hidden_tables
 from gates import (
     GATE_PAYLOAD,
+    GATE_QUESTION_INPUT,
+    MAX_QUESTION_CHARS,
     GATE_SQL_AST,
     GATE_THIN_SET,
     TOOL_SNOWFLAKE_QUERY,
     SQLSecurityError,
     check_result_columns,
+    has_control_character,
     payload_safety_gate,
     sql_ast_gate,
     thin_set_refusal_gate,
+    without_control_characters,
 )
 from graph import MAX_PASSAGES, AgentDeps, _rows_to_passages, retrieve_for
 from llm_agents import MAX_SPAN_CHARS, as_data, describe_table, select_schema_context
@@ -77,7 +81,7 @@ REFUSED = "REFUSED"
 
 # The same limits as the HTTP API and the payload gate, applied before any tool does work with the text.
 MAX_SQL_CHARS = 20_000
-MAX_TEXT_CHARS = 4_000
+MAX_TEXT_CHARS = MAX_QUESTION_CHARS   # one limit for a question, wherever it is asked (gates.question_input_problem)
 MAX_TABLES_OFFERED = 24  # per find_tables call; two searches of about ten tables each fit whole
 MAX_THIN_SEARCHES = 2   # manual searches in a row that may come back with too little before the tool stops searching
 TABLES_HINT = "The manuals hold procedures and limits. A count, list, total or reading comes from tables: use find_tables, then run_sql."
@@ -141,13 +145,20 @@ class PlatformTools:
         gate = thin_set_refusal_gate(passages, [p.score for p in passages])
         return {p.passage_id for p in passages} if gate.passed else set()
 
+    def _not_taken(self, why: str) -> str:
+        """Refuse a tool's text argument for its size or its characters, and put that on the run's record."""
+        self._ledger.record(GATE_QUESTION_INPUT, "gate", "Not taken: " + why, GateStatus.REFUSED)
+        return f"{REFUSED}: {why}"
+
     # -- discovery ----------------------------------------------------------
 
     def find_tables(self, question: str) -> str:
         """Tables relevant to a question that the caller is entitled to query."""
         ledger = self._ledger
         if len(question) > MAX_TEXT_CHARS:
-            return f"{REFUSED}: the question is longer than {MAX_TEXT_CHARS} characters."
+            return self._not_taken(f"the question is longer than {MAX_TEXT_CHARS} characters.")
+        if has_control_character(question):
+            return self._not_taken("the question contains a control character.")
         # The agent words its own search, and its wording can leave out the one phrase that names the table
         # ("the tri-county night crew", "business unit 013"). Measured on 2026-12-11: every answerable question
         # the agent gave up on was one where its search had not been offered the table. So the request as the
@@ -177,7 +188,9 @@ class PlatformTools:
         usable unless the evidence clears the thin-set gate."""
         ledger = self._ledger
         if len(query) > MAX_TEXT_CHARS:
-            return f"{REFUSED}: the search text is longer than {MAX_TEXT_CHARS} characters."
+            return self._not_taken(f"the search text is longer than {MAX_TEXT_CHARS} characters.")
+        if has_control_character(query):
+            return self._not_taken("the search text contains a control character.")
         if ledger.halted:
             return f"{REFUSED}: {ledger.halted}"
         if ledger.thin_searches >= MAX_THIN_SEARCHES:
@@ -206,7 +219,7 @@ class PlatformTools:
     def run_sql(self, sql: str) -> str:
         """Run one read-only SELECT through every SQL gate, as the caller."""
         if len(sql) > MAX_SQL_CHARS:  # before anything parses it: parsing is the expensive part
-            return f"{REFUSED}: the query is longer than {MAX_SQL_CHARS} characters."
+            return self._not_taken(f"the query is longer than {MAX_SQL_CHARS} characters.")
         with self._lock:
             return self._run_sql(sql)
 
@@ -220,8 +233,13 @@ class PlatformTools:
             visible = catalog.visible_to(ledger.ctx.allowed_domains)
             ast = sql_ast_gate(sql, visible)
             ledger.record_gate(ast)
+            # After the syntax gate, not before it: a forbidden statement with a control character in it is still
+            # a security violation that ends the run, as it was before this check existed. Tab and line breaks
+            # are fine in a query; nothing else below a space is, in a string literal or out of one.
+            if has_control_character(sql):
+                return self._not_taken("the query contains a control character.")
             if not ast.passed:
-                return f"{REFUSED} [{GATE_SQL_AST}]: " + " ".join(ast.reasons)
+                return f"{REFUSED} [{GATE_SQL_AST}]: " + without_control_characters(" ".join(ast.reasons))
             payload = payload_safety_gate(
                 {"tool_name": TOOL_SNOWFLAKE_QUERY, "arguments": {"sql": sql}, "principal": ledger.ctx.principal}, visible
             )

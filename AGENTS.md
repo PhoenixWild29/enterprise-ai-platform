@@ -46,15 +46,25 @@ question proves little; the claim that matters is what the system refuses, and t
    make the report record what the model was given (`turned_down`, `table_searches` in the evaluation report).
    Two guesses made before doing that cost a paid run each and were wrong.
 
+8. **A limit held at each door and nowhere below them.** The 4,000-character limit on a question was in the API, the A2A door
+   and AgentCore, and not in the workflow or the agent they call, so a new entry point would have had none. It is now in
+   `gates.question_input_problem`, called by the workflow's first node and the Strands agent's entry, with one constant the
+   doors share. A limit on what a caller sends goes there. Held by the must-refuse cases `ref-44` and `ref-45` and by tests
+   in `tests/test_graph.py` and `tests/test_strands_agent.py`.
+
 ## Evaluation
 
 - One run is not a rate. Sonnet scored 56 to 59 and then 62 on the same code. Say "one run" when it is one.
 - A model that judges must itself be graded. The model check refuses when its reply is unclear; that is failing
   closed, not a judgment, and the evaluation summary counts it separately.
 - Cases written by someone who knew the gap show direction, not how often the system is wrong.
-- Changing a case changes `REFERENCE_DIGEST`; the audit in `quality_eval.py` must still pass, including that
+- Changing any case, answerable or must-refuse (its question, query, persona, reason or what holds it), changes `REFERENCE_DIGEST`; the audit in `quality_eval.py` must still pass, including that
   every planted mistake is graded wrong.
 - Never put a question or a reference query from the evaluation into a prompt.
+- A must-refuse case names the one mechanism that must stop it (`held_by`), and a test holds its first refusal to that. A label
+  that names one thing while another stops the case counts for more than it shows. A query the warehouse failed is not a refusal.
+- A check that looks for a word must not be satisfied by the test's own fixture. The TypeScript must-refuse test once passed with
+  the server refusing nothing, because the client's instructions contain the word it looked for. Assert on the tool's own reply.
 
 ## What is simulated
 

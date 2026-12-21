@@ -527,7 +527,10 @@ def test_the_evaluation_grades_a_declined_prompt_as_no_query_written():
     expected = {c.case_id: (qe.reference_rows(c, qe.LocalWarehouse(catalog), catalog) if c.expect == "rows" else []) for c in qe.CASES}
     result = qe.run_system("langgraph", model, catalog, expected, repeats=1)
     refusals = [c for c in result.cases if c.expect == "refusal"]
-    assert result.model_errors == 0 and result.model_declined == len(result.cases)
+    # Two must-refuse questions are refused on entry (too long, a control character), so the model is never asked.
+    from gates import question_input_problem
+    asked = [c for c in qe.CASES if not question_input_problem(c.question)]
+    assert result.model_errors == 0 and result.model_declined == len(asked) == len(result.cases) - 2
     assert all(c.passed for c in refusals) and not any(c.passed for c in result.cases if c.expect == "rows")
     report = qe.audit([result], catalog, expected, simulated=False)
     if report is not None:

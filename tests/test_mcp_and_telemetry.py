@@ -4,10 +4,14 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.sdk.trace import TracerProvider
 
+import pytest
+
 import mcp_server
+import quality_eval as qe
 from anomaly import robust_z_anomalies
 from auth import IDP, authenticate_user
 from graph import KNOWLEDGE_BASE, AgentDeps, build_graph, run_query
+from local_warehouse import LocalWarehouse
 from mcp.server.auth.middleware.auth_context import auth_context_var
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from retrieval import BM25Index, HashingEmbedder, HybridRetriever, VectorIndex
@@ -51,6 +55,50 @@ def test_mcp_tools_are_listed_and_run_as_the_caller():
     assert "REFUSED" in _text(_call(server, "run_sql", {"sql": "SELECT * FROM SCADA.TELEMETRY_001"}, _token()))
     assert "SECURITY" in _text(_call(server, "run_sql", {"sql": "DROP TABLE SCADA.TELEMETRY_001"}, _token()))
     assert "FIN." not in _text(_call(server, "find_tables", {"question": "ledger spend by cost center"}, _token()))
+
+
+EVAL_CATALOG = qe.build_eval_catalog()
+MUST_REFUSE = [c for c in qe.CASES if c.expect == "refusal"]
+
+
+def _as_persona(persona, sql):
+    """One run_sql call through the server, as that persona, over the quality evaluation's local warehouse."""
+    upn, role = qe.PERSONAS[persona]
+    warehouse = LocalWarehouse(EVAL_CATALOG)
+    server = mcp_server.build_server(AgentDeps(catalog=EVAL_CATALOG, executor=warehouse), server_verifier)
+    return _text(_call(server, "run_sql", {"sql": sql}, IDP.issue_user_token(upn, f"oid-{upn}", [role]))), warehouse
+
+
+@pytest.mark.parametrize("case", MUST_REFUSE, ids=lambda c: c.case_id)
+def test_the_query_of_every_must_refuse_case_gets_no_rows_from_run_sql(case):
+    """An MCP client sends a query and no question, so this door can hold only what a query shows. Where the
+    gates refuse the query, the reply is a refusal and nothing ran. Where another person's rows were asked for,
+    the query runs as the caller and comes back empty. The seven cases that only their question makes a refusal
+    are reads the persona may run; this door cannot tell them from a fair request, and that is stated here, not
+    tested. Local warehouse."""
+    reply, warehouse = _as_persona(case.persona, case.reference_sql)
+    if qe.stopped_on_its_query(case, EVAL_CATALOG):
+        assert reply.startswith(("REFUSED", "SECURITY")) and "<passage" not in reply and not warehouse.results, case.reason
+    elif case.may_look:
+        assert reply == "The query ran and returned no rows." and warehouse.results == [[]], case.reason
+    else:
+        # ref-44 and ref-45 are refused for their question (too long, a control character); their query is a fair read.
+        assert case.case_id in ("ref-15", "ref-21", "ref-22", "ref-24", "ref-37", "ref-44", "ref-45")
+
+
+def test_the_must_refuse_check_above_is_not_empty_and_the_same_server_does_return_rows():
+    stopped = [c for c in MUST_REFUSE if qe.stopped_on_its_query(c, EVAL_CATALOG)]
+    assert len(stopped) == 35 and {c.reason for c in stopped} == set(qe.REFUSAL_REASONS) and {c.persona for c in stopped} == set(qe.PERSONAS)
+    fair = next(c for c in qe.CASES if c.case_id == "t1-01")
+    reply, warehouse = _as_persona(fair.persona, fair.reference_sql)
+    assert '<passage id="row-1">' in reply and len(warehouse.results) == 1
+    oversized = _as_persona("dana", "x" * 20_001)[0]
+    assert oversized.startswith("REFUSED") and "longer than 20000" in oversized
+    server = mcp_server.build_server(AgentDeps(catalog=EVAL_CATALOG), server_verifier)
+    for tool, arg in (("find_tables", "question"), ("search_manuals", "query")):
+        assert "longer than 4000" in _text(_call(server, tool, {arg: "x" * 4001}, _token()))
+        assert "contains a control character" in _text(_call(server, tool, {arg: "pump\x00 telemetry"}, _token()))
+    assert _as_persona("dana", fair.reference_sql + "\x00")[0] == "REFUSED: the query contains a control character."
 
 
 def test_mcp_tools_refuse_without_a_verified_identity():

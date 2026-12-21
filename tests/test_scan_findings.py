@@ -741,3 +741,82 @@ def test_one_common_word_in_a_callers_few_documents_is_not_evidence():
     hits = dict((p.passage_id, c) for c, p in sparse.search("K-204 status", 4, allowed))
     assert hits.get("p-FINANCE-2", 0) > 0
     del dense, HybridRetriever
+
+
+OK_SQL = "SELECT t.sensor_id FROM SCADA.TELEMETRY_001 AS t WHERE t.reading_ts >= DATEADD(day, -7, CURRENT_TIMESTAMP()) LIMIT 2"
+
+
+def _tools(**deps):
+    ledger = RunLedger(query="q", ctx=_operator(), trace_id="t")
+    return PlatformTools(AgentDeps(question_scope="off", **deps), ledger), ledger
+
+
+def test_tools_refuse_a_control_character_in_any_text_argument_and_put_it_on_record(monkeypatch):
+    """The agent's tools and the MCP server's tools are these three. Tab and line breaks are ordinary text. A
+    question or search text is refused before anything reads it. Each refusal is on the run's record."""
+    import platform_tools
+
+    monkeypatch.setattr(platform_tools, "select_schema_context", lambda *a, **k: (_ for _ in ()).throw(AssertionError("read text that must be refused")))
+    for bad in ("\x00", "\x1b[31m", "\x7f", "\x85", "\x0b", "\ud800"):
+        tools, ledger = _tools(retriever=lambda *a, **k: (_ for _ in ()).throw(AssertionError("searched")))
+        assert tools.find_tables(f"pump{bad} telemetry") == "REFUSED: the question contains a control character."
+        assert tools.search_manuals(f"alarm{bad} limit") == "REFUSED: the search text contains a control character."
+        assert tools.run_sql(OK_SQL.replace(" FROM", f"{bad}FROM")) == "REFUSED: the query contains a control character."
+        assert tools.run_sql(OK_SQL.replace("LIMIT 2", f"AND t.sensor_id <> '{bad}' LIMIT 2")) == "REFUSED: the query contains a control character."
+        refused = [e for e in ledger.audit if e.node == "question_input"]
+        assert len(refused) == 4 and all(e.status.value == "REFUSED" and e.message.startswith("Not taken: ") for e in refused) and not ledger.halted
+        assert "<passage" in tools.run_sql(OK_SQL), "an input refusal is not a security halt: the run goes on"
+    monkeypatch.undo()
+    tools, ledger = _tools()
+    assert tools.find_tables("a " * 2001).startswith("REFUSED") and tools.search_manuals("a " * 2001).startswith("REFUSED") and tools.run_sql("x" * 20_001).startswith("REFUSED")
+    assert [e.message[:22] for e in ledger.audit] == ["Not taken: the questio", "Not taken: the search ", "Not taken: the query i"]
+    assert not tools.find_tables("pump\ttelemetry\r\n").startswith("REFUSED")
+    assert "<passage" in tools.run_sql(OK_SQL.replace(" FROM", "\r\n\tFROM"))
+
+
+DROP, STACKED_DELETE = "DROP TABLE SCADA.TELEMETRY_001", OK_SQL + ";{} DELETE FROM SCADA.TELEMETRY_001"
+
+
+@pytest.mark.parametrize("forbidden", [DROP, DROP + "\x00", DROP + "\x0c", STACKED_DELETE.format(""), STACKED_DELETE.format("\x0c")])
+def test_a_forbidden_statement_is_a_security_halt_with_or_without_a_control_character_in_it(forbidden):
+    """Found by review: the control-character check ran first and turned `DROP TABLE ...` plus a NUL into a
+    plain refusal, with no halt and no security event, and the next call returned rows. The syntax gate now
+    reads the query first, so each of these ends as it did before the check existed (compared with main)."""
+    tools, ledger = _tools()
+    reply = tools.run_sql(forbidden)
+    assert reply.startswith("REFUSED: SECURITY: Forbidden") and "This run is over" in reply
+    assert ledger.halted and [e.event_type for e in ledger.audit] == ["security"] and ledger.audit[0].detail.get("security_violation") is True
+    assert tools.run_sql(OK_SQL).startswith("REFUSED: SECURITY"), "the run is over: a fair query after it is refused too"
+
+
+@pytest.mark.parametrize("unreadable", [DROP + "\x1b[0m", STACKED_DELETE.format("\x00"), STACKED_DELETE.format("\x1b[0m")])
+def test_a_statement_the_parser_cannot_read_for_its_control_character_is_refused_and_runs_nothing(unreadable):
+    """These never were security halts: with the character where it is, the parser cannot tell what the statement
+    is, on main as here. They are refused, nothing runs, and the refusal is on record."""
+    ran = []
+    tools, ledger = _tools(executor=lambda *a, **k: ran.append(a) or [])
+    reply = tools.run_sql(unreadable)
+    assert reply == "REFUSED: the query contains a control character." and not ran and not ledger.halted
+    assert [e.node for e in ledger.audit if e.status and e.status.value == "REFUSED"] == ["sql_ast_parser", "question_input"]
+
+
+def test_a_refusal_never_carries_terminal_escape_codes_or_the_query_back(monkeypatch):
+    """Found by review: sqlglot underlines the token it could not parse with escape codes and quotes the query
+    around it, and that went to the caller as the reason. The reason now says what and where, in plain text."""
+    from gates import has_control_character, sql_ast_gate_node, without_control_characters
+    from graph import run_query
+    from schemas import new_state
+
+    broken = "SELEC t.sensor_id FRM SCADA.TELEMETRY_028 WHERE (("
+    reason = sql_ast_gate(broken, DEFAULT_CATALOG).reasons[0]
+    assert reason.startswith("SQL failed to parse: ") and "Line 1" in reason and not has_control_character(reason) and "TELEMETRY_028" not in reason and "[4m" not in reason
+    tools, _ = _tools()
+    reply = tools.run_sql(broken)
+    assert reply.startswith("REFUSED [sql_ast_parser]: SQL failed to parse") and not has_control_character(reply) and "TELEMETRY_028" not in reply
+    out = run_query("sql: " + broken, _operator(), build_graph(AgentDeps()))
+    assert "failed to parse" in out["refusal_reason"] and not has_control_character(out["refusal_reason"] + out["final_response"])
+    # Whatever a gate says, by whatever route: control characters are taken out before it is a reason.
+    import gates
+    monkeypatch.setattr(gates, "sql_ast_gate", lambda sql, catalog: (_ for _ in ()).throw(ValueError("\x1b[4mhunter\x1b[0m\x00 2")))
+    update = sql_ast_gate_node(new_state("q") | {"generated_sql": "SELECT 1"})
+    assert update["refusal_reason"] == "[sql_ast_parser] Gate error (ValueError): hunter 2" and without_control_characters("a\tb\n") == "a\tb\n"
