@@ -183,5 +183,7 @@ if __name__ == "__main__":
     except (ValueError, KeyError, TypeError, OSError) as err:
         raise SystemExit(f"The MCP server will not start: {err}") from None
     # MCP_HOST and MCP_PORT: 127.0.0.1:8000 unless set. In a container the host has to be 0.0.0.0 to be reachable.
+    # Stateless: every request stands alone, carrying its own token, so any replica can answer any request and the
+    # load balancer needs no session affinity. The tools are plain request and reply; nothing here needs a session.
     build_server(deps, tenancy=tenancy).run(transport="streamable-http", host=os.environ.get("MCP_HOST", "127.0.0.1"),
-                                            port=int(os.environ.get("MCP_PORT", "8000")))
+                                            port=int(os.environ.get("MCP_PORT", "8000")), stateless_http=True)

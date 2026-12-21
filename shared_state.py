@@ -27,8 +27,9 @@ Each replica uses its own clock for day rollover, the one-minute window and leas
 seconds shorten those by seconds; a clock that is wrong by more than a lease's length frees other replicas' leases.
 STATE_STORE unset means `memory`, in production too: nothing here knows how many replicas are running.
 
-What this does not make shared: human-review holds (persistence.py has its own Postgres option), the per-process
-token vault, A2A tasks, and MCP sessions. A service is not safe to scale out on this alone.
+Also kept here since 2026-12-21: the API's count of runs waiting for review and its one-decision-per-run lease
+(main.py). Still per process: A2A tasks, model-usage totals, the token vault (which replicas do not need to share:
+see README, "More than one replica").
 """
 
 import json

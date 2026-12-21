@@ -315,7 +315,7 @@ resource "aws_ecs_task_definition" "api" {
 
   # The review-hold checkpoint needs somewhere to write; everything else in the container is read-only.
   # This volume lives and dies with the task: answers waiting for review are lost when the task is replaced.
-  # For real use set CHECKPOINT_BACKEND=postgres and pass CHECKPOINT_DSN as a secret from Secrets Manager.
+  # For real use set checkpoint_backend = "postgres" and pass CHECKPOINT_DSN as a secret from Secrets Manager.
   volume {
     name = "state"
   }
@@ -333,8 +333,8 @@ resource "aws_ecs_task_definition" "api" {
     environment = [for key, value in merge(local.service_environment, {
       AGENT_BACKEND           = "llm"
       MODEL_PROVIDER          = "bedrock"
-      CHECKPOINT_BACKEND      = "sqlite"
-      CHECKPOINT_SQLITE_PATH  = "/app/state/checkpoints.sqlite"
+      CHECKPOINT_BACKEND      = var.checkpoint_backend
+      CHECKPOINT_SQLITE_PATH  = "/app/state/checkpoints.sqlite" # read only when the backend is sqlite
       TEAM_TOKEN_BUDGETS_JSON = var.team_token_budgets_json
     }) : { name = key, value = value }]
     logConfiguration = {
