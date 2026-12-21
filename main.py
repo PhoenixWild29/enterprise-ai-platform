@@ -20,10 +20,11 @@ In production every development stand-in is refused at startup.
 Run:  uvicorn main:app --reload
 """
 
+import contextlib
 import logging
 import os
-import threading
 import time
+from collections.abc import Iterator
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, status
@@ -45,6 +46,7 @@ from auth import (
 from gates import MAX_QUESTION_CHARS, MCP_TOOL_REGISTRY
 from graph import build_graph
 from bedrock_models import METER, request_budget
+from shared_state import Leases, StateUnavailable, configured_store, replica_problems
 from cost_controls import FALLBACKS, TeamBudgetExceeded, TeamBudgets, TeamBudgetUnavailable
 from telemetry import default_provider, export_run
 from persistence import forget_thread, make_checkpointer
@@ -217,42 +219,111 @@ def _to_response(thread_id: str, out: dict[str, Any], include_audit: bool, usage
 
 
 # A run held for review keeps its whole state in the checkpoint store until a reviewer decides.
-# Without a limit any signed-in user could fill that store. Counted in this process: the review
-# path already assumes a single API replica.
+# Without a limit any signed-in user could fill that store. The count is kept in the shared store
+# (shared_state.py), so replicas that share it share the limit. With the default in-memory store it is
+# this process's own, which is right for one replica.
 MAX_HOLDS_PER_PRINCIPAL = 20
 MAX_HOLDS_TOTAL = 500
-_HOLDS: dict[str, str] = {}   # thread id -> principal
-_HOLDS_GUARD = threading.Lock()
+if _problems := replica_problems("API_REPLICAS", needs_shared_checkpoints=True):
+    raise RuntimeError("The API will not start: " + "; ".join(_problems))
+STATE = configured_store()
+RECONCILE_EVERY_SECONDS = 30.0
+_last_reconcile = [0.0]
+_HOLDS_KEY = "holds"
+
+
+def _is_waiting(thread_id: str) -> bool:
+    snapshot = GRAPH.get_state(_config(thread_id))
+    return bool(snapshot.next and any(task.interrupts for task in snapshot.tasks))
 
 
 def _load_holds() -> None:
-    """Count the runs already waiting in a store that outlives the process."""
+    """Add the runs already waiting in the checkpoint store to the count, so a count that was lost with its store
+    is rebuilt from the runs themselves. A run decided on another replica while this one was starting can be
+    added back here; `_reconcile_holds` is what takes such an entry out again."""
     try:
         # Read the whole listing first. The SQLite and Postgres savers hold their lock while they
         # list, and reading a run's state takes the same lock: doing both at once never returns.
         thread_ids = {item.config.get("configurable", {}).get("thread_id") for item in list(CHECKPOINTER.list(None))}
+        waiting: dict[str, str] = {}
         for thread_id in sorted(t for t in thread_ids if t):
             snapshot = GRAPH.get_state(_config(thread_id))
             if snapshot.next and any(task.interrupts for task in snapshot.tasks):
-                _HOLDS[thread_id] = str(snapshot.values.get("principal") or "").casefold()
-    except Exception as err:  # noqa: BLE001 - a store that cannot be listed starts the count at zero
+                waiting[thread_id] = str(snapshot.values.get("principal") or "").casefold()
+        if waiting:
+            STATE.update(_HOLDS_KEY, lambda value: ({"held": waiting | ((value or {}).get("held") or {})}, None))
+    except Exception as err:  # noqa: BLE001 - a store that cannot be listed or written leaves the count as it is
         logger.warning("holds.load_failed error=%s", type(err).__name__)
 
 
+def _reconcile_holds(principal: str | None = None) -> None:
+    """Drop counted runs that are no longer waiting: their checkpoint store was lost, a release never reached the
+    store, or a starting replica counted a run that was being decided. Only entries seen as not waiting are
+    removed, and a decided run never waits again, so this cannot uncount a live one. It reads each run's state,
+    so it is called when a caller is about to be refused for the count, and at most every RECONCILE_EVERY_SECONDS
+    in this process."""
+    now = time.monotonic()
+    if now - _last_reconcile[0] < RECONCILE_EVERY_SECONDS:
+        return
+    _last_reconcile[0] = now
+    try:
+        held = _held()
+        stale = {t for t, owner in held.items() if (principal is None or owner == principal) and not _is_waiting(t)}
+        if stale:
+            def drop(value: dict[str, Any] | None) -> tuple[dict[str, Any] | None, None]:
+                kept = {k: v for k, v in ((value or {}).get("held") or {}).items() if k not in stale}
+                return ({"held": kept} if kept else None), None
+
+            STATE.update(_HOLDS_KEY, drop)
+            logger.warning("holds.reconciled dropped=%s", len(stale))
+    except Exception as err:  # noqa: BLE001 - the count stays as it was, which refuses rather than admits
+        logger.warning("holds.reconcile_failed error=%s", type(err).__name__)
+
+
+def _held() -> dict[str, str]:
+    """thread id -> requester, for every run counted as waiting."""
+    return dict((STATE.read(_HOLDS_KEY) or {}).get("held") or {})
+
+
+class HoldsUnavailable(RuntimeError):
+    """The count of waiting runs could not be read or written."""
+
+
 def _hold(thread_id: str, principal: str) -> bool:
-    """Record a run held for review, unless this caller or the store has too many."""
+    """Record a run held for review, unless this caller or the store has too many. Raises HoldsUnavailable if the
+    count cannot be read: a limit that cannot be checked was not passed, and the caller is told which it was."""
     principal = principal.casefold()   # one person is one caller however their name is cased
-    with _HOLDS_GUARD:
-        mine = sum(1 for owner in _HOLDS.values() if owner == principal)
-        if mine >= MAX_HOLDS_PER_PRINCIPAL or len(_HOLDS) >= MAX_HOLDS_TOTAL:
-            return False
-        _HOLDS[thread_id] = principal
-        return True
+
+    def add(value: dict[str, Any] | None) -> tuple[dict[str, Any], str | None]:
+        held = dict((value or {}).get("held") or {})
+        if len(held) >= MAX_HOLDS_TOTAL:
+            return {"held": held}, "total"
+        if sum(1 for owner in held.values() if owner == principal) >= MAX_HOLDS_PER_PRINCIPAL:
+            return {"held": held}, "principal"
+        held[thread_id] = principal
+        return {"held": held}, None
+
+    try:
+        full = STATE.update(_HOLDS_KEY, add)
+        if full:                       # before refusing, make sure the count is of runs that still exist
+            _reconcile_holds(principal if full == "principal" else None)
+            full = STATE.update(_HOLDS_KEY, add)
+        return full is None
+    except Exception as err:  # noqa: BLE001
+        logger.error("holds.count_unavailable error=%s", type(err).__name__)
+        raise HoldsUnavailable from None
 
 
 def _release(thread_id: str) -> None:
-    with _HOLDS_GUARD:
-        _HOLDS.pop(thread_id, None)
+    def drop(value: dict[str, Any] | None) -> tuple[dict[str, Any] | None, None]:
+        held = {k: v for k, v in ((value or {}).get("held") or {}).items() if k != thread_id}
+        return ({"held": held} if held else None), None
+
+    try:
+        STATE.update(_HOLDS_KEY, drop)
+    except Exception as err:  # noqa: BLE001 - must not raise: it runs after the decision was made
+        # The decided run stays counted until `_reconcile_holds` finds it gone, the next time a caller is at a cap.
+        logger.error("holds.release_lost thread_id=%s error=%s", thread_id, type(err).__name__)
 
 
 _load_holds()
@@ -285,10 +356,19 @@ def _run(query: str, ctx: AuthContext, include_audit: bool) -> QueryResponse:
             if not paused:  # keep state on disk only while a reviewer is pending, also when the run crashed
                 forget_thread(CHECKPOINTER, thread_id)
     elapsed_ms = (time.perf_counter() - started) * 1000
-    if paused and not _hold(thread_id, ctx.principal):
+    held: bool | None = None
+    if paused:
+        try:
+            held = _hold(thread_id, ctx.principal)
+        except HoldsUnavailable:
+            held = None
+    if paused and not held:
         forget_thread(CHECKPOINTER, thread_id)
-        logger.warning("query.hold_refused thread_id=%s principal=%s", thread_id, loggable(ctx.principal))
+        logger.warning("query.hold_refused thread_id=%s principal=%s counted=%s", thread_id, loggable(ctx.principal), held is not None)
         export_run(out, default_provider(), usage=budget.summary(), team=team, duration_ms=elapsed_ms)   # the run happened: it still leaves its trace
+        if held is None:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                                "This answer needs human review and it cannot be held for one right now. Nothing was kept. Try again shortly.")
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS,
             "This answer needs human review and too many answers are already waiting for it. Nothing was kept.",
@@ -307,8 +387,9 @@ def _run(query: str, ctx: AuthContext, include_audit: bool) -> QueryResponse:
 
 
 @app.get("/healthz")
-def healthz() -> dict[str, Any]:
-    """Liveness only. This route needs no sign-in, so it says nothing about the configuration."""
+async def healthz() -> dict[str, Any]:
+    """Liveness only. This route needs no sign-in, so it says nothing about the configuration. Answered on the
+    event loop, so it does not wait behind requests that occupy the worker threads."""
     return {"status": "ok"}
 
 
@@ -401,8 +482,35 @@ def get_review(thread_id: str, reviewer: AuthContext = Depends(_reviewer)) -> Pe
     )
 
 
-_REVIEW_LOCKS: dict[str, threading.Lock] = {}
-_REVIEW_LOCKS_GUARD = threading.Lock()
+# One decision at a time per run, across every replica that shares the store: a lease, not a lock in this
+# process. It expires on its own if the replica holding it dies. A resumed run that takes longer than the
+# lease is no longer protected from a second decision.
+REVIEW_LEASE_SECONDS = 900.0
+REVIEW_WAIT_SECONDS = 2.0
+_REVIEWS = Leases(STATE, 1, REVIEW_LEASE_SECONDS)
+
+
+@contextlib.contextmanager
+def _deciding(thread_id: str) -> Iterator[None]:
+    """Hold the run for one reviewer. A second reviewer waits a moment for the first to finish (and then finds
+    the run gone); past that, or if the store cannot be reached, they are told to try again. If the replica
+    deciding a run dies, nobody can decide that run until its lease expires."""
+    _pending(thread_id)                # 404 before anything is written for a run that is not waiting
+    owner, deadline, lease = f"review:{thread_id}", time.monotonic() + REVIEW_WAIT_SECONDS, None
+    try:
+        while (lease := _REVIEWS.acquire(owner)) is None and time.monotonic() < deadline:
+            time.sleep(0.1)
+    except StateUnavailable:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Reviews cannot be decided right now. Try again shortly.") from None
+    if lease is None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Another reviewer is deciding this run. Try again shortly.")
+    try:
+        yield
+    finally:
+        try:
+            _REVIEWS.release(owner, lease)
+        except Exception as err:  # noqa: BLE001 - the lease expires on its own
+            logger.error("review.release_lost thread_id=%s error=%s", thread_id, type(err).__name__)
 
 
 @app.post("/v1/review/{thread_id}", response_model=QueryResponse, response_model_exclude_none=True)
@@ -414,13 +522,12 @@ def review(
 ) -> QueryResponse:
     """Approve or reject a paused run. The reviewer's identity comes from
     their token, must hold the admin role, and must not be the requester.
-    Decisions on one run are serialised in this process, so the first one
-    wins; run a single API replica or add a database lock before scaling out."""
-    with _REVIEW_LOCKS_GUARD:
-        lock = _REVIEW_LOCKS.setdefault(thread_id, threading.Lock())
-    with lock:
-        snapshot = _pending(thread_id)  # checked under the lock: a decided run is gone
-        if snapshot.values.get("principal") == reviewer.principal:
+    Decisions on one run are serialised through the shared store, so the first one
+    wins on whichever replica it lands. That needs a checkpoint store the replicas share as well."""
+    with _deciding(thread_id):
+        snapshot = _pending(thread_id)  # checked again under the lease: a decided run is gone
+        # Compared as the hold count compares names: one person is one person however their name is cased.
+        if str(snapshot.values.get("principal") or "").casefold() == reviewer.principal.casefold():
             raise HTTPException(status.HTTP_403_FORBIDDEN, "Reviewers cannot approve their own requests.")
         paused = False
         # A resumed run is checked against, and charged to, the reviewer's team: the stored run keeps the

@@ -147,18 +147,30 @@ def test_the_terraform_tells_the_gateway_about_exactly_these_tools_and_packages_
                 assert inner and inner.group(1) == item_spec["type"] and bool(inner.group(2)) == (item in spec["items"]["required"]), (prop, item)
 
 
-def test_the_services_that_keep_state_in_memory_cannot_be_scaled_out_by_a_variable():
-    """Human-review holds, team budgets and partner allowances live in one process. Until they move to a shared
-    store, a second replica would double every limit, so the Terraform refuses a count other than one."""
+def test_the_services_can_only_be_scaled_out_with_the_stores_they_must_share():
+    """One task by default. More than one would double every limit unless what the tasks must agree on is shared,
+    so the Terraform allows it only then, tells each service its count (they check again when they start), and
+    opens the way to those stores. Read from the text: no Terraform run has evaluated these rules above one task."""
     variables = (TF / "variables.tf").read_text()
+    blocks = {}
     for name in ("api_desired_count", "mcp_desired_count"):
         block = variables[variables.index(f'variable "{name}"'):]
-        block = block[:block.index("\n}\n")]
-        assert "validation" in block and f"var.{name} == 1" in block, name
+        blocks[name] = block = block[:block.index("\n}\n")]
+        assert "validation" in block and re.search(r"default\s*=\s*1\b", block), name
+        assert f"var.{name} == 1 ||" in block and f"var.{name} <= 10" in block, name
+        assert 'var.state_store != "memory"' in block, name
+    assert 'var.checkpoint_backend == "postgres"' in blocks["api_desired_count"]
+    assert 'required_version = ">= 1.9"' in (TF / "versions.tf").read_text(), "these rules refer to other variables"
     ecs = (TF / "ecs.tf").read_text()
     assert "aws_appautoscaling" not in ecs
-    assert re.findall(r"desired_count\s*=\s*(\S+)", ecs) == ["var.api_desired_count", "var.mcp_desired_count"]
-    assert re.findall(r"deployment_maximum_percent\s*=\s*(\d+)", ecs) == ["100", "100"], "never two tasks at once"
-    assert 'contains(keys(var.service_secret_arns), "ENTRA_CLIENT_SECRET")' in ecs and ecs.count("secrets                = local.service_secrets") == 2
+    assert re.findall(r"^\s*desired_count\s*=\s*(\S+)", ecs, re.M) == ["var.api_desired_count", "var.mcp_desired_count"]
+    assert re.findall(r"deployment_maximum_percent\s*=\s*(.+)", ecs) == [
+        "var.api_desired_count == 1 ? 100 : 200", "var.mcp_desired_count == 1 ? 100 : 200"], "with one task, never two at once"
+    assert "API_REPLICAS            = tostring(var.api_desired_count)" in ecs and "MCP_REPLICAS     = tostring(var.mcp_desired_count)" in ecs
+    assert 'resource "aws_vpc_security_group_egress_rule" "tasks_stores"' in ecs and 'variable "store_egress"' in variables
+    assert 'contains(keys(var.service_secret_arns), "ENTRA_CLIENT_SECRET")' in ecs
+    # The API gets every secret; the MCP server is not given the credential of the database that holds withheld answers.
+    assert ecs.count("secrets                = local.service_secrets") == 1 and ecs.count("secrets                = local.mcp_secrets") == 1
+    assert 'if name != "CHECKPOINT_DSN"' in ecs
     assert "MCP_PARTNERS_FILE" in (TF / "main.tf").read_text(), "the AgentCore runtime must know the partners too"
     assert len(re.findall(r"readonlyRootFilesystem\s*=\s*true", ecs)) == 2 and len(re.findall(r'user\s*=\s*"10001"', ecs)) == 2
