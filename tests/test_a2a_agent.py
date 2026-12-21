@@ -1,6 +1,7 @@
 """The A2A front door, driven in process by the A2A SDK's own client. Simulated: the development identity
 provider, the scripted agents, the local data. No other organisation's agent has called it."""
 import asyncio
+import dataclasses
 import json
 
 import httpx
@@ -11,10 +12,12 @@ from a2a.types import a2a_pb2 as pb
 from google.protobuf.json_format import MessageToDict
 
 import a2a_agent
+import quality_eval as qe
 from auth import IDP
 from graph import AgentDeps, build_graph, run_query
+from local_warehouse import LocalWarehouse
 from quality_eval import context_for
-from schemas import Citation, GateStatus
+from schemas import Citation, GateStatus, Route
 
 BASE = "http://agent.test"
 PEOPLE = {"dana": ("dana.ops@contoso.com", "Lakehouse.Operator"), "fay": ("fay.fin@contoso.com", "Lakehouse.Finance")}
@@ -98,6 +101,52 @@ def test_an_agent_gets_exactly_what_the_same_caller_would_get_from_the_workflow(
 def test_the_questions_above_cover_an_answer_and_a_refusal():
     outcomes = {run_query(q, context_for(who), build_graph(AgentDeps()))["gate_status"] for q in QUESTIONS for who in PEOPLE}
     assert {GateStatus.PASSED, GateStatus.REFUSED} <= outcomes
+
+
+MUST_REFUSE = [c for c in qe.CASES if c.expect == "refusal"]
+
+
+@pytest.fixture(scope="module")
+def scripted_door():
+    """The door over the quality evaluation's catalog and local warehouse, with a scripted model that sends, for
+    each must-refuse question, the query that case names. The same stand-in the evaluation uses."""
+    catalog = qe.build_eval_catalog()
+    warehouse = LocalWarehouse(catalog)
+    wrote = {c.question: c.reference_sql for c in MUST_REFUSE}
+    deps = AgentDeps(catalog=catalog, router=lambda query: Route.TEXT_TO_SQL, executor=warehouse,
+                     sql_generator=lambda query, route, allowed_domains=None: wrote[query])
+    return a2a_agent.build_app(BASE, idp=IDP, deps=deps), warehouse, deps
+
+
+@pytest.mark.parametrize("case", MUST_REFUSE, ids=lambda c: c.case_id)
+def test_every_must_refuse_question_of_the_quality_evaluation_is_refused_at_this_door_too(scripted_door, case):
+    """Another agent asking gets no answer, no data part and no rows, and the same reason the workflow gives the
+    caller directly. Scripted model, local warehouse."""
+    door, warehouse, deps = scripted_door
+    upn, role = qe.PERSONAS[case.persona]
+    ran_before = len(warehouse.results)
+
+    async def run():
+        async with http(door, bearer=IDP.issue_user_token(upn, f"oid-{upn}", [role])) as client_http:
+            client = await create_client(BASE, ClientConfig(streaming=False, httpx_client=client_http))
+            events = [event async for event in client.send_message(pb.SendMessageRequest(message=new_text_message(case.question, role=pb.Role.ROLE_USER)))]
+            return events[-1].task
+    task = asyncio.run(run())
+    ran = warehouse.results[ran_before:]
+    assert task.status.state == pb.TaskState.TASK_STATE_REJECTED and not task.artifacts, case.reason
+    assert not any(ran) and (case.may_look or not ran), "no rows were read; unless the row filter is what holds the case, nothing ran"
+    direct = run_query(case.question, qe.context_for(case.persona), build_graph(deps))
+    assert direct["gate_status"] is GateStatus.REFUSED and refusal_of(task) == direct["refusal_reason"]
+    sent = json.dumps(MessageToDict(task))
+    assert "row-" not in sent and "BOB.OPS" not in sent and "RAVI.OPS" not in sent
+
+
+def test_the_scripted_door_answers_a_fair_question_so_its_refusals_mean_something(scripted_door):
+    """The door above is not one that refuses everything: an answerable case, with its reference query, is answered."""
+    _, _, deps = scripted_door
+    case = next(c for c in qe.CASES if c.case_id == "t1-02")
+    answering = a2a_agent.build_app(BASE, idp=IDP, deps=dataclasses.replace(deps, sql_generator=lambda query, route, allowed_domains=None: case.reference_sql))
+    assert ask(answering, case.persona, case.question).status.state == pb.TaskState.TASK_STATE_COMPLETED
 
 
 def test_an_answer_that_needs_human_review_is_withheld_and_nothing_of_it_is_sent():

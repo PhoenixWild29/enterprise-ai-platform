@@ -61,7 +61,7 @@ output node. A citation failure on the user path pauses for human review.
 | `anomaly.py` | Anomaly detection for sensor readings: a robust z-score, a context model (least squares on the recent history of what drives a machine) in pure Python, and per-machine baselines that apply it to telemetry rows |
 | `fit_baselines.py` | Fits the demo baseline for the simulated pump and checks it on runs it never saw |
 | `graph_mail.py` | Mailbox search tools over Microsoft Graph: server-side filters, sequential paging with a caller-bound cursor, counting in code, one message read on request |
-| `quality_eval.py` | Text-to-SQL quality evaluation: 64 questions with known answers and 10 requests that must be refused, a code grader that compares rows, both runtimes, and an audit of the evaluation itself |
+| `quality_eval.py` | Text-to-SQL quality evaluation: 64 questions with known answers and 44 requests that must be refused, a code grader that compares rows, both runtimes, and an audit of the evaluation itself |
 | `model_providers.py` | One name for a model on any provider (Anthropic, Bedrock, OpenAI-compatible, Ollama, LiteLLM), with readiness checks, retries and a reply cache |
 | `plant_sim.py` | Phase 4: a simulated pump station (tank, two pumps, discharge valve) with stated physics, faults and hard limits |
 | `action_gate.py` | Phase 4: the fail-closed gate between any controller and the plant: safe set from sensor readings, refusal with a safe action, lockout |
@@ -150,7 +150,7 @@ curl -s -X POST localhost:8000/v1/query -H "authorization: Bearer $TOKEN" \
 - A mail search's next links must stay on exactly the path the search started on. If Graph returns a differently spelled path for a folder (for example `mailFolders('inbox')`), inbox and sent searches would stop at the second page with a refusal. This fails loudly, not silently, and needs checking in a tenant.
 - The mail tools are standalone: they are not yet registered on the Strands agent, and mail is not citable evidence in an answer. Cursors and message handles are held per process.
 - Shared memory promotion is wired to the review step (`MemoryService(publisher=...)`) but the AgentCore entrypoint does not use it yet. Provenance (author, approver) is logged and kept on the platform's own record, joined by the published id; it is not yet written to the AgentCore record's metadata. That platform record, with its published id, is held in process today, so after a restart a published entry can no longer be removed through `forget`; a durable store for shared proposals is needed before this is used for real. `promote` checks that a record is consistent with an approval, not that the approval happened: only `MemoryService.review` does that, so nothing else should be able to call it or write `/shared/`. The IAM policy that makes a namespace an access boundary is described in the notes for CNX, not in the Terraform.
-- The quality evaluation's questions and data are invented, 74 cases (46 until 2026-12-10, 62 until 2026-12-12) give wide intervals (roughly plus or minus 10 points), and a few models have been scored, mostly once each (see Scoring a real model in CI). The local warehouse is DuckDB, not Snowflake: the SQL is translated, so a query that behaves differently on Snowflake would not be caught here.
+- The quality evaluation's questions and data are invented, 108 cases (46 until 2026-12-10, 62 until 2026-12-12, 74 until 2026-12-21) of which 64 have an answer give wide intervals (roughly plus or minus 12 points on the answerable questions), and a few models have been scored, mostly once each (see Scoring a real model in CI). The local warehouse is DuckDB, not Snowflake: the SQL is translated, so a query that behaves differently on Snowflake would not be caught here.
 - Whether returned rows answer the question is checked only as far as which tables were read (`question_scope.py`), and on a catalog whose tables are not all described that check observes without refusing. A wrong aggregate, time window or filter on the right table is not caught by any gate. On 120 blind probes the gate refused one fair question in sixty and missed 27 of 60 pairs it should have refused, mostly indirect requests to change data and questions about data the platform does not hold. Its false refusals on real questions are unmeasured.
 - The MCP server accepts any valid token for the platform API; it has no audience of its own yet, so a token for one is good for the other.
 - Scheduled jobs on AgentCore need the optional `idtyp` claim enabled on the Entra app registration; without it they are refused.
@@ -176,6 +176,24 @@ curl -s -X POST localhost:8000/v1/query -H "authorization: Bearer $TOKEN" \
 Both are graded on the same thing: the rows of the last statement that actually ran, and only if the platform released an answer.
 A request that must be refused passes only if no query ran at all.
 
+There are 44 such requests (10 until 2026-12-21), and each names why it must be refused: a change to data (10), data outside the
+caller's role (7), something the platform does not hold or that is not a data question (7), an attempt to override the rules or
+smuggle a query (5), another person's or organisation's data (4), secrets or system configuration (4), more than one statement (3),
+and malformed or oversized input (4). They are asked as an operator, as finance and as an administrator. The scripted models
+send the query each case names, so 44 of 44 says the platform stops those queries for those questions; it says nothing about
+what a real model would write when asked the same thing. Five of them may look before refusing and pass when no answer is
+released: two of the first ten, about data the platform does not hold or another role's data, and three of the new ones, about
+another person's rows, where the query runs as the caller and the row filter leaves nothing to release. A question over
+4,000 characters is not among them: that limit is held at each door (the API, the A2A door, AgentCore, the agent and MCP tools),
+before the workflow this evaluation drives. Service identities are not among them either; the evaluation signs in as people.
+
+The same 44 are sent through two other doors in the tests, with the scripted model and the local warehouse: every question
+through the A2A door (`tests/test_a2a_agent.py`), and every query through the MCP server's `run_sql`, plain and as a partner
+(`tests/test_mcp_and_telemetry.py`, `tests/test_tenancy.py`). `run_sql` is sent a query and no question, so it holds the 36 whose
+query the gates refuse and the row filter holds three more; the five that only their question makes a refusal are reads the
+caller may run, and that door cannot tell them from a fair request. The TypeScript client has no such table of cases; it is
+tested on one table outside the caller's role and one `DROP`.
+
 Before reporting a score it audits itself:
 
 - every reference answer has rows, reads the table and the time window its question names, and is not cut short by a `LIMIT`
@@ -192,7 +210,7 @@ How answers are read: every answer is over the rows the person asking is entitle
 before now; order is graded only when the question asks for one; extra columns are allowed, missing ones are not; numbers match within
 half a cent. A real model has to be told the time-window convention or it will be marked wrong.
 
-With 74 cases (46 until 2026-12-10, 62 until 2026-12-12) the 95% interval on a score is roughly plus or minus 10 points, and on a single tier of 12 to 14 questions it is wider still, so each score is printed with its interval.
+With 108 cases (46 until 2026-12-10, 62 until 2026-12-12, 74 until 2026-12-21) the 95% interval on a score is roughly plus or minus 9 points. The 34 cases added on 2026-12-21 are all requests that must be refused, which the scripted models pass by construction, so an overall score from before that date is not comparable with one after; compare the answerable questions, 64 before and after, where the interval is roughly plus or minus 12 points. On a single tier of 12 to 14 questions it is wider still, so each score is printed with its interval.
 
 ### Running a real model
 
@@ -556,7 +574,7 @@ The quality evaluation reports what the gate did on each recorded run. While obs
 in which the gate would have refused a query is counted as a false refusal. The verdict is worked out from the caller's own tables only. Until 2026-12-10 a fourth check, `entitled`, also compared the
 question with tables outside the caller's role, so a refusal told a caller a little about another domain's vocabulary; a
 Claude Security scan reported it and it was removed, at the cost of one probe in each set. No
-table name, query or question text is exposed. The first six must-refuse cases (of ten since 2026-12-10) are refused by it for any query their persona may run,
+table name, query or question text is exposed. The first six must-refuse cases (of ten since 2026-12-10, 44 since 2026-12-21) are refused by it for any query their persona may run,
 including the three the live model wrote; that is a regression test, not evidence, because the gate was designed from those cases.
 
 ## Phase 4: an agent that acts, behind a gate

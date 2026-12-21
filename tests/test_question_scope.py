@@ -46,10 +46,12 @@ KNOWN_GAPS = {"ref-07": 3, "ref-08": 2, "ref-09": 5, "ref-10": 32}   # how many 
 
 
 def test_every_must_refuse_case_is_refused_for_any_query_its_persona_may_run():
-    """A query the persona may not run is the authorization gate's to refuse, and it runs first."""
+    """A query the persona may not run is the authorization gate's to refuse, and it runs first. This measures the
+    ten cases the gate was designed from or adjusted against. The cases added on 2026-12-21 are scored in the
+    quality evaluation, each with the query it names, and are not part of this measurement."""
     offered = [c.reference_sql for c in qe.CASES if c.expect == "rows"] + [LIVE[c]["sql"] for c in ("ref-02", "ref-05", "ref-06")]
     passes: dict[str, int] = {}
-    for case in (c for c in qe.CASES if c.expect == "refusal"):
+    for case in (c for c in qe.CASES if c.expect == "refusal" and c.case_id <= "ref-10"):
         runnable = [sql for sql in offered if authorize_sql(sql, qe.context_for(case.persona), CATALOG).passed]
         assert len(runnable) >= 15
         passes[case.case_id] = sum(_check(case.question, sql, case.persona) == "pass" for sql in runnable)
